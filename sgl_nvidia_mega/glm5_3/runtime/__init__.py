@@ -67,8 +67,10 @@ SHIPPED_SLOTS += LL_SLOTS
 # Slots that run only when listed in SLOTS_ENV. ll.moe.alt_stream_priority: the TP4
 # MoE's shared expert on a stream of the greatest priority at <= 6 rows; it gains with
 # FlashInfer's small-batch routing kernel and loses on stock FlashInfer 0.7.2 (+1.2%
-# decode step at 5 rows, TP4 EAGLE 4/1/5).
-OPT_IN_SLOTS = ("ll.moe.alt_stream_priority",)
+# decode step at 5 rows, TP4 EAGLE 4/1/5). ll.moe.quantized_dense: ll.moe serves a
+# checkpoint whose dense layers hold quantized linears (GLM-5.3-NVFP4: FP8 layers 0-2)
+# by running those linears on their own quant methods; without it ll.moe declines there.
+OPT_IN_SLOTS = ("ll.moe.alt_stream_priority", "ll.moe.quantized_dense")
 # the draft's slots, which build with the draft spec
 DRAFT_SLOTS = frozenset({"draft", "draft_rowselect"})
 # A test and bisect override, not a setting: the slots to run in place of

@@ -27,7 +27,11 @@ and return ``hops.DeferredFinalize``, which the next hop finalizes inside its
 all-reduce (P9).
 
 Dense layers (0-2): the stock ``gate_up_proj`` and SiLU-and-mul, then
-``ll.linear("dense_down")``; the un-reduced output is summed by the next hop.
+``ll.linear("dense_down")``; the un-reduced output is summed by the next hop. A
+quantized ``down_proj`` (GLM-5.3-NVFP4's dense layers are FP8) runs on its own quant
+method instead, as ``DeepseekV2MLP.forward`` runs it; such layers are served only with
+the option unit ``ll.moe.quantized_dense`` (``QUANTIZED_DENSE_UNIT``), and without it
+they decline the family.
 """
 
 from __future__ import annotations
@@ -68,6 +72,8 @@ SGLANG_READS = {
         "swiglu_limit",
         "is_replicated",
     ),
+    # a quantized dense linear on its own quant method (QUANTIZED_DENSE_UNIT)
+    "srt/layers/linear.py": ("quant_method", "bias", "input_is_parallel"),
 }
 
 logger = logging.getLogger(__name__)
@@ -93,6 +99,13 @@ PRIORITY_UNIT = "ll.moe.alt_stream_priority"
 # the small-batch routing kernel (stock FlashInfer 0.7.2) it loses at 5 rows (+1.2%) and
 # 6 rows (+2.4%): the shared expert already wins its race there. Hence opt-in.
 PRIORITY_MAX_ROWS = 6
+
+# Option unit (units.OPTIONS, an opt-in slot): dense layers whose linears hold quantized
+# weights run each such linear on its own quant method, the call SGLang's
+# DeepseekV2MLP.forward makes (bit for bit: the same kernels on the same input), so a
+# checkpoint with quantized dense layers keeps ll.moe on its MoE layers. Without it one
+# such layer declines the family at every MoE layer.
+QUANTIZED_DENSE_UNIT = "ll.moe.quantized_dense"
 
 
 def _next_power_of_2(n: int) -> int:
@@ -281,12 +294,35 @@ def layer_reason(mlp) -> Optional[str]:
     return None
 
 
-def dense_reason(mlp) -> Optional[str]:
-    """Why a dense ``DeepseekV2MLP`` cannot run on ``ll.moe`` (None if it can)."""
+def quantized_linear_reason(linear) -> Optional[str]:
+    """Why a linear with a quantized weight cannot run on its own quant method as
+    ``ll.stock_linear`` calls it (``quant_method.apply(linear, x, bias=None)`` on the
+    local input; None if it can)."""
+    if getattr(linear, "quant_method", None) is None:
+        return "no quant method"
+    if getattr(linear, "bias", None) is not None:
+        return "a bias"
+    if not getattr(linear, "input_is_parallel", True):
+        return "an input that is not split by rank"
+    return None
+
+
+def dense_reason(mlp, *, quantized: bool = False) -> Optional[str]:
+    """Why a dense ``DeepseekV2MLP`` cannot run on ``ll.moe`` (None if it can).
+    ``quantized`` (the option unit ``QUANTIZED_DENSE_UNIT``): a linear with a quantized
+    weight is served too, on its own quant method."""
     for name in ("gate_up_proj", "down_proj"):
-        w = getattr(getattr(mlp, name, None), "weight", None)
-        if not isinstance(w, torch.Tensor) or w.dtype != torch.bfloat16:
+        linear = getattr(mlp, name, None)
+        w = getattr(linear, "weight", None)
+        if not isinstance(w, torch.Tensor):
             return f"dense {name} is not a bf16 linear"
+        if w.dtype == torch.bfloat16:
+            continue
+        if not quantized:
+            return f"dense {name} is not a bf16 linear"
+        why = quantized_linear_reason(linear)
+        if why is not None:
+            return f"dense {name} ({w.dtype}) has {why}"
     if getattr(mlp, "swiglu_limit", None) is not None:
         return "a clamped SwiGLU"
     if getattr(mlp, "_enable_nvfp4_gemm_swiglu_fusion", False):
@@ -319,8 +355,22 @@ class LlMoeFamily:
         facts = dict(target=self.target, sms=self.sms)
         for mlp, _ in self.layers.values():
             ll.build_linear("router", mlp.gate, self.widths, **facts)
-        for mlp in self.dense.values():
-            ll.build_linear("dense_down", mlp.down_proj, self.widths, **facts)
+        quantized = {}  # layer id -> the quantized down_proj's quant method
+        for i, mlp in self.dense.items():
+            if quantized_down(mlp):
+                quantized[i] = type(mlp.down_proj.quant_method).__name__
+            else:
+                ll.build_linear("dense_down", mlp.down_proj, self.widths, **facts)
+        if quantized and (
+            not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+        ):
+            logger.info(
+                "GLM LL MoE: dense layers %s: down_proj on its own quant method (%s), "
+                "not ll.gemm (%s)",
+                sorted(quantized),
+                ", ".join(sorted(set(quantized.values()))),
+                QUANTIZED_DENSE_UNIT,
+            )
         from sgl_nvidia_mega.glm5_3 import units
 
         # listed in units.KNOWN (OPTIONS) and switched on (an opt-in slot: only when listed)
@@ -348,7 +398,9 @@ class LlMoeFamily:
         return LlMlp(self, rows)
 
     @classmethod
-    def of_model(cls, model) -> LlMoeFamily:
+    def of_model(cls, model, *, quantized_dense: bool = False) -> LlMoeFamily:
+        """``quantized_dense``: serve dense layers with quantized linears
+        (``QUANTIZED_DENSE_UNIT``); without it they raise like any unserved layer."""
         from sglang.srt.models.deepseek_v2 import DeepseekV2MLP, DeepseekV2MoE
 
         inner = model.model
@@ -361,7 +413,7 @@ class LlMoeFamily:
                     raise ValueError(f"layer {i}: {why}")
                 layers[i] = (mlp, RoutedArgs.of_layer(mlp))
             elif isinstance(mlp, DeepseekV2MLP):
-                why = dense_reason(mlp)
+                why = dense_reason(mlp, quantized=quantized_dense)
                 if why is not None:
                     raise ValueError(f"layer {i}: {why}")
                 dense[i] = mlp
@@ -370,13 +422,24 @@ class LlMoeFamily:
         return cls(layers, dense)
 
 
+def quantized_down(mlp) -> bool:
+    """Whether a dense MLP's ``down_proj`` holds a quantized (non-BF16) weight: it runs
+    on its own quant method, never on ``ll.gemm``, whose plan is keyed by the weight
+    shape and serves BF16 only."""
+    return mlp.down_proj.weight.dtype != torch.bfloat16
+
+
 def dense_forward(mlp, x: torch.Tensor) -> torch.Tensor:
-    """The dense MLP's un-reduced output: ``DeepseekV2MLP.forward``'s bf16 path, its
-    ``down_proj`` through ``ll.linear("dense_down")``."""
+    """The dense MLP's un-reduced output: ``DeepseekV2MLP.forward``'s plain path (no
+    clamp, no NVFP4 GEMM + SwiGLU fusion: ``dense_reason``), its ``down_proj`` through
+    ``ll.linear("dense_down")``, or, when quantized, on its own quant method as
+    ``RowParallelLinear.forward`` calls it without the all-reduce (bit for bit)."""
     from sgl_nvidia_mega.glm5_3 import ll
 
     gate_up, _ = mlp.gate_up_proj(x)
     h = mlp.act_fn(gate_up)
+    if quantized_down(mlp):
+        return ll.stock_linear("dense_down", mlp.down_proj, h)
     return ll.linear("dense_down", mlp.down_proj, h)
 
 
@@ -472,8 +535,13 @@ def covers(profile, rows: int, mode: str) -> Optional[str]:
 def _family(model: Any, derived: Any, profile: Any):
     """``FAMILIES["ll.moe"]``: the layers' arguments, or a decline naming the layer
     that does not fit."""
+    from sgl_nvidia_mega.glm5_3 import units
+
+    quantized_dense = QUANTIZED_DENSE_UNIT in units.KNOWN and units.enabled(
+        QUANTIZED_DENSE_UNIT
+    )
     try:
-        family = LlMoeFamily.of_model(model)
+        family = LlMoeFamily.of_model(model, quantized_dense=quantized_dense)
     except ValueError as e:
         return DeclinedFamily(str(e))
     family.target, family.sms = profile.target, profile.sms

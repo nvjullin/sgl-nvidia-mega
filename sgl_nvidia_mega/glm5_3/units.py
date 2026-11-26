@@ -148,6 +148,9 @@ OPTIONS: Tuple[str, ...] = (
     "ll.attention.kv_norm_fold",
     # ll.moe: the shared expert on a stream of the greatest priority at <= 6 rows (faster at 5-6 rows, slower at 12-24 rows)
     "ll.moe.alt_stream_priority",
+    # ll.moe: dense layers with quantized linears (GLM-5.3-NVFP4's FP8 layers 0-2) on
+    # their own quant methods, instead of declining the family
+    "ll.moe.quantized_dense",
 )
 # every unit name (each a slot: runtime.LL_SLOTS, or draft / draft_rowselect)
 KNOWN: Tuple[str, ...] = tuple(
