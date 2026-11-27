@@ -157,6 +157,11 @@ SGLANG_MIRRORS = {
         # dsa_decode_absorb_under_indexer, a Kimi-K3 class flag) and #49943 (a DCP-only
         # extend gather): the same verify step
         "b5725ae563f87c3f",
+        # SGLANG_OPT_DSA_GATHER_AFTER_QKV_A (the indexer key / head gate split off a
+        # wider qkv latent: attention DP only, refused here) and SGLANG_OPT_DSA_UK_QPACK
+        # (opt-in, W_UK left to the backend): the copy keeps the W_UK bmm, the
+        # flag-off branch; the same verify step
+        "a0105c229f312d29",
     ),
     # before and after sgl-project/sglang#45946, which added a SAIL-only fp8 condition
     "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.forward_absorb_core": (
@@ -169,6 +174,9 @@ SGLANG_MIRRORS = {
         # moved into _finish_absorb_output, same steps) and #48414 (the KV store skipped
         # after the Kimi-K3 early store)
         "bfc8a005b3dd63a9",
+        # SGLANG_OPT_DSA_UK_QPACK (opt-in: a pre-absorb q hands W_UK to the backend as
+        # q_absorb_weight); the copy absorbs before the call, the flag-off branch
+        "343bddf371b320c1",
     ),
     # before and after sgl-project/sglang#46890 (a prefill-CP condition on the
     # split-op prefill surface; verify unchanged)
@@ -179,6 +187,9 @@ SGLANG_MIRRORS = {
         # Kimi-K3 prepares; ROCm and FP4 index-K branches) and #48547 (the query
         # quantization behind _quantize_query, the same act_quant)
         "c66ceb7c2d877a5f",
+        # SGLANG_OPT_DSA_GATHER_AFTER_QKV_A: a gathered key / head gate passed in
+        # (attention DP only, refused here; None otherwise, the same verify step)
+        "89d68a0e082969ff",
     ),
     "srt/layers/attention/dsa/dsa_indexer.py:Indexer._fused_q_prepare_and_store": (
         "6ac8fd1c71413a93",
@@ -200,6 +211,10 @@ SGLANG_MIRRORS = {
         # (Kimi-K3.1 fused Q, DCP / CP live-row planning) and the store through
         # KVWriteLoc (ported above); the single-rank TRT-LLM path is unchanged
         "55b7e463512ba3cd",
+        # SGLANG_OPT_DSA_UK_QPACK (opt-in: W_UK, the RoPE, the FP8 query and the KV row
+        # write in one kernel; the copy keeps the flag-off branch) and eager DP-padded
+        # verify / draft extend rows (attention DP only, refused here)
+        "5838cbb5aa860a5b",
     ),
     # the fused top-k page table is the top-k indices on the top-k backends the spec
     # serves (attention_step_reasons); the two padding helpers are copied below

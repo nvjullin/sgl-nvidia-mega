@@ -113,6 +113,9 @@ SGLANG_MIRRORS = {
         # #40328 (the KV store through KVWriteLoc.for_layer: the batch loc for self-
         # attention, as the step stores) and #48414 (FlashMLA Q padding, DCP partials)
         "57de1662b8b623f2",
+        # SGLANG_OPT_DSA_UK_QPACK (opt-in: q_absorb_weight passed to the TRT-LLM path or
+        # absorbed before the others); the copy keeps the flag-off branch
+        "2e3fc068fec26e7e",
     ),
 }
 
