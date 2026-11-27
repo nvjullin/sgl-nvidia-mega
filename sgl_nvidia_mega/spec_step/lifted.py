@@ -49,7 +49,13 @@ SGLANG_READS = {
 # The SGLang function bodies lifted here, by the digest of their code
 # (test/unit/test_contract.py pins them): a change there is ported here
 SGLANG_MIRRORS = {
-    "srt/speculative/eagle_utils.py:_tree_accept": "64c3d92c339b7b56",
+    "srt/speculative/eagle_utils.py:_tree_accept": (
+        "64c3d92c339b7b56",
+        # SGLANG_OPT_SPEC_MULTI_CTA_SAMPLING (opt-in): the tree final sample and the
+        # top-p renorm on multi-CTA kernels; this copy keeps the one-CTA kernels (the
+        # flag-off branch), so while it is installed the option does not engage
+        "6fe869173a497726",
+    ),
 }
 
 logger = logging.getLogger(__name__)
