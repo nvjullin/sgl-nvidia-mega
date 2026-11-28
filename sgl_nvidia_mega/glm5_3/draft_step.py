@@ -180,6 +180,12 @@ SGLANG_MIRRORS = {
         # sgl-project/sglang#44349 and #51899: the beam-search trie head and input
         # candidate selectors (neither serves a draft step)
         "f1604e7bcf4cd8fa",
+        # SGLANG_OPT_SPEC_DRAFT_TOP1_VOCAB_SHARDS (opt-in: a top-1 draft decode returns
+        # its vocabulary shard and the top-1 tokens): an engaged step's distributed
+        # top-1 replaces the same gather and returns full-width one-hot logits without
+        # top-1 tokens, which SGLang's draft step reads as before; other steps call the
+        # processor itself
+        "4b1dd7c860e9170d",
     ),
     "srt/layers/logits_processor.py:LogitsProcessor._get_logits": (
         "0bfb8f2f72aa5755",

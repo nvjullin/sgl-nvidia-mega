@@ -162,6 +162,10 @@ SGLANG_MIRRORS = {
         # (opt-in, W_UK left to the backend): the copy keeps the W_UK bmm, the
         # flag-off branch; the same verify step
         "a0105c229f312d29",
+        # SGLANG_OPT_DSA_QKV_A_PUSH_NORM (the q_a / kv_a norms written by the gather of
+        # SGLANG_OPT_DSA_GATHER_AFTER_QKV_A's projection: attention DP only, refused
+        # here; None otherwise): the copy keeps both norms; the same verify step
+        "a0f626b8a8871410",
     ),
     # before and after sgl-project/sglang#45946, which added a SAIL-only fp8 condition
     "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.forward_absorb_core": (
