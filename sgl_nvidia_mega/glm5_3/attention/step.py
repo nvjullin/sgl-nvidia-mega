@@ -194,6 +194,8 @@ SGLANG_MIRRORS = {
         # SGLANG_OPT_DSA_GATHER_AFTER_QKV_A: a gathered key / head gate passed in
         # (attention DP only, refused here; None otherwise, the same verify step)
         "89d68a0e082969ff",
+        # the same, with that branch's assert wrapped in parentheses
+        "7175b710835d64a8",
     ),
     "srt/layers/attention/dsa/dsa_indexer.py:Indexer._fused_q_prepare_and_store": (
         "6ac8fd1c71413a93",
