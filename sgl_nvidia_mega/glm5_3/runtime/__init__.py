@@ -104,6 +104,11 @@ DP_SLOTS = (
     "dp.attn_tp_qkv_a_gather",
     "dp.attn_tp_qkv_a_push",
     "dp.attn_tp_oproj_push",
+    # at attention TP > 1: the indexer's top-k computed on each rank's share of the
+    # verify rows and gathered (dp.indexer_split, from 28 rows), and the top-k build
+    # that drops its scores from L2 after their last read
+    "dp.attn_tp_indexer_split",
+    "dp.attn_tp_topk_discard",
 )
 SHIPPED_SLOTS += DP_SLOTS
 # Slots that run only when listed in SLOTS_ENV. ll.moe.alt_stream_priority: the TP4

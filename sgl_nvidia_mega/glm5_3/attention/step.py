@@ -248,6 +248,9 @@ class StepContext:
     # outputs when the gather already wrote them (per layer, set by qkv_a)
     input_on_slices: bool = False
     pre_normed: Any = None
+    # the step's indexer top-k split over attention TP (dp.indexer_split.SplitView), or
+    # None (the unsplit top-k)
+    split_view: Any = None
 
 
 @dataclass

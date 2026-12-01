@@ -179,3 +179,86 @@ def test_kmla_replaces_the_sparse_mla_where_it_serves(monkeypatch):
     assert tuple(out.shape) == (8, 2, 4)
     assert calls == ["check", ((8, 2, 6), (2, 2, 6), (8, 2048), 0.5)]
     assert steps.sparse_mla(attn, torch.zeros(4, 12), topk[:4], sc) == "trtllm"
+
+
+def _indexer_step(view_split):
+    md = SimpleNamespace(name="md")
+    dsa = SimpleNamespace(indexer_metadata=lambda layer_id, fb: md)
+    return SimpleNamespace(
+        forward_batch="fb", view=SimpleNamespace(dsa=dsa), split_view=view_split
+    ), md
+
+
+@pytest.fixture
+def capture(monkeypatch):
+    mod = ModuleType("sglang.srt.state_capturer.indexer_topk")
+    mod.maybe_capture_indexer_topk = lambda layer_id, t: ("captured", t)
+    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+
+
+def test_the_split_and_the_discard_take_the_indexer_top_k(capture, monkeypatch):
+    from sgl_nvidia_mega.glm5_3.sm103.attention import topk_v2_discard
+
+    calls = []
+    indexer = SimpleNamespace(
+        _get_topk_paged=lambda fb, lid, q, w, md: calls.append(("local", md)) or "t"
+    )
+    attn = SimpleNamespace(layer_id=5, indexer=indexer)
+    index_q = SimpleNamespace(q_fp8="q", weights="w")
+
+    class Split:
+        def topk(self, view, ix, fb, lid, q, w, md, *, local_topk):
+            calls.append(("split", view, md))
+            return local_topk(fb, lid, q, w, "local_md")
+
+    monkeypatch.setattr(
+        topk_v2_discard,
+        "topk_transform",
+        lambda md, logits, k: calls.append(("discard", md)) or "d",
+    )
+    steps = attention.G2Steps(split=Split(), discard=True)
+    step, md = _indexer_step("sv")
+    assert steps.indexer(attn, index_q, None, step) == ("captured", "t")
+    assert calls[0] == ("split", "sv", md)
+    wrapped = calls[1][1]  # the split's local top-k got the discard metadata
+    assert calls[1][0] == "local" and wrapped.topk_transform("l", 8) == "d"
+    assert calls[2] == ("discard", "local_md")
+    # no split view: the unsplit top-k on the discard metadata
+    calls.clear()
+    step, md = _indexer_step(None)
+    steps.indexer(attn, index_q, None, step)
+    assert calls[0][0] == "local" and calls[0][1]._inner is md
+    # neither: the stock indexer; a skip-top-k layer (no index_q): stock
+    monkeypatch.setattr(AttentionStep, "indexer", lambda self, *a: "stock")
+    assert attention.G2Steps().indexer(attn, index_q, None, step) == "stock"
+    assert steps.indexer(attn, None, "prev", step) == "stock"
+
+
+def test_the_split_plans_at_the_step_start_and_joins_at_its_end():
+    calls = []
+
+    class Split:
+        def serves(self, rows):
+            return rows == 8
+
+        def plan(self, rows, metadata, dsa):
+            calls.append(("plan", rows, metadata, dsa))
+            return "sv"
+
+        def wait(self, view):
+            calls.append(("wait", view))
+
+    group = attention.TpAttention("model", split=Split())
+    assert not group.is_stock
+    step = _step(8)
+    step.view = SimpleNamespace(metadata="meta", dsa="dsa")
+    group.begin(step)
+    assert step.split_view == "sv"
+    group.end(step)
+    assert step.split_view is None
+    assert calls == [("plan", 8, "meta", "dsa"), ("wait", "sv")]
+    calls.clear()
+    other = _step(6)
+    group.begin(other)  # an unserved width: no plan
+    group.end(other)
+    assert calls == [("wait", None)]

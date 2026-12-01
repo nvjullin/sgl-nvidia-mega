@@ -172,6 +172,8 @@ class LayerContext:
     # (an attention that runs SGLang's module gathers the input first)
     input_on_slices: bool = False
     gather_input: Any = None
+    # the attention group's per-step state (dp.attention.TpAttention.begin / end)
+    split_view: Any = None
 
     def mlp_exit(self, layer):
         """The MLP group's exit scope: SGLang's FFN exit of ``layer``, or (with the
@@ -461,6 +463,9 @@ class DpVerify:
             owns_residual=providers.hops.owns_residual,
         )
         hidden = providers.hops.start(mm.embed_tokens(input_ids), step)
+        begin = getattr(providers.attention, "begin", None)
+        if begin is not None:
+            begin(step)
         topk_share = IndexTopKShareState(forward_batch, None)
         no_layer_context = check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
         recorder = get_global_expert_distribution_recorder()
@@ -477,6 +482,9 @@ class DpVerify:
                     step,
                 )
                 topk_share.update(topk_indices)
+        end = getattr(providers.attention, "end", None)
+        if end is not None:
+            end(step)
         return providers.hops.finish(hidden, mm.norm, step)
 
 
