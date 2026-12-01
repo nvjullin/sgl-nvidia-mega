@@ -454,7 +454,7 @@ def test_the_stock_step_runs_sglang_modules_in_the_decoder_order(
     )
     built = executor.DpVerify(lm, {4: executor.DpProviders()}, widths=(4,))
     fb = _batch()
-    out = built.run_stock(None, _ids(4), torch.zeros(4), fb)
+    out = built.run_stock(SimpleNamespace(view=None), _ids(4), torch.zeros(4), fb)
     assert out == "out"
 
     def layer(i, h, prev, topk, mlp):

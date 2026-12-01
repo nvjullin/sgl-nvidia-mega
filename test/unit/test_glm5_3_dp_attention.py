@@ -1,0 +1,181 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""The DP-attention step's attention group at attention TP > 1 (glm5_3.dp.attention):
+the o_proj after the attention steps, the hand-back to SGLang's module, and where the
+uk_qpack / kmla kernels take the steps' place."""
+
+import sys
+from types import ModuleType, SimpleNamespace
+
+import pytest
+import torch
+
+from sgl_nvidia_mega.glm5_3.attention.step import AttentionStep
+from sgl_nvidia_mega.glm5_3.dp import attention
+from sgl_nvidia_mega.glm5_3.dp.executor import LayerContext
+
+
+class _Ctx:
+    def __init__(self, log, name):
+        self.log, self.name = log, name
+
+    def __enter__(self):
+        self.log.append(f"enter {self.name}")
+
+    def __exit__(self, *a):
+        self.log.append(f"exit {self.name}")
+
+
+def _layer(log):
+    attn = SimpleNamespace(
+        maybe_use_decode_attn_tp=lambda fb: _Ctx(log, "decode_attn_tp"),
+        o_proj=lambda x: (log.append(f"o_proj({x})") or f"o({x})", None),
+    )
+    return SimpleNamespace(self_attn=attn)
+
+
+X = torch.zeros(8, 2)
+
+
+def _step(rows=8):
+    fb = SimpleNamespace(input_ids=torch.zeros(rows), forward_mode="verify")
+    return LayerContext(
+        forward_batch=fb, positions="pos", zero_allocator="za", view="view"
+    )
+
+
+class Steps(AttentionStep):
+    def __init__(self, log):
+        self.log = log
+
+    def forward(self, layer, x, prev, step):
+        self.log.append(f"steps({tuple(x.shape)}, {prev}, {step.view})")
+        return "uv", "topk"
+
+
+@pytest.fixture
+def reasons(monkeypatch):
+    from sgl_nvidia_mega.glm5_3.attention import step as step_mod
+
+    got = {"why": []}
+    monkeypatch.setattr(
+        step_mod, "attention_step_reasons", lambda model, fb, view: got["why"]
+    )
+    mod = ModuleType("sglang.srt.runtime_context")
+    mod.get_parallel = lambda: SimpleNamespace(tp_rank=0)
+    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    return got
+
+
+def test_the_attention_steps_then_the_o_proj_or_its_push(reasons):
+    log = []
+    group = attention.TpAttention("model", Steps(log))
+    assert not group.is_stock
+    out, topk = group.forward(_layer(log), X, "prev", _step())
+    assert (out, topk) == ("o(uv)", "topk")
+    assert log == [
+        "steps((8, 2), prev, view)",
+        "enter decode_attn_tp",
+        "o_proj(uv)",
+        "exit decode_attn_tp",
+    ]
+    log.clear()
+    pushed = attention.TpAttention(
+        "model", Steps(log), oproj=lambda x, layer: log.append("push") or "ph"
+    )
+    assert pushed.forward(_layer(log), X, None, _step())[0] == "ph"
+    assert "o_proj(uv)" not in log
+    # a declined push runs the o_proj
+    log.clear()
+    declined = attention.TpAttention("model", Steps(log), oproj=lambda x, l: None)
+    assert declined.forward(_layer(log), X, None, _step())[0] == "o(uv)"
+    assert attention.TpAttention("model").is_stock
+
+
+def test_a_width_sglang_leaves_runs_sglangs_attention(reasons, monkeypatch):
+    from sgl_nvidia_mega.glm5_3.dp import executor
+
+    log = []
+    reasons["why"] = ["layer 3: not absorbed MLA"]
+    monkeypatch.setattr(
+        executor.DpAttention,
+        "forward",
+        lambda self, layer, x, prev, step: log.append("sglang") or ("s", None),
+    )
+    group = attention.TpAttention("model", Steps(log))
+    assert group.forward(_layer(log), X, None, _step(8)) == ("s", None)
+    reasons["why"] = []  # decided once per width
+    assert group.forward(_layer(log), X, None, _step(8)) == ("s", None)
+    assert group.forward(_layer(log), X, None, _step(16))[0] == "o(uv)"
+
+
+def test_uk_qpack_replaces_the_absorb_and_rope_only_where_it_serves(monkeypatch):
+    from sgl_nvidia_mega.glm5_3.dp import uk_qpack
+
+    served = []
+
+    class Uk:
+        rows = (8,)
+
+        def served(self, view, layer_ids, mode):
+            served.append((view, layer_ids, mode))
+            return True
+
+        def __call__(self, **kw):
+            return ("uk", kw["q_nope"], kw["kv_rows"], kw["loc"])
+
+    monkeypatch.setattr(uk_qpack, "write_target", lambda view, i: ("kv", "loc"))
+    steps = attention.G2Steps(uk=Uk(), layer_ids=(0, 1))
+    attn = SimpleNamespace(
+        attn_mqa=SimpleNamespace(layer_id=1),
+        rotary_emb=SimpleNamespace(cos_sin_cache="cs"),
+        w_kc="wkc",
+    )
+    sc = SimpleNamespace(
+        view="v", forward_batch=SimpleNamespace(forward_mode="m", positions="p")
+    )
+    q = torch.zeros(8, 2, 3)
+    assert steps.q_absorb(attn, q, sc) is q  # pre-absorb: uk_qpack absorbs
+    out = steps.rope_cache(attn, q, torch.zeros(8, 2, 1), None, None, sc)
+    assert out == ("uk", q, "kv", "loc")
+    assert served == [("v", (0, 1), "m")]  # decided once for the width
+    # an unbuilt width takes the stock steps
+    monkeypatch.setattr(AttentionStep, "q_absorb", lambda self, a, qn, s: "stock")
+    assert steps.q_absorb(attn, torch.zeros(4, 2, 3), sc) == "stock"
+
+
+def test_kmla_replaces_the_sparse_mla_where_it_serves(monkeypatch):
+    calls = []
+
+    class Kmla:
+        def serves(self, rows):
+            return rows == 8
+
+        def check_view(self, dsa):
+            calls.append("check")
+
+        def forward(self, q, kv, pt, seq_lens, scale):
+            calls.append((tuple(q.shape), tuple(kv.shape), tuple(pt.shape), scale))
+            return torch.zeros(8, 2, 4)
+
+    monkeypatch.setattr(AttentionStep, "sparse_mla", lambda *a: "trtllm")
+    steps = attention.G2Steps(kmla=Kmla())
+    dsa = SimpleNamespace(physical_page_size=2, kv_cache_dim=6)
+    view = SimpleNamespace(
+        dsa=dsa,
+        kv_pool=SimpleNamespace(get_key_buffer=lambda i: torch.zeros(4, 1, 6)),
+        metadata=SimpleNamespace(dsa_cache_seqlens_int32=None, cache_seqlens_int32=1),
+    )
+    sc = SimpleNamespace(view=view)
+    attn = SimpleNamespace(
+        attn_mqa=SimpleNamespace(
+            layer_id=0, tp_q_head_num=2, head_dim=6, scaling=0.5, k_scale_float=None
+        ),
+        num_local_heads=2,
+        kv_lora_rank=4,
+    )
+    topk = torch.zeros(8, 2048, dtype=torch.int32)
+    out = steps.sparse_mla(attn, torch.zeros(8, 12), topk, sc)
+    assert tuple(out.shape) == (8, 2, 4)
+    assert calls == ["check", ((8, 2, 6), (2, 2, 6), (8, 2048), 0.5)]
+    assert steps.sparse_mla(attn, torch.zeros(4, 12), topk[:4], sc) == "trtllm"

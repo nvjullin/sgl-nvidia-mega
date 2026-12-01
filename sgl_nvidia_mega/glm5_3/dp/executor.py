@@ -296,19 +296,26 @@ class DpProviders:
         """Whether any group runs a kernel family instead of its stock body."""
         return not (
             getattr(self.hops, "is_stock", type(self.hops) is DpHops)
-            and type(self.attention) is DpAttention
+            and getattr(self.attention, "is_stock", type(self.attention) is DpAttention)
             and type(self.mlp) is DpMlp
         )
 
     @staticmethod
-    def stock() -> DpProviders:
+    def stock(model=None) -> DpProviders:
         """Every group on its stock body: SGLang's boundary at attention TP 1, its
-        copy (``hops.TpHops`` on SGLang's collectives) above."""
+        copy (``hops.TpHops`` on SGLang's collectives) above; with ``model`` (a target
+        verify step served by ``hops.TpHops``) the attention copy too
+        (``attention.TpAttention`` on ``AttentionStep``)."""
         from sglang.srt.runtime_context import get_parallel
 
         from sgl_nvidia_mega.glm5_3.dp.hops import hops_for
 
-        return DpProviders(hops=hops_for(get_parallel()))
+        hops = hops_for(get_parallel())
+        if model is None or not getattr(hops, "owns_residual", False):
+            return DpProviders(hops=hops)
+        from sgl_nvidia_mega.glm5_3.dp.attention import TpAttention
+
+        return DpProviders(hops=hops, attention=TpAttention(model))
 
 
 class DpVerify:
@@ -399,7 +406,7 @@ class DpVerify:
     def run_stock(self, step: Step, input_ids, positions, forward_batch):
         """The covered step on every step group's stock body (the parity check)."""
         return self._logits(
-            DpProviders.stock(), input_ids, positions, forward_batch, None
+            DpProviders.stock(self.lm), input_ids, positions, forward_batch, step.view
         )
 
     @torch.no_grad()

@@ -259,7 +259,7 @@ def build_draft(model, hf_config, ctx) -> DpDraft:
         rows = range(1, -(-max(ctx.widths) // attn_tp) + 1)
         done = router.build(model, list(rows))
         if get_parallel().tp_rank == 0:
-            logger.info("NVIDIA megakernel: GLM-5.3 draft %s: %s", router.SLOT, done)
+            logger.info("NVIDIA megakernel: GLM-5.3 draft %s", done)
     if tiny or mask:
         providers.mlp = moe.PushMoe(
             None,

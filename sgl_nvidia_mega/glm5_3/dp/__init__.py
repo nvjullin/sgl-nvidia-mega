@@ -251,7 +251,7 @@ def build_target(model, hf_config, ctx):
 
         done = router.build(model, moe_rows)
         if rank0:
-            logger.info("NVIDIA megakernel: GLM-5.3 %s: %s", router.SLOT, done)
+            logger.info("NVIDIA megakernel: GLM-5.3 %s", done)
     if (
         transport is not None
         or router_rows is not None
@@ -284,10 +284,17 @@ def build_target(model, hf_config, ctx):
     hops, collectives = build_hops(get_parallel(), SLOTS, widths)
     if collectives is not None and rank0:
         logger.info("NVIDIA megakernel: GLM-5.3 %s", collectives)
-    providers = {
-        w: DpProviders(hops=hops) if mlp is None else DpProviders(hops=hops, mlp=mlp)
-        for w in widths
-    }
+    attention = None
+    if getattr(hops, "owns_residual", False):
+        from sgl_nvidia_mega.glm5_3.dp.attention import build_attention
+
+        attention = build_attention(model, SLOTS, widths, rank0=rank0)
+    groups = {"hops": hops}
+    if mlp is not None:
+        groups["mlp"] = mlp
+    if attention is not None:
+        groups["attention"] = attention
+    providers = {w: DpProviders(**groups) for w in widths}
     built = DpVerify(model, providers, widths=widths, binding=ctx.binding)
     if rank0:
         logger.info("NVIDIA megakernel: GLM-5.3 %s", built.summary())
