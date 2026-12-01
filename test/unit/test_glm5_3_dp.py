@@ -118,6 +118,11 @@ def _parallel(monkeypatch, *, attn_dp_enabled, tp_rank=0, attn_tp_size=1):
         moe_dense_tp_size=1,
     )
     mod.get_parallel = lambda: par
+    decode = SimpleNamespace(max_bs=16)
+    mod.get_exec = lambda: SimpleNamespace(
+        graph=SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
+    )
+    mod.get_spec = lambda: SimpleNamespace(speculative_num_draft_tokens=6)
     monkeypatch.setitem(sys.modules, mod.__name__, mod)
 
 

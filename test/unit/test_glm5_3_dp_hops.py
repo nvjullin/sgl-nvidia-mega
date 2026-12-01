@@ -194,3 +194,36 @@ def test_the_step_holds_the_residual_where_the_boundary_it_copies_runs(
     assert type(got) is want
     assert got.owns_residual == (want is hops.TpHops)
     assert (hops.tp_hops_reason(par) is None) == (want is hops.TpHops)
+
+
+def test_the_push_slots_build_one_shared_collectives_object(monkeypatch):
+    from sgl_nvidia_mega.glm5_3.dp import attn_tp
+
+    made, built = [], []
+
+    class Push:
+        def __init__(self, group, *, fused_rs_norm):
+            made.append((group, fused_rs_norm))
+
+        def build(self, rows):
+            built.append(sorted(rows))
+
+        def summary(self):
+            return "push"
+
+    monkeypatch.setattr(attn_tp, "AttnTpPush", Push)
+    monkeypatch.setattr(hops, "_PUSH", {})
+    par = SimpleNamespace(attn_tp_size=4, moe_dense_tp_size=1, attn_tp_group="g")
+    both = {"dp.attn_tp_push", "dp.attn_tp_fused_rs_norm"}
+    target, summary = hops.build_hops(par, both, (8, 16))
+    draft, _ = hops.build_hops(par, both, range(1, 4))
+    assert summary == "push"
+    assert made == [("g", True)]  # one object (one workspace request) per process
+    assert built == [[8, 16], [1, 2, 3]]  # each build adds its rows
+    assert target.collectives is draft.collectives and target.fused_rs_norm
+    # no slot: the stock copy; attention TP 1: SGLang's boundary, nothing requested
+    stock, none = hops.build_hops(par, set(), (8,))
+    assert type(stock) is hops.TpHops and stock.is_stock and none is None
+    one = SimpleNamespace(attn_tp_size=1, moe_dense_tp_size=1, attn_tp_group="g")
+    assert type(hops.build_hops(one, both, (8,))[0]) is DpHops
+    assert len(made) == 1

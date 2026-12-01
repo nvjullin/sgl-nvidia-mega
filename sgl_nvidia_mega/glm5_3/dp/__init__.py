@@ -200,7 +200,7 @@ def build_target(model, hf_config, ctx):
 
     from sgl_nvidia_mega.glm5_3.dp import moe, tp1_proj
     from sgl_nvidia_mega.glm5_3.dp.executor import DpProviders, DpVerify
-    from sgl_nvidia_mega.glm5_3.dp.hops import hops_for
+    from sgl_nvidia_mega.glm5_3.dp.hops import build_hops
     from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
     rank0 = get_parallel().tp_rank == 0
@@ -279,8 +279,11 @@ def build_target(model, hf_config, ctx):
         )
     else:
         mlp = None
-    # at attention TP > 1 the step holds the residual (dp.hops.TpHops)
-    hops = hops_for(get_parallel())
+    # at attention TP > 1 the step holds the residual (dp.hops.TpHops), on the
+    # attention-TP push collectives with dp.attn_tp_push
+    hops, collectives = build_hops(get_parallel(), SLOTS, widths)
+    if collectives is not None and rank0:
+        logger.info("NVIDIA megakernel: GLM-5.3 %s", collectives)
     providers = {
         w: DpProviders(hops=hops) if mlp is None else DpProviders(hops=hops, mlp=mlp)
         for w in widths

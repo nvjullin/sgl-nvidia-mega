@@ -49,7 +49,9 @@ SGLANG_READS = {
         "is_idle",
     ),
     "srt/model_executor/runner_utils/capture_mode.py": ("get_is_capture_mode",),
-    "srt/runtime_context.py": ("get_parallel",),
+    "srt/runtime_context.py": ("get_parallel", "get_exec", "get_spec"),
+    "srt/arg_groups/fields/*.py": ("speculative_num_draft_tokens", "cuda_graph_config"),
+    "srt/model_executor/cuda_graph_config.py": ("decode", "max_bs"),
     "srt/speculative/eagle_info.py": ("EagleDraftExtendInput", "kv_only"),
     "srt/utils/common.py": ("BumpAllocator",),
     "srt/eplb/expert_distribution.py": (
@@ -232,19 +234,28 @@ def layer_reasons(nextn) -> list[str]:
 def build_draft(model, hf_config, ctx) -> DpDraft:
     """The draft's steps: the MoE router on the tiny GEMM with ``dp.router_tiny_gemm``,
     every other group stock."""
-    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 
     from sgl_nvidia_mega.glm5_3.dp import moe, router
-    from sgl_nvidia_mega.glm5_3.dp.hops import hops_for
+    from sgl_nvidia_mega.glm5_3.dp.hops import build_hops
     from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
-    providers = DpProviders(hops=hops_for(get_parallel()))
+    parallel = get_parallel()
+    # draft decode runs one row a request and draft extend a request's draft tokens, up
+    # to the decode graphs' batch size (off the width grid): every DP group row count up
+    # to the widest of them
+    max_bs = int(get_exec().graph.cuda_graph_config.decode.max_bs or 1)
+    tokens = int(get_spec().speculative_num_draft_tokens or 1)
+    group_rows = range(1, max(max(ctx.widths), max_bs * tokens) + 1)
+    hops, collectives = build_hops(parallel, SLOTS, group_rows)
+    if collectives is not None and parallel.tp_rank == 0:
+        logger.info("NVIDIA megakernel: GLM-5.3 draft %s", collectives)
+    providers = DpProviders(hops=hops)
     tiny = "dp.router_tiny_gemm" in SLOTS
     mask = router.SLOT in SLOTS
     if mask:
-        # draft decode runs one row a request (off the width grid): every MoE input
-        # row count up to the widest step's
-        attn_tp = get_parallel().attn_tp_size
+        # the MoE input: a DP group's rows over the attention TP ranks
+        attn_tp = parallel.attn_tp_size
         rows = range(1, -(-max(ctx.widths) // attn_tp) + 1)
         done = router.build(model, list(rows))
         if get_parallel().tp_rank == 0:

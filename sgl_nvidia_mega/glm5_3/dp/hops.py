@@ -221,3 +221,35 @@ def tp_hops_reason(parallel) -> Optional[str]:
             "DP-gathered rows (served at moe_dense_tp_size 1)"
         )
     return None
+
+
+# The attention-TP push collectives of this process (one per attention-TP group: the
+# target and the NextN draft share its workspace and phase word), made by the first build
+# that asks for them.
+_PUSH = {}
+
+
+def attn_tp_collectives(parallel, *, fused_rs_norm: bool, rows) -> object:
+    """The process's ``dp.attn_tp.AttnTpPush`` on SGLang's attention-TP group, made on
+    first use (a collective: it requests the group's workspace) and built for the group
+    row counts ``rows`` (each call adds its rows)."""
+    from sgl_nvidia_mega.glm5_3.dp.attn_tp import AttnTpPush
+
+    push = _PUSH.get("attn_tp")
+    if push is None:
+        push = _PUSH["attn_tp"] = AttnTpPush(
+            parallel.attn_tp_group, fused_rs_norm=fused_rs_norm
+        )
+    push.build(rows)
+    return push
+
+
+def build_hops(parallel, slots, rows):
+    """The ``hops`` group a build serves ``rows`` (DP group row counts) with: ``hops_for``
+    with the attention-TP push collectives when slot ``dp.attn_tp_push`` is requested
+    and ``TpHops`` serves the setup. Returns (hops, summary or None)."""
+    if "dp.attn_tp_push" not in slots or tp_hops_reason(parallel) is not None:
+        return hops_for(parallel), None
+    fused = "dp.attn_tp_fused_rs_norm" in slots
+    push = attn_tp_collectives(parallel, fused_rs_norm=fused, rows=rows)
+    return hops_for(parallel, push, fused_rs_norm=fused), push.summary()
