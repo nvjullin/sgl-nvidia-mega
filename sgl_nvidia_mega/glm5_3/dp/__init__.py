@@ -22,7 +22,7 @@ logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "srt/runtime_context.py": ("get_parallel", "tp_rank"),
+    "srt/runtime_context.py": ("get_parallel", "tp_rank", '"attn_tp_size"'),
     "srt/kernel_plugins/nvidia/binding.py": ("device_isa",),
     # BuildContext
     "kernels/plugin_kernels/nvidia/spec.py": ("widths", "binding"),
@@ -154,9 +154,16 @@ def model_reasons(model) -> list[str]:
     from sgl_nvidia_mega.glm5_3.dp import moe
     from sgl_nvidia_mega.glm5_3.runtime import DP_SLOTS, SLOTS
 
+    reasons = []
     if SLOTS & set(DP_SLOTS):
-        return [f"glm5_3/dp: {r}" for r in moe.layer_reasons(model)]
-    return []
+        reasons += moe.layer_reasons(model)
+    if "dp.shared_gate_up_silu" in SLOTS:
+        from sgl_nvidia_mega.glm5_3.dp import shared_mlp
+
+        reasons += [
+            f"slot dp.shared_gate_up_silu: {r}" for r in shared_mlp.refusals(model)
+        ]
+    return [f"glm5_3/dp: {r}" for r in reasons]
 
 
 def is_dp_attention(cfg=None) -> bool:
@@ -210,7 +217,18 @@ def build_target(model, hf_config, ctx):
     router_rows = (
         moe.ROUTER_TINY_GEMM_MAX_ROWS if "dp.router_tiny_gemm" in SLOTS else None
     )
-    if transport is not None or router_rows is not None:
+    shared = None
+    if "dp.shared_gate_up_silu" in SLOTS:
+        from sgl_nvidia_mega.glm5_3.dp import shared_mlp
+
+        # the shared expert reads the MoE input: a width's rows over the attention TP
+        # ranks (rounded either way, as the boundary pads)
+        attn_tp = get_parallel().attn_tp_size
+        rows = {w // attn_tp for w in widths} | {-(-w // attn_tp) for w in widths}
+        shared = shared_mlp.build(model, sorted(rows - {0}))
+        if rank0:
+            logger.info("NVIDIA megakernel: GLM-5.3 %s", shared.summary())
+    if transport is not None or router_rows is not None or shared is not None:
         fused_tail = transport is not None and "dp.push_fused_tail" in SLOTS
         fused_recv = fused_tail and "dp.push_fused_recv" in SLOTS
         if fused_tail:
@@ -227,6 +245,7 @@ def build_target(model, hf_config, ctx):
             fused_tail=fused_tail,
             shared_add=fused_tail and "dp.push_fused_shared_add" in SLOTS,
             fused_recv=fused_recv,
+            shared_mlp=shared,
         )
         providers = {w: DpProviders(mlp=mlp) for w in widths}
     else:

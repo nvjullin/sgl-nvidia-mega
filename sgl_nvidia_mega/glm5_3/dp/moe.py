@@ -30,6 +30,9 @@ no single-batch overlap), with two kernel slots:
   output (bit for bit ``shared.add_(routed)``), and with ``dp.push_fused_recv`` the
   dispatch also writes the expert body's routing (``moe_sort``'s outputs) at the
   routing tile learned from an earlier call of the same receive-row count.
+- ``dp.shared_gate_up_silu``: the shared expert's gate_up GEMM and SiLU-mul run in
+  one launch where SGLang's GEMM would take FlashInfer's warp split-K kernel
+  (``shared_mlp``), bit-identical to the GEMM and activation.
 
 Dense layers run the stock MLP body (``executor.DpMlp``).
 """
@@ -170,8 +173,12 @@ class PushMoe:
         fused_tail: bool = False,
         shared_add: bool = False,
         fused_recv: bool = False,
+        shared_mlp=None,
     ) -> None:
         self.transport = transport
+        # the shared expert's gate_up + SiLU-mul in one launch (dp.shared_gate_up_silu:
+        # a shared_mlp.SharedGateUpSilu), or None for SGLang's
+        self.shared_mlp = shared_mlp
         self.router_rows = router_rows
         push = transport is not None
         # the push dispatch quantizes (dp.push_fused_quant)
@@ -218,13 +225,13 @@ class PushMoe:
             if moe.alt_stream is not None:
                 moe.alt_stream.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(moe.alt_stream):
-                    shared_output = moe._forward_shared_experts(hidden_states)
+                    shared_output = self._shared_experts(moe, hidden_states)
                     shared_output.record_stream(moe.alt_stream)
                     shared_event = moe.alt_stream.record_event()
                 if is_in_breakable_cuda_graph():
                     torch.cuda.current_stream().wait_event(shared_event)
             else:
-                shared_output = moe._forward_shared_experts(hidden_states)
+                shared_output = self._shared_experts(moe, hidden_states)
             topk_output = moe.topk(hidden_states, router_logits)
         else:
             topk_output = moe.topk.empty_topk_output(hidden_states.device)
@@ -263,6 +270,13 @@ class PushMoe:
             routed_scaling_factor=moe.routed_scaling_factor,
             fused_in_topk=moe.routed_scaling_factor_fused_in_topk,
         )
+
+    def _shared_experts(self, moe, hidden_states: torch.Tensor):
+        """``moe._forward_shared_experts(hidden_states)``, on the fused gate_up when
+        the slot is built."""
+        if self.shared_mlp is not None:
+            return self.shared_mlp.shared_experts(moe, hidden_states)
+        return moe._forward_shared_experts(hidden_states)
 
     def _gate(self, gate, hidden_states: torch.Tensor) -> torch.Tensor:
         """``MoEGate.forward`` on CUDA without deterministic inference (refused at

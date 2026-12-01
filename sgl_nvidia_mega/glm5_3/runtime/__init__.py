@@ -82,6 +82,8 @@ DP_SLOTS = (
     "dp.push_fused_tail",
     "dp.push_fused_shared_add",
     "dp.push_fused_recv",
+    # the shared expert's gate_up GEMM and SiLU-mul in one launch (dp.shared_mlp)
+    "dp.shared_gate_up_silu",
     "dp.router_tiny_gemm",
     "dp.tp1_proj_tgv",
 )

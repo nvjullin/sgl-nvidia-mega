@@ -700,3 +700,43 @@ def test_the_build_checks_the_tail_hooks(log, monkeypatch, slots, checks, flags)
         else (False,) * 3
     )
     assert got == flags
+
+
+# ---------------------------------------------------------------- dp.shared_gate_up_silu
+
+
+def test_the_shared_expert_runs_on_the_fused_gate_up_when_built(log):
+    calls = []
+    fused = SimpleNamespace(shared_experts=lambda moe, h: calls.append("fused") or "f")
+    stock = SimpleNamespace(
+        _forward_shared_experts=lambda h: calls.append("stock") or "s"
+    )
+    assert moe.PushMoe(shared_mlp=fused)._shared_experts(stock, None) == "f"
+    assert moe.PushMoe()._shared_experts(stock, None) == "s"
+    assert calls == ["fused", "stock"]
+
+
+@pytest.mark.parametrize("attn_tp, rows", [(1, [6, 12, 18]), (4, [1, 2, 3, 4, 5])])
+def test_the_build_compiles_the_shared_gate_up_at_the_moe_input_rows(
+    log, monkeypatch, attn_tp, rows
+):
+    from sgl_nvidia_mega.glm5_3 import dp, runtime
+    from sgl_nvidia_mega.glm5_3.dp import shared_mlp
+
+    built = []
+    monkeypatch.attn_tp = attn_tp
+    monkeypatch.setattr(
+        shared_mlp,
+        "build",
+        lambda model, r: built.append(r) or SimpleNamespace(summary=lambda: "s"),
+    )
+    monkeypatch.setattr(runtime, "SLOTS", frozenset({"dp.shared_gate_up_silu"}))
+    out = dp.build_target(
+        SimpleNamespace(config=None),
+        None,
+        SimpleNamespace(widths=(6, 12, 18), binding=None),
+    )
+    assert built == [rows]
+    group = out.providers[6].mlp
+    assert isinstance(group, moe.PushMoe) and group.shared_mlp is not None
+    assert group.transport is None and group.router_rows is None
