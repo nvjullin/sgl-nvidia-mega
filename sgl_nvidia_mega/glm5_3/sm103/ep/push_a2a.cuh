@@ -87,12 +87,36 @@ SGL_DEVICE bool arrived(const vec_t& v) {
   return v[0] != 0 && v[1] != 0 && v[2] != 0 && v[3] != 0;
 }
 
+/// Bounded cross-GPU wait (fail-stop): a spin reads %globaltimer once every kWaitCheckSpins polls and executes
+/// trap once kWaitTimeoutNs have passed since its first reading, so a peer that never publishes faults this rank
+/// instead of hanging it; nothing past the wait runs, so no partial output is returned. kWaitTimeoutNs is the
+/// Python constant dp.WAIT_TIMEOUT_NS (the spec checks it against SGLang's wait deadline; a unit test pins the two).
+inline constexpr uint64_t kWaitTimeoutNs = 20000000000ull;
+inline constexpr uint32_t kWaitCheckSpins = 1024;
+
+struct WaitClock {
+  uint64_t start = 0;
+  uint32_t spins = 0;
+  SGL_DEVICE void tick() {
+    if ((++spins & (kWaitCheckSpins - 1)) != 0) return;
+    uint64_t now;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+    if (start == 0) {
+      start = now;
+    } else if (now - start > kWaitTimeoutNs) {
+      __trap();
+    }
+  }
+};
+
 /// Spin until vector `vec_offset` at `base` has arrived and, when `tag` is non-zero, carries `tag` in word 0
-/// (bit 0 ignored).
+/// (bit 0 ignored); bounded by WaitClock.
 SGL_DEVICE void poll(vec_t& v, const void* base, int64_t vec_offset, uint32_t tag) {
+  WaitClock clock;
   while (true) {
     device::ptx::ld_relaxed_16B(v, base, vec_offset);
     if (arrived(v) && (tag == 0 || (v[0] & ~1u) == tag)) return;
+    clock.tick();
   }
 }
 

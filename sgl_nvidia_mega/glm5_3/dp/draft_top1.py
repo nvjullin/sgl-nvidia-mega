@@ -32,7 +32,11 @@ The key exchange is SGLang's (``sharded_verify``): one LL multimem launch up to 
 ``_LL_MAX_ROWS`` rows (a power-of-two TP group of at most 16 ranks), a multimem
 all-gather up to ``_MC_MAX_ROWS``, else NCCL. Their symmetric buffers are built by the
 first eager exchange of each; ``build`` makes those exchanges, on every rank, for the
-row counts the draft's graphs reach.
+row counts the draft's graphs reach. Its wait is SGLang's, as is the logits all-gather
+it replaces (SGLang's multimem all-gather, with no deadline), the same as the SGLang
+collectives the stock step bodies run: the LL exchange traps after SGLang's own bound,
+the multimem all-gather and NCCL have none. This package's wait bound
+(``dp.WAIT_TIMEOUT_NS``) is that of its own kernels' waits.
 """
 
 from __future__ import annotations

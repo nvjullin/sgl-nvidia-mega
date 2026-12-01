@@ -36,17 +36,27 @@ def _cfg(tp, dp_size, ep=None, **over):
         disaggregation_mode="decode",
     )
     args.update(tp_size=tp, attn_dp_size=dp_size, ep_size=tp if ep is None else ep)
+    args.update(watchdog_timeout=300.0)
     args.update(over)
     return SimpleNamespace(**args)
 
 
 @pytest.fixture
 def isa(monkeypatch):
-    """SGLang's device_isa, set per test (GB300 by default)."""
+    """SGLang's device_isa (GB300 by default) and wait deadline, set per test; the
+    toolchain and binding checks pass (their own tests are spec's), and the shipped
+    slot list."""
+    from sgl_nvidia_mega.glm5_3 import runtime
+
     mod = ModuleType("sglang.srt.kernel_plugins.nvidia.binding")
     mod.device_isa = lambda: isa.value
+    # SGLang's deadline_s: min(60 s, half the watchdog)
+    mod.deadline_s = lambda watchdog: min(60.0, 0.5 * watchdog)
     isa.value = "sm_103"
     monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    monkeypatch.setattr(spec, "toolchain_reasons", lambda: [])
+    monkeypatch.setattr(spec, "binding_reasons", lambda: [])
+    monkeypatch.setattr(runtime, "SLOTS", frozenset(runtime.SHIPPED_SLOTS))
     return isa
 
 
@@ -77,6 +87,70 @@ def test_each_refusal_is_named(isa, cfg, why):
     reasons = dp.config_reasons(cfg, None)
     assert any(why in r for r in reasons), reasons
     assert all(r.startswith("glm5_3/dp: ") for r in reasons)
+
+
+def test_the_waits_must_fit_sglangs_deadline(isa):
+    # 30 s watchdog -> 15 s deadline, under the kernels' 20 s bound
+    reasons = dp.config_reasons(_cfg(8, 8, watchdog_timeout=30.0), None)
+    assert reasons == [
+        "glm5_3/dp: --watchdog-timeout 30 s leaves a wait deadline of 15 s, under "
+        "the DP kernels' wait bound of 20 s; pass at least 40"
+    ]
+    assert dp.config_reasons(_cfg(8, 8, watchdog_timeout=40.0), None) == []
+
+
+def test_the_toolchain_and_binding_are_checked(isa, monkeypatch):
+    monkeypatch.setattr(spec, "toolchain_reasons", lambda: ["needs CuTe DSL"])
+    monkeypatch.setattr(spec, "binding_reasons", lambda: ["binding lacks X"])
+    assert dp.config_reasons(_cfg(8, 8), None) == [
+        "glm5_3/dp: needs CuTe DSL",
+        "glm5_3/dp: binding lacks X",
+    ]
+
+
+@pytest.mark.parametrize(
+    "slots, why",
+    [
+        ({"dp.push_fused_tail"}, "slot 'dp.push_fused_tail' needs slot 'dp.push_a2a'"),
+        (
+            {"dp.attn_tp_qkv_a_push", "dp.attn_tp_push"},
+            "slot 'dp.attn_tp_qkv_a_push' needs slot 'dp.attn_tp_qkv_a_gather'",
+        ),
+        (
+            {"dp.attn_tp_input_norm_early", "dp.attn_tp_push"},
+            "slot 'dp.attn_tp_input_norm_early' needs slot 'dp.attn_tp_qkv_a_push'",
+        ),
+        ({"dp.attn_tp_fused_rs_norm"}, "needs slot 'dp.attn_tp_push'"),
+        ({"dp.typo"}, "unknown slot 'dp.typo'"),
+    ],
+)
+def test_the_slot_list_is_checked_under_dp_attention(isa, monkeypatch, slots, why):
+    from sgl_nvidia_mega.glm5_3 import runtime
+
+    monkeypatch.setattr(runtime, "SLOTS", frozenset(slots))
+    for reasons in (
+        dp.config_reasons(_cfg(8, 4), None),
+        spec._config_disable_reasons(_cfg(8, 4), None),
+    ):
+        assert any(why in r and r.startswith(runtime.SLOTS_ENV) for r in reasons), (
+            reasons
+        )
+
+
+def test_the_dp_kernels_compile_the_admitted_wait_bound():
+    """Every spin of the push kernels is bounded by kWaitTimeoutNs, the value
+    config_reasons checks against SGLang's deadline."""
+    import re
+    from pathlib import Path
+
+    root = Path(dp.__file__).resolve().parent.parent / "sm103"
+    for rel in ("ep/push_a2a.cuh", "attn_tp/sp_push.cuh"):
+        src = (root / rel).read_text()
+        assert f"kWaitTimeoutNs = {dp.WAIT_TIMEOUT_NS}ull;" in src, rel
+        # every receive loop declares a WaitClock and ticks it
+        loops = re.findall(r"WaitClock clock;\n\s*(?:do \{|while \(true\) \{)", src)
+        spins = re.findall(r"\n\s*(?:do \{|while \(true\) \{)", src)
+        assert len(loops) == len(spins) == src.count("clock.tick();"), rel
 
 
 def test_only_gb300_is_served(isa):

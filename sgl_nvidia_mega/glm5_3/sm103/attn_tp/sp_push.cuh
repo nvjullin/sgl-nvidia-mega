@@ -58,6 +58,28 @@ struct Params {
 /// distributed/communicator.cuh.
 using Lamport = device::distributed::LamportTrait<bf16_t, 8, /*kAtom=*/4>;
 
+/// Bounded cross-GPU wait (fail-stop): a spin reads %globaltimer once every kWaitCheckSpins polls and executes
+/// trap once kWaitTimeoutNs have passed since its first reading, so a peer that never publishes faults this rank
+/// instead of hanging it; nothing past the wait runs, so no partial output is returned. kWaitTimeoutNs is the
+/// Python constant dp.WAIT_TIMEOUT_NS (the spec checks it against SGLang's wait deadline; a unit test pins the two).
+inline constexpr uint64_t kWaitTimeoutNs = 20000000000ull;
+inline constexpr uint32_t kWaitCheckSpins = 1024;
+
+struct WaitClock {
+  uint64_t start = 0;
+  uint32_t spins = 0;
+  SGL_DEVICE void tick() {
+    if ((++spins & (kWaitCheckSpins - 1)) != 0) return;
+    uint64_t now;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(now));
+    if (start == 0) {
+      start = now;
+    } else if (now - start > kWaitTimeoutNs) {
+      __trap();
+    }
+  }
+};
+
 template <typename Vec>
 SGL_DEVICE Vec empty_vec() {
   Vec vec;
@@ -95,6 +117,7 @@ __global__ void reduce_scatter_kernel(const __grid_constant__ Params params) {
   const auto zero = empty_vec<vec_t>();
   for (uint32_t vid = tid; vid < params.local_vecs; vid += num_threads) {
     vec_t vec[kWorldSize];
+    WaitClock clock;
     do {
       bool empty = false;
 #pragma unroll
@@ -103,6 +126,7 @@ __global__ void reduce_scatter_kernel(const __grid_constant__ Params params) {
         empty |= Lamport::has_pos_zero(vec[rank].data());
       }
       if (!empty) break;
+      clock.tick();
     } while (true);
     const auto out = device::reduce_vec(vec);
     device::ptx::st_global_16B(out, params.output, vid);
@@ -169,6 +193,7 @@ reduce_scatter_add_rmsnorm_kernel(const __grid_constant__ Params params, const _
       if (col < norm.row_vecs) {
         const uint32_t vid = row * norm.row_vecs + col;
         vec_t vec[kWorldSize];
+        WaitClock clock;
         do {
           bool empty = false;
 #pragma unroll
@@ -177,6 +202,7 @@ reduce_scatter_add_rmsnorm_kernel(const __grid_constant__ Params params, const _
             empty |= Lamport::has_pos_zero(vec[rank].data());
           }
           if (!empty) break;
+          clock.tick();
         } while (true);
         const vec_t rs = device::reduce_vec(vec);
         vec_t res;
@@ -289,6 +315,7 @@ __global__ __launch_bounds__(kRowVecs / kClusterSize)
   for (uint32_t row = blockIdx.x / kClusterSize; row < rows; row += num_clusters) {
     const uint32_t vid = row * kRowVecs + col;
     vec_t vec[kWorldSize];
+    WaitClock clock;
     do {
       bool empty = false;
 #pragma unroll
@@ -297,6 +324,7 @@ __global__ __launch_bounds__(kRowVecs / kClusterSize)
         empty |= Lamport::has_pos_zero(vec[rank].data());
       }
       if (!empty) break;
+      clock.tick();
     } while (true);
     const vec_t rs = device::reduce_vec(vec);
     vec_t res;
@@ -382,9 +410,12 @@ __global__ void all_gather_kernel(const __grid_constant__ Params params) {
     const uint32_t local_vid = vid - src_rank * params.local_vecs;
     const auto src = poll_base + src_rank * params.stride_bytes;
     vec_t vec;
+    WaitClock clock;
     do {
       device::ptx::ld_relaxed_16B(vec, src, local_vid);
-    } while (Lamport::has_pos_zero(vec.data()));
+      if (!Lamport::has_pos_zero(vec.data())) break;
+      clock.tick();
+    } while (true);
     device::ptx::st_global_16B(vec, params.output, vid);
     device::ptx::st_global_16B(zero, src, local_vid);
   }
@@ -443,9 +474,12 @@ __global__ void all_gather_pushed_seg_rmsnorm_kernel(
       if (col < norm.row_vecs) {
         const uint32_t vid = local_row * norm.row_vecs + col;
         vec_t vec;
+        WaitClock clock;
         do {
           device::ptx::ld_relaxed_16B(vec, src, vid);
-        } while (Lamport::has_pos_zero(vec.data()));
+          if (!Lamport::has_pos_zero(vec.data())) break;
+          clock.tick();
+        } while (true);
         device::ptx::st_global_16B(vec, params.output, row * norm.row_vecs + col);
         device::ptx::st_global_16B(zero, src, vid);
         const bool in_q = col - norm.q_vec0 < norm.q_vecs;
@@ -539,9 +573,12 @@ __global__ void all_gather_push_kernel(const __grid_constant__ Params params) {
     const uint32_t local_vid = vid - src_rank * params.local_vecs;
     const auto src = poll_base + src_rank * params.stride_bytes;
     vec_t vec;
+    WaitClock clock;
     do {
       device::ptx::ld_relaxed_16B(vec, src, local_vid);
-    } while (Lamport::has_pos_zero(vec.data()));
+      if (!Lamport::has_pos_zero(vec.data())) break;
+      clock.tick();
+    } while (true);
     device::ptx::st_global_16B(vec, params.output, vid);
     device::ptx::st_global_16B(zero, src, local_vid);
   }

@@ -504,19 +504,22 @@ def draft_capture_reasons() -> list[str]:
     ]
 
 
-def deadline_reasons(cfg) -> list[str]:
-    """The hops' compiled wait bound must fit SGLang's wait deadline."""
+def deadline_reasons(
+    cfg, wait_s: float = HOP_WAIT_S, waits: str = "the hops'"
+) -> list[str]:
+    """A compiled cross-GPU wait bound (``wait_s``; default: the hops') must fit
+    SGLang's wait deadline."""
     try:
         from sglang.srt.kernel_plugins.nvidia.binding import deadline_s
     except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
         from sglang.srt.megakernels.guards import deadline_s
 
     deadline = deadline_s(cfg.watchdog_timeout)
-    if deadline < HOP_WAIT_S:
+    if deadline < wait_s:
         return [
             f"--watchdog-timeout {cfg.watchdog_timeout:g} s leaves a wait deadline of "
-            f"{deadline:g} s, under the hops' {HOP_WAIT_S:g} s; pass at least "
-            f"{2 * HOP_WAIT_S:g}"
+            f"{deadline:g} s, under {waits} {wait_s:g} s; pass at least "
+            f"{2 * wait_s:g}"
         ]
     return []
 
