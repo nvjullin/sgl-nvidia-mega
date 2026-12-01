@@ -37,6 +37,7 @@ they decline the family.
 from __future__ import annotations
 
 import logging
+import os
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
@@ -72,8 +73,9 @@ SGLANG_READS = {
         "swiglu_limit",
         "is_replicated",
     ),
-    # a quantized dense linear on its own quant method (QUANTIZED_DENSE_UNIT)
-    "srt/layers/linear.py": ("quant_method", "bias", "input_is_parallel"),
+    # a quantized dense linear on its own quant method (QUANTIZED_DENSE_UNIT); input_size:
+    # the dense layer's hidden width (the DENSE_PARITY_ENV test hook)
+    "srt/layers/linear.py": ("quant_method", "bias", "input_is_parallel", "input_size"),
 }
 
 logger = logging.getLogger(__name__)
@@ -106,6 +108,11 @@ PRIORITY_MAX_ROWS = 6
 # checkpoint with quantized dense layers keeps ll.moe on its MoE layers. Without it one
 # such layer declines the family at every MoE layer.
 QUANTIZED_DENSE_UNIT = "ll.moe.quantized_dense"
+# Test hook (serving never sets it): with "1", the family build checks every dense layer
+# that QUANTIZED_DENSE_UNIT serves at every built width: dense_forward against SGLang's
+# DeepseekV2MLP.forward on the same input, bit for bit (dense_parity), and logs the
+# result on every rank.
+DENSE_PARITY_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM_DENSE_PARITY"
 
 
 def _next_power_of_2(n: int) -> int:
@@ -371,6 +378,8 @@ class LlMoeFamily:
                 ", ".join(sorted(set(quantized.values()))),
                 QUANTIZED_DENSE_UNIT,
             )
+        if quantized and os.environ.get(DENSE_PARITY_ENV) == "1":
+            dense_parity({i: self.dense[i] for i in quantized}, self.widths)
         from sgl_nvidia_mega.glm5_3 import units
 
         # listed in units.KNOWN (OPTIONS) and switched on (an opt-in slot: only when listed)
@@ -441,6 +450,44 @@ def dense_forward(mlp, x: torch.Tensor) -> torch.Tensor:
     if quantized_down(mlp):
         return ll.stock_linear("dense_down", mlp.down_proj, h)
     return ll.linear("dense_down", mlp.down_proj, h)
+
+
+def dense_parity(dense: Dict[int, Any], widths) -> list:
+    """Test hook (``DENSE_PARITY_ENV``): for each dense layer of ``dense`` (layer id ->
+    ``DeepseekV2MLP``) and each row count of ``widths``, ``dense_forward`` against the
+    module's own ``forward`` on one random BF16 input of the layer's hidden width, which
+    must be bitwise equal (both return this rank's un-reduced partial: the dense MLP is
+    built with ``reduce_results=False``). Logs one line on every rank and returns the
+    differing ``(layer, rows, max |difference|)``."""
+    rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
+    differ, checked = [], 0
+    with torch.inference_mode():
+        for i, mlp in sorted(dense.items()):
+            device = mlp.down_proj.weight.device
+            generator = torch.Generator(device=device).manual_seed(i)
+            for rows in widths:
+                x = torch.randn(
+                    (rows, mlp.gate_up_proj.input_size),
+                    generator=generator,
+                    device=device,
+                    dtype=torch.bfloat16,
+                )
+                want, got = mlp(x), dense_forward(mlp, x)
+                checked += 1
+                if not torch.equal(want, got):
+                    diff = (want.float() - got.float()).abs().max().item()
+                    differ.append((i, rows, diff))
+    logger.info(
+        "GLM LL MoE dense parity rank=%d: %d of %d (layer, rows) bitwise equal, "
+        "layers %s, rows %s; differ: %s",
+        rank,
+        checked - len(differ),
+        checked,
+        sorted(dense),
+        list(widths),
+        differ or "none",
+    )
+    return differ
 
 
 def priority_stream(device=None) -> torch.cuda.Stream:

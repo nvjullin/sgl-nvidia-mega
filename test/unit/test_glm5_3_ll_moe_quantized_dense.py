@@ -12,7 +12,10 @@ layers. The opt-in slot ``ll.moe.quantized_dense`` serves those layers instead:
 - a quantized ``down_proj`` runs on its own quant method
   (``quant_method.apply(down_proj, x, bias=None)``, the call SGLang's
   ``RowParallelLinear.forward`` makes before its all-reduce), never on ``ll.gemm``,
-  and is not built there; a BF16 one keeps ``ll.linear("dense_down")``.
+  and is not built there; a BF16 one keeps ``ll.linear("dense_down")``;
+- the test hook ``SGLANG_NVIDIA_MEGAKERNEL_GLM_DENSE_PARITY`` (the GPU check of the
+  served dense layers against SGLang's own forward) runs at the build only when set,
+  and reports every differing (layer, rows).
 """
 
 import sys
@@ -236,3 +239,68 @@ def test_a_bf16_down_proj_keeps_ll_linear(monkeypatch):
     _gate_up_and_act(mlp, [])
     moe.dense_forward(mlp, torch.ones(2, 4))
     assert seen == [("dense_down", mlp.down_proj)]
+
+
+# ------------------------------------------------------------------ the parity test hook
+
+
+class _GateUp:
+    """A gate_up_proj of hidden width 4 (``input_size``, as SGLang's linears)."""
+
+    input_size = 4
+
+    def __call__(self, x):
+        return x * 2, None
+
+
+class _CallableMLP(_FakeMLP):
+    """A quantized dense MLP whose own forward is the plain path ``dense_forward``
+    copies, plus ``skew`` (0: equal; else the module's output moves by it)."""
+
+    def __init__(self, skew=0.0):
+        super().__init__(FP8)
+        self.gate_up_proj = _GateUp()
+        self.act_fn = lambda h: h * 3
+        self.skew = skew
+
+    def __call__(self, x):
+        h = self.act_fn(self.gate_up_proj(x)[0])
+        return (
+            self.down_proj.quant_method.apply(self.down_proj, h, bias=None) + self.skew
+        )
+
+
+def _parity_mlp(skew=0.0):
+    return _CallableMLP(skew)
+
+
+def test_the_parity_hook_finds_the_copy_equal(caplog):
+    dense = {0: _parity_mlp(), 2: _parity_mlp()}
+    with caplog.at_level("INFO", logger=moe.logger.name):
+        assert moe.dense_parity(dense, (6, 12)) == []
+    assert "rank=0: 4 of 4 (layer, rows) bitwise equal" in caplog.text
+    assert "layers [0, 2], rows [6, 12]; differ: none" in caplog.text
+
+
+def test_the_parity_hook_names_each_difference(caplog):
+    dense = {0: _parity_mlp(), 1: _parity_mlp(skew=0.5)}
+    with caplog.at_level("INFO", logger=moe.logger.name):
+        differ = moe.dense_parity(dense, (6,))
+    assert [(i, rows) for i, rows, _ in differ] == [(1, 6)]
+    assert differ[0][2] > 0
+    assert "rank=0: 1 of 2 (layer, rows) bitwise equal" in caplog.text
+
+
+def test_the_build_runs_the_parity_hook_only_when_set(monkeypatch):
+    monkeypatch.setattr(ll, "build_linear", lambda *a, **kw: None)
+    runs = []
+    monkeypatch.setattr(
+        moe, "dense_parity", lambda dense, widths: runs.append((sorted(dense), widths))
+    )
+    family = moe.LlMoeFamily({}, {0: _FakeMLP(FP8), 1: _FakeMLP(torch.bfloat16)})
+    monkeypatch.delenv(moe.DENSE_PARITY_ENV, raising=False)
+    family.compile([6])
+    assert runs == []
+    monkeypatch.setenv(moe.DENSE_PARITY_ENV, "1")
+    family.compile([6, 12])
+    assert runs == [([0], (6, 12))]
