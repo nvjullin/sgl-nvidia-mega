@@ -705,3 +705,57 @@ def test_the_build_serves_the_widths_the_decode_graphs_capture(
     assert dp.captured_widths(offered, 6) == want
     # DEP8 decode (32 requests a rank, 6 tokens) verifies 192 rows a step
     assert spec.SPEC.max_rows >= dp.MAX_ROWS >= 192
+
+
+@pytest.mark.parametrize(
+    "flags, push_rows, refused, want_layers, want_rows",
+    [
+        ({"qkv_a_push": 1}, [1, 2, 4], {}, {10, 11}, [1, 2, 4]),
+        ({"qkv_a_push": 1}, [1, 2], {11: ["forward hooks"]}, {10}, [1, 2]),
+        ({}, None, {}, None, None),  # no qkv_a push: nothing to trigger
+    ],
+)
+def test_the_early_input_norm_serves_the_push_layers_sglangs_jit_norm_runs(
+    monkeypatch, caplog, flags, push_rows, refused, want_layers, want_rows
+):
+    import torch
+
+    from sgl_nvidia_mega.glm5_3 import dp as dp_mod
+    from sgl_nvidia_mega.glm5_3.dp import hops
+    from sgl_nvidia_mega.glm5_3.sm103.attn_tp import rmsnorm_early
+
+    built = []
+    monkeypatch.setattr(
+        rmsnorm_early,
+        "reasons",
+        lambda norm, dtype: (
+            refused.get(norm, []) if dtype is torch.bfloat16 else ["dtype"]
+        ),
+    )
+    monkeypatch.setattr(
+        rmsnorm_early,
+        "build",
+        lambda hidden, dtype, rows: (
+            built.append((hidden, dtype, list(rows))) or "built"
+        ),
+    )
+    layers = [
+        SimpleNamespace(input_layernorm=i, self_attn=SimpleNamespace(layer_id=i))
+        for i in (9, 10, 11)
+    ]
+    model = SimpleNamespace(
+        model=SimpleNamespace(layers=layers, start_layer=0, end_layer=3),
+        config=SimpleNamespace(hidden_size=6144),
+    )
+    h = hops.TpHops(slice_inputs=frozenset({10, 11}))
+    attention = SimpleNamespace(pushes_qkv_a="pushes")
+    caplog.set_level("INFO")
+    dp_mod._early_norm(model, h, attention, flags, push_rows, rank0=True)
+    if want_layers is None:
+        assert h.early_norm is None and built == []
+        assert "not applied: no qkv_a push GEMM" in caplog.text
+    else:
+        assert h.early_norm == (frozenset(want_layers), "pushes")
+        assert built == [(6144, torch.bfloat16, want_rows)]
+    if refused:
+        assert "layer 11: forward hooks" in caplog.text

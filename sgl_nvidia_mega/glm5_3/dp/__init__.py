@@ -273,7 +273,7 @@ def _attention_tp(model, ctx, widths, rank0):
     )
     if collectives is not None and rank0:
         logger.info("NVIDIA megakernel: GLM-5.3 %s", collectives.summary())
-    qkv = None
+    qkv = push_rows = None
     if gather:
         # the push GEMM projects this rank's rows of a width
         push_rows = (
@@ -295,7 +295,54 @@ def _attention_tp(model, ctx, widths, rank0):
     attention = build_attention(
         model, SLOTS, widths, rank0=rank0, qkv=qkv, collectives=collectives
     )
+    if EARLY_NORM_SLOT in SLOTS:
+        _early_norm(model, hops, attention, flags, push_rows, rank0)
     return hops, collectives, attention
+
+
+# the input add + RMSNorm of a qkv_a push layer triggers the push GEMM at its start
+# (dp.hops.TpHops.early_norm)
+EARLY_NORM_SLOT = "dp.attn_tp_input_norm_early"
+
+
+def _early_norm(model, hops, attention, flags, push_rows, rank0) -> None:
+    """Set ``hops.early_norm`` for the layers whose input norm is SGLang's JIT fused add
+    + RMSNorm (``rmsnorm_early.reasons``), compiled for the slice rows the qkv_a push
+    projects; logs what it serves or why not."""
+    from sgl_nvidia_mega.glm5_3.sm103.attn_tp import rmsnorm_early
+
+    why = []
+    if "qkv_a_push" not in flags or not push_rows:
+        why.append("no qkv_a push GEMM")
+    elif attention is None or not hasattr(attention, "pushes_qkv_a"):
+        why.append("no attention copy")
+    layers = set()
+    if not why:
+        mm = model.model
+        for i in range(mm.start_layer, mm.end_layer):
+            layer = mm.layers[i]
+            if layer.self_attn.layer_id not in hops.slice_inputs:
+                continue
+            refused = rmsnorm_early.reasons(layer.input_layernorm, torch.bfloat16)
+            if refused:
+                why.append(f"layer {layer.self_attn.layer_id}: {'; '.join(refused)}")
+            else:
+                layers.add(layer.self_attn.layer_id)
+    if layers:
+        built = rmsnorm_early.build(model.config.hidden_size, torch.bfloat16, push_rows)
+        hops.early_norm = (frozenset(layers), attention.pushes_qkv_a)
+    if rank0:
+        logger.info(
+            "NVIDIA megakernel: GLM-5.3 %s: %s",
+            EARLY_NORM_SLOT,
+            (
+                f"{len(layers)} layers' input norms trigger the qkv_a push GEMM at their "
+                f"start ({built})"
+                if layers
+                else "not applied"
+            )
+            + (f"; not applied: {'; '.join(why)}" if why else ""),
+        )
 
 
 def build_target(model, hf_config, ctx):

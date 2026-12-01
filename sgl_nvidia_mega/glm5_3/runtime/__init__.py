@@ -104,6 +104,9 @@ DP_SLOTS = (
     "dp.attn_tp_qkv_a_gather",
     "dp.attn_tp_qkv_a_push",
     "dp.attn_tp_oproj_push",
+    # at attention TP > 1: a qkv_a push layer's input add + RMSNorm lets the push GEMM
+    # launch at its start (sm103/attn_tp/rmsnorm_early, dp.hops.TpHops)
+    "dp.attn_tp_input_norm_early",
     # at attention TP > 1: the indexer's top-k computed on each rank's share of the
     # verify rows and gathered (dp.indexer_split, from 28 rows), and the top-k build
     # that drops its scores from L2 after their last read
@@ -139,6 +142,7 @@ SLOT_NEEDS = (
     ("dp.attn_tp_qkv_a_push", "dp.attn_tp_qkv_a_gather"),
     ("dp.attn_tp_qkv_a_push", "dp.attn_tp_push"),
     ("dp.attn_tp_oproj_push", "dp.attn_tp_fused_rs_norm"),
+    ("dp.attn_tp_input_norm_early", "dp.attn_tp_qkv_a_push"),
 )
 
 

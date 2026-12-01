@@ -170,6 +170,21 @@ class TpAttention:
                     )
         return not why
 
+    def pushes_qkv_a(self, layer, x: torch.Tensor, step: LayerContext) -> bool:
+        """Whether this step's first launch for ``layer`` is the qkv_a push GEMM on
+        ``x``, this rank's slice of the rows (host state only): the width runs the
+        attention copy, the layer's projection is gathered and the push takes it."""
+        qkv = getattr(self.steps, "qkv", None)
+        if qkv is None or qkv.collectives is None:
+            return False
+        weight = qkv.weights.get(layer.self_attn.layer_id)
+        if weight is None or x.dtype != torch.bfloat16 or not x.is_contiguous():
+            return False
+        if not self._copied(int(step.forward_batch.input_ids.shape[0]), step):
+            return False
+        n, k = weight.shape
+        return x.shape[-1] == k and qkv.collectives.qkv_a_push_applies(x.shape[0], n, k)
+
     def forward(self, layer, x, prev_topk_indices, step: LayerContext):
         """The attention output (R rows of partial sums over the attention-TP group,
         or the o_proj push's placeholder) and the top-k indices this layer hands to
