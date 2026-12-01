@@ -18,6 +18,7 @@ parity switch (``runtime.parity``).
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import torch
@@ -25,6 +26,8 @@ from sglang.kernels.plugin_kernels.nvidia.spec import Step
 
 from sgl_nvidia_mega.glm5_3.dp.executor import DpProviders, LayerContext, run_layer
 from sgl_nvidia_mega.glm5_3.runtime import parity
+
+logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
@@ -231,11 +234,25 @@ def build_draft(model, hf_config, ctx) -> DpDraft:
     every other group stock."""
     from sglang.srt.runtime_context import get_parallel
 
-    from sgl_nvidia_mega.glm5_3.dp import moe
+    from sgl_nvidia_mega.glm5_3.dp import moe, router
     from sgl_nvidia_mega.glm5_3.dp.hops import hops_for
     from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
     providers = DpProviders(hops=hops_for(get_parallel()))
-    if "dp.router_tiny_gemm" in SLOTS:
-        providers.mlp = moe.PushMoe(None, router_rows=moe.ROUTER_TINY_GEMM_MAX_ROWS)
+    tiny = "dp.router_tiny_gemm" in SLOTS
+    mask = router.SLOT in SLOTS
+    if mask:
+        # draft decode runs one row a request (off the width grid): every MoE input
+        # row count up to the widest step's
+        attn_tp = get_parallel().attn_tp_size
+        rows = range(1, -(-max(ctx.widths) // attn_tp) + 1)
+        done = router.build(model, list(rows))
+        if get_parallel().tp_rank == 0:
+            logger.info("NVIDIA megakernel: GLM-5.3 draft %s: %s", router.SLOT, done)
+    if tiny or mask:
+        providers.mlp = moe.PushMoe(
+            None,
+            router_rows=moe.ROUTER_TINY_GEMM_MAX_ROWS if tiny else None,
+            mask_padded_rows=mask,
+        )
     return DpDraft(model, ctx.widths, providers)

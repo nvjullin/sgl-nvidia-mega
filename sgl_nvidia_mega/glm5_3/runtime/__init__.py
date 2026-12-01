@@ -85,6 +85,8 @@ DP_SLOTS = (
     # the shared expert's gate_up GEMM and SiLU-mul in one launch (dp.shared_mlp)
     "dp.shared_gate_up_silu",
     "dp.router_tiny_gemm",
+    # the router masks the CUDA graph's padded rows in its own launch (dp.router)
+    "dp.router_mask_padded_rows",
     "dp.tp1_proj_tgv",
 )
 SHIPPED_SLOTS += DP_SLOTS

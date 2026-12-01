@@ -97,6 +97,8 @@ SERVER_ARGS = {
     "enable_single_batch_overlap": frozenset(_OFF),
 }
 ENV = {"SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO": False}
+# the slots that put the NextN draft's MoE layer on dp.moe.PushMoe (dp.draft)
+DRAFT_MOE_SLOTS = frozenset({"dp.router_tiny_gemm", "dp.router_mask_padded_rows"})
 
 
 def attention_tp_size(cfg) -> int:
@@ -142,12 +144,15 @@ def config_reasons(cfg, hf_config) -> list[str]:
 def model_reasons(model) -> list[str]:
     """This rank's reasons the loaded target or draft cannot run, at load."""
     if type(model).__name__ == "GlmMoeDsaForCausalLMNextN":
-        from sgl_nvidia_mega.glm5_3.dp import draft
+        from sgl_nvidia_mega.glm5_3.dp import draft, router
         from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
-        if "dp.router_tiny_gemm" in SLOTS:
-            return [f"glm5_3/dp: {r}" for r in draft.layer_reasons(model)]
-        return []
+        reasons = []
+        if SLOTS & DRAFT_MOE_SLOTS:
+            reasons += draft.layer_reasons(model)
+        if router.SLOT in SLOTS:
+            reasons += [f"slot {router.SLOT}: {r}" for r in router.refusals(model)]
+        return [f"glm5_3/dp: {r}" for r in reasons]
     inner = getattr(model, "model", None)
     if type(inner).__name__ != "DeepseekV2Model":
         return [
@@ -168,6 +173,10 @@ def model_reasons(model) -> list[str]:
         reasons += [
             f"slot dp.shared_gate_up_silu: {r}" for r in shared_mlp.refusals(model)
         ]
+    from sgl_nvidia_mega.glm5_3.dp import router
+
+    if router.SLOT in SLOTS:
+        reasons += [f"slot {router.SLOT}: {r}" for r in router.refusals(model)]
     return [f"glm5_3/dp: {r}" for r in reasons]
 
 
@@ -223,18 +232,32 @@ def build_target(model, hf_config, ctx):
     router_rows = (
         moe.ROUTER_TINY_GEMM_MAX_ROWS if "dp.router_tiny_gemm" in SLOTS else None
     )
+    # the MoE input's rows: a width's rows over the attention TP ranks (rounded either
+    # way, as the boundary pads)
+    attn_tp = get_parallel().attn_tp_size
+    moe_rows = sorted(
+        ({w // attn_tp for w in widths} | {-(-w // attn_tp) for w in widths}) - {0}
+    )
     shared = None
     if "dp.shared_gate_up_silu" in SLOTS:
         from sgl_nvidia_mega.glm5_3.dp import shared_mlp
 
-        # the shared expert reads the MoE input: a width's rows over the attention TP
-        # ranks (rounded either way, as the boundary pads)
-        attn_tp = get_parallel().attn_tp_size
-        rows = {w // attn_tp for w in widths} | {-(-w // attn_tp) for w in widths}
-        shared = shared_mlp.build(model, sorted(rows - {0}))
+        shared = shared_mlp.build(model, moe_rows)
         if rank0:
             logger.info("NVIDIA megakernel: GLM-5.3 %s", shared.summary())
-    if transport is not None or router_rows is not None or shared is not None:
+    mask_padded_rows = "dp.router_mask_padded_rows" in SLOTS
+    if mask_padded_rows:
+        from sgl_nvidia_mega.glm5_3.dp import router
+
+        done = router.build(model, moe_rows)
+        if rank0:
+            logger.info("NVIDIA megakernel: GLM-5.3 %s: %s", router.SLOT, done)
+    if (
+        transport is not None
+        or router_rows is not None
+        or shared is not None
+        or mask_padded_rows
+    ):
         fused_tail = transport is not None and "dp.push_fused_tail" in SLOTS
         fused_recv = fused_tail and "dp.push_fused_recv" in SLOTS
         if fused_tail:
@@ -252,6 +275,7 @@ def build_target(model, hf_config, ctx):
             shared_add=fused_tail and "dp.push_fused_shared_add" in SLOTS,
             fused_recv=fused_recv,
             shared_mlp=shared,
+            mask_padded_rows=mask_padded_rows,
         )
     else:
         mlp = None

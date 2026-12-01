@@ -174,6 +174,7 @@ class PushMoe:
         shared_add: bool = False,
         fused_recv: bool = False,
         shared_mlp=None,
+        mask_padded_rows: bool = False,
     ) -> None:
         self.transport = transport
         # the shared expert's gate_up + SiLU-mul in one launch (dp.shared_gate_up_silu:
@@ -189,6 +190,9 @@ class PushMoe:
         self.fused_tail = fused_tail and push
         self.shared_add = shared_add and self.fused_tail
         self.fused_recv = fused_recv and self.fused_tail
+        # the router masks the graph's padded rows in its own launch
+        # (dp.router_mask_padded_rows: dp.router.route)
+        self.mask_padded_rows = mask_padded_rows
         self._dense = DpMlp()
 
     def forward(self, layer, x, buffer: Optional[torch.Tensor], step: LayerContext):
@@ -232,7 +236,12 @@ class PushMoe:
                     torch.cuda.current_stream().wait_event(shared_event)
             else:
                 shared_output = self._shared_experts(moe, hidden_states)
-            topk_output = moe.topk(hidden_states, router_logits)
+            if self.mask_padded_rows:
+                from sgl_nvidia_mega.glm5_3.dp import router
+
+                topk_output = router.route(moe.topk, hidden_states, router_logits)
+            else:
+                topk_output = moe.topk(hidden_states, router_logits)
         else:
             topk_output = moe.topk.empty_topk_output(hidden_states.device)
 

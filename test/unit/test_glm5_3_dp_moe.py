@@ -743,3 +743,27 @@ def test_the_build_compiles_the_shared_gate_up_at_the_moe_input_rows(
     group = out.providers[6].mlp
     assert isinstance(group, moe.PushMoe) and group.shared_mlp is not None
     assert group.transport is None and group.router_rows is None
+
+
+@pytest.mark.parametrize("attn_tp, rows", [(1, [6, 12, 18]), (4, [1, 2, 3, 4, 5])])
+def test_the_router_mask_builds_at_the_moe_input_rows_and_routes_the_moe(
+    log, monkeypatch, attn_tp, rows
+):
+    from sgl_nvidia_mega.glm5_3 import dp, runtime
+    from sgl_nvidia_mega.glm5_3.dp import router
+
+    built = []
+    monkeypatch.attn_tp = attn_tp
+    monkeypatch.setattr(router, "build", lambda model, r: built.append(r) or "b")
+    monkeypatch.setattr(runtime, "SLOTS", frozenset({router.SLOT}))
+    out = dp.build_target(
+        SimpleNamespace(config=None),
+        None,
+        SimpleNamespace(widths=(6, 12, 18), binding=None),
+    )
+    assert built == [rows]
+    group = out.providers[6].mlp
+    assert isinstance(group, moe.PushMoe) and group.mask_padded_rows
+    assert group.transport is None and group.router_rows is None
+    assert router.SLOT in runtime.DP_SLOTS
+    assert not moe.PushMoe().mask_padded_rows
