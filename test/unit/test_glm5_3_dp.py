@@ -4,9 +4,9 @@
 
 - the spec selects the branch whenever DP attention is on, before the TP-size
   branches (DP attention at TP16 is not the Rubin TP16 path);
-- the branch admits attention TP 1 at TP 8 / 16 and attention TP 4 at TP 16 / 32,
-  with EP = TP, the one-sided NVLink all-to-all and the CuTe DSL MoE runner, on GB300,
-  in the decode role of a PD deployment or without PD, and names every refusal;
+- the branch admits TP 4 to 32 in DP groups of any attention TP size, with EP = TP,
+  the one-sided NVLink all-to-all and the CuTe DSL MoE runner, on GB300, in the
+  decode role of a PD deployment or without PD, and names every refusal;
 - the TP branches refuse expert parallelism, which the spec now lists as a feature;
 - the built target (``dp.executor.DpVerify``) hands back every step no kernel family
   serves, runs the stock copy only for the graph runner's warm-up steps under the
@@ -52,8 +52,8 @@ def isa(monkeypatch):
 
 @pytest.mark.parametrize(
     "tp, dp_size",
-    [(8, 8), (16, 16), (16, 4), (32, 8)],
-    ids=["dep8", "dep16", "mid", "ep32"],
+    [(4, 4), (4, 2), (8, 8), (8, 4), (16, 16), (16, 4), (32, 8), (32, 32)],
+    ids=["dep4", "tp4-dp2", "dep8", "tp8-dp4", "dep16", "mid", "ep32", "dep32"],
 )
 def test_the_served_layouts_are_admitted(isa, tp, dp_size):
     assert dp.config_reasons(_cfg(tp, dp_size), None) == []
@@ -63,9 +63,9 @@ def test_the_served_layouts_are_admitted(isa, tp, dp_size):
 @pytest.mark.parametrize(
     "cfg, why",
     [
-        (_cfg(8, 4), "attention TP 2"),
-        (_cfg(32, 32), "attention TP 1"),
-        (_cfg(4, 2), "TP4 with DP attention"),
+        (_cfg(8, 3), "attention DP 3 does not divide TP8"),
+        (_cfg(2, 2), "TP2 with DP attention"),
+        (_cfg(64, 8), "TP64 with DP attention"),
         (_cfg(32, 8, ep=8), "EP size 8"),
         (_cfg(8, 8, moe_runner_backend="flashinfer_trtllm"), "moe_runner_backend"),
         (_cfg(8, 8, moe_a2a_backend="deepep"), "moe_a2a_backend"),

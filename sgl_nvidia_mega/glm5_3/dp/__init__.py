@@ -4,10 +4,10 @@
 DP-attention branch (``spec._config_disable_reasons`` / ``_build`` select it whenever
 the server runs DP attention, before any TP-size branch).
 
-Layouts: attention TP 1 (one attention rank per DP group, e.g. 8 or 16 GPUs with EP 8 /
-16) and attention TP 4 (four attention ranks per DP group, e.g. DP 8 x attention TP 4
-with EP 32), the MoE on FlashInfer's one-sided NVLink all-to-all with the CuTe DSL
-runner (the NextN draft's MoE on TRT-LLM), MTP with top-1 drafts.
+Layouts: TP 4 to 32 split into DP groups of any attention TP size (e.g. DP 8 x attention
+TP 1, or DP 8 x attention TP 4), the MoE expert-parallel over the whole TP group on
+FlashInfer's one-sided NVLink all-to-all with the CuTe DSL runner (the NextN draft's MoE
+on TRT-LLM), MTP with top-1 drafts.
 
 The built object (``executor.DpVerify``) runs the target's verify step as step
 groups whose stock bodies reproduce SGLang's forward; a width no kernel family serves
@@ -63,8 +63,8 @@ SGLANG_READS = {
 
 ISA = "sm_103"
 # tp_size (= ep_size) -> the attention TP sizes served at it
-LAYOUTS = {8: frozenset({1}), 16: frozenset({1, 4}), 32: frozenset({4})}
-TP_SIZES = frozenset(LAYOUTS)
+# TP sizes served (the push all-to-all serves EP 2-32; EP = TP)
+TP_SIZES = frozenset({4, 8, 16, 32})
 
 _OFF = (None, False)
 # Server arguments the DP-attention decode step is built for: argument -> the accepted
@@ -118,13 +118,10 @@ def config_reasons(cfg, hf_config) -> list[str]:
     tp = int(cfg.tp_size)
     dp = int(getattr(cfg, "attn_dp_size", None) or 1)
     ep = int(getattr(cfg, "ep_size", None) or 1)
-    if tp not in LAYOUTS:
-        reasons.append(f"TP{tp} with DP attention: served at TP {sorted(LAYOUTS)}")
-    elif tp % dp or tp // dp not in LAYOUTS[tp]:
-        reasons.append(
-            f"attention TP {tp / dp:g} (TP{tp} / attention DP {dp}): served at "
-            f"{sorted(LAYOUTS[tp])} for TP{tp}"
-        )
+    if tp not in TP_SIZES:
+        reasons.append(f"TP{tp} with DP attention: served at TP {sorted(TP_SIZES)}")
+    if tp % dp:
+        reasons.append(f"attention DP {dp} does not divide TP{tp}")
     if ep != tp:
         reasons.append(f"EP size {ep}: the MoE spans the TP group (EP = TP = {tp})")
     reasons += pinned_reasons(cfg, SERVER_ARGS, ENV)
