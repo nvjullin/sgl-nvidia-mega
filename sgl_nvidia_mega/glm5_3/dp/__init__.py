@@ -142,6 +142,11 @@ def config_reasons(cfg, hf_config) -> list[str]:
 def model_reasons(model) -> list[str]:
     """This rank's reasons the loaded target or draft cannot run, at load."""
     if type(model).__name__ == "GlmMoeDsaForCausalLMNextN":
+        from sgl_nvidia_mega.glm5_3.dp import draft
+        from sgl_nvidia_mega.glm5_3.runtime import SLOTS
+
+        if "dp.router_tiny_gemm" in SLOTS:
+            return [f"glm5_3/dp: {r}" for r in draft.layer_reasons(model)]
         return []
     inner = getattr(model, "model", None)
     if type(inner).__name__ != "DeepseekV2Model":

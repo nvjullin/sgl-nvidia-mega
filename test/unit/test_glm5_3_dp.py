@@ -496,33 +496,178 @@ class _DraftMode:
     def is_decode(self):
         return self.decode
 
+    def is_idle(self):
+        return False
+
+
+class _ExtendInput:
+    def __init__(self, kv_only):
+        self.kv_only = kv_only
+
+
+def _draft_fakes(monkeypatch):
+    _module(
+        monkeypatch,
+        "sglang.srt.speculative.eagle_info",
+        EagleDraftExtendInput=_ExtendInput,
+    )
+
+
+def _draft(monkeypatch, slots=frozenset()):
+    from sgl_nvidia_mega.glm5_3 import runtime
+
+    monkeypatch.setattr(runtime, "SLOTS", frozenset(slots))
+    _parallel(monkeypatch, attn_dp_enabled=True)
+    _draft_fakes(monkeypatch)
+    return draft._build("nextn", None, SimpleNamespace(widths=(6, 12)))
+
 
 @pytest.mark.parametrize(
-    "mode, want",
+    "mode, spec_info, want",
     [
-        (_DraftMode(extend=True), "draft_extend"),
-        (_DraftMode(decode=True), "draft_decode"),
-        (_DraftMode(), None),
+        (_DraftMode(extend=True), None, "draft_extend"),
+        (_DraftMode(decode=True), None, "draft_decode"),
+        (_DraftMode(extend=True), _ExtendInput(kv_only=True), None),
+        (_DraftMode(extend=True), _ExtendInput(kv_only=False), "draft_extend"),
+        (_DraftMode(), None, None),
     ],
 )
-def test_the_draft_runs_its_own_forward_in_every_captured_draft_graph(
-    monkeypatch, capture, mode, want
+def test_the_draft_covers_every_captured_draft_graph(
+    monkeypatch, capture, mode, spec_info, want
 ):
     from sgl_nvidia_mega.glm5_3.dp.draft import DpDraft
 
-    _parallel(monkeypatch, attn_dp_enabled=True)
-    built = draft._build(None, None, SimpleNamespace(widths=(6, 12)))
+    built = _draft(monkeypatch)
     assert isinstance(built, DpDraft) and built.widths == (6, 12)
     assert built.speculative_runtime_hooks is None and built.draft_sampler is None
-    fb = SimpleNamespace(forward_mode=mode)
+    fb = SimpleNamespace(forward_mode=mode, spec_info=spec_info)
     capture.stream = True
     step = built.plan(_ids(4), fb)
     assert (step and (step.mode, step.rows)) == (want and (want, 4))
-    # off the width grid (one row a request), never eager, never on a PP stage
+    # off the width grid (one row a request), never on a PP stage
     assert built.plan(_ids(0), fb) is None
     assert built.plan(_ids(4), fb, pp_proxy_tensors=object()) is None
-    capture.stream = False
+    # eager steps run SGLang's forward (warm-up runs only under the parity switch)
+    capture.stream, capture.mode = False, True
     assert built.plan(_ids(4), fb) is None
-    calls = []
-    out = built.forward(step, lambda *a: calls.append(a) or "logits", "ids", "pos", fb)
-    assert out == "logits" and calls == [("ids", "pos", fb, None)]
+
+
+def test_the_parity_switch_covers_the_draft_warm_up(monkeypatch, capture):
+    from sgl_nvidia_mega.glm5_3.runtime import parity
+
+    monkeypatch.setenv(parity.PARITY_ENV, "1")
+    built = _draft(monkeypatch)
+    fb = SimpleNamespace(forward_mode=_DraftMode(decode=True), spec_info=None)
+    capture.mode = True
+    step = built.plan(_ids(4), fb)
+    assert step.mode == "draft_decode"
+    monkeypatch.setattr(parity, "run_draft", lambda *a: "parity")
+    assert built.forward(step, None, _ids(4), None, fb) == "parity"
+
+
+def test_the_draft_router_takes_the_tiny_gemm_with_the_slot(monkeypatch):
+    from sgl_nvidia_mega.glm5_3.dp import executor, moe
+
+    assert type(_draft(monkeypatch).providers.mlp) is executor.DpMlp
+    group = _draft(monkeypatch, {"dp.router_tiny_gemm"}).providers.mlp
+    assert isinstance(group, moe.PushMoe) and group.transport is None
+    assert group.router_rows == moe.ROUTER_TINY_GEMM_MAX_ROWS
+
+
+def test_the_draft_step_runs_the_nextn_forward_in_order(monkeypatch, capture):
+    import torch
+
+    from sgl_nvidia_mega.glm5_3.dp import draft as dp_draft
+
+    log = []
+
+    class Share:
+        @classmethod
+        def from_mtp_carry(cls, fb):
+            log.append("from_mtp_carry")
+            share = cls()
+            share.topk_indices = "carry"
+            return share
+
+        def update(self, topk):
+            log.append(f"update({topk})")
+
+        def publish(self):
+            log.append("publish")
+
+    class Recorder:
+        def disable_this_region(self):
+            return _Ctx(log, "no_recording")
+
+    _module(
+        monkeypatch,
+        "sglang.srt.eplb.expert_distribution",
+        get_global_expert_distribution_recorder=Recorder,
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.layers.attention.index_topk_share",
+        IndexTopKShareState=Share,
+    )
+    batch = SimpleNamespace(
+        start=lambda fb: log.append("start"),
+        complete_output=lambda h, fb: log.append(f"complete_output({h})") or "c",
+        final_norm=lambda h, fb, norm: log.append(f"final_norm({h}, {norm})") or "n",
+    )
+    _module(monkeypatch, "sglang.srt.layers.layer_boundary.residual", batch=batch)
+    _module(monkeypatch, "sglang.srt.utils.common", BumpAllocator=lambda **kw: "za")
+    monkeypatch.setattr(
+        dp_draft,
+        "run_layer",
+        lambda providers, layer, h, prev, nxt, step: (
+            log.append(
+                f"layer({layer}, {h}, prev={prev}, next={nxt}, za={step.zero_allocator})"
+            )
+            or ("h", "topk")
+        ),
+    )
+    model = SimpleNamespace(
+        embed_input_ids=lambda ids, fb: log.append("embed") or torch.zeros(4, 2),
+        _project_with_target_hidden=lambda h, forward_batch: (
+            log.append("eh_proj") or "x"
+        ),
+        decoder="decoder",
+        shared_head=SimpleNamespace(norm="head_norm"),
+    )
+    nextn = SimpleNamespace(
+        model=model,
+        lm_head="lm_head",
+        logits_processor=lambda ids, h, head, fb: (
+            log.append(f"logits({h}, {head})") or "out"
+        ),
+    )
+    built = dp_draft.DpDraft(nextn, (6,), _stock_providers())
+    fb = SimpleNamespace(forward_mode=_DraftMode(decode=True), spec_info=None)
+    capture.stream = True
+    assert (
+        built.forward(_draft_step("draft_decode", 4), None, _ids(4), "pos", fb) == "out"
+    )
+    assert log == [
+        "embed",
+        "eh_proj",
+        "start",
+        "from_mtp_carry",
+        "enter no_recording",
+        "layer(decoder, x, prev=carry, next=None, za=za)",
+        "exit no_recording",
+        "complete_output(h)",
+        "final_norm(c, head_norm)",
+        "update(topk)",
+        "publish",
+        "logits(n, lm_head)",
+    ]
+
+
+def _stock_providers():
+    from sgl_nvidia_mega.glm5_3.dp import executor
+
+    return executor.DpProviders()
+
+
+def _draft_step(mode, rows):
+    return SimpleNamespace(mode=mode, rows=rows, view=None)

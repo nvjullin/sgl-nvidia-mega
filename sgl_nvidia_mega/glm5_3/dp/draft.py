@@ -1,9 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""The GLM-5.3 NextN draft under DP attention: ``DpDraft`` runs every captured
-draft-decode and draft-extend step on its stock body, the draft model's own forward
-(``original``), so the draft graphs are SGLang's bit for bit. Eager draft steps run
-SGLang's forward directly.
+# Portions Copyright 2023-2024 SGLang Team (Apache-2.0)
+# Adapted from SGLang (Apache-2.0, SGLang Team):
+# python/sglang/srt/models/deepseek_nextn.py (DeepseekModelNextN.forward, DeepseekV3ForCausalLMNextN.forward).
+"""The GLM-5.3 NextN draft under DP attention.
+
+``DpDraft`` runs every captured draft-decode and draft-extend step as SGLang's NextN
+forward does (embedding, the eh projection of the target's hidden states, the draft's
+decoder layer, the final norm, the logits), the decoder layer on the step groups of
+``executor.run_layer``: the stock groups, and with ``dp.router_tiny_gemm`` the MoE
+router on the tiny GEMM up to ``moe.ROUTER_TINY_GEMM_MAX_ROWS`` rows (``moe.PushMoe``
+without a push transport: the draft's MoE dispatch is BF16, which the push does not
+carry). With every group stock the step is SGLang's bit for bit. Eager draft steps run
+SGLang's forward, except the draft graph runners' warm-up runs under the test-only
+parity switch (``runtime.parity``).
 """
 
 from __future__ import annotations
@@ -13,6 +23,9 @@ from typing import Optional
 import torch
 from sglang.kernels.plugin_kernels.nvidia.spec import Step
 
+from sgl_nvidia_mega.glm5_3.dp.executor import DpProviders, LayerContext, run_layer
+from sgl_nvidia_mega.glm5_3.runtime import parity
+
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     # Step, and the BuiltMegakernel members SGLang reads
@@ -20,17 +33,65 @@ SGLANG_READS = {
         "Step",
         "mode",
         "rows",
+        "view",
         "widths",
         "summary",
         "plan",
         "forward",
     ),
-    "srt/model_executor/forward_batch_info.py": ("forward_mode",),
-    # the NextN draft model's forward, which the stock body calls
-    "srt/models/deepseek_nextn.py": ("forward(pp_proxy_tensors)",),
+    "srt/model_executor/forward_batch_info.py": ("forward_mode", "spec_info"),
     "srt/model_executor/forward_mode.py|srt/model_executor/forward_batch_info.py": (
         "is_draft_extend_v2",
         "is_decode",
+        "is_idle",
+    ),
+    "srt/model_executor/runner_utils/capture_mode.py": ("get_is_capture_mode",),
+    "srt/speculative/eagle_info.py": ("EagleDraftExtendInput", "kv_only"),
+    "srt/utils/common.py": ("BumpAllocator",),
+    "srt/eplb/expert_distribution.py": (
+        "get_global_expert_distribution_recorder",
+        "disable_this_region",
+    ),
+    "srt/layers/attention/index_topk_share.py": (
+        "IndexTopKShareState",
+        "from_mtp_carry",
+        "topk_indices",
+        "update",
+        "publish",
+    ),
+    "srt/layers/layer_boundary/residual/batch.py": (
+        "start",
+        "complete_output",
+        "final_norm",
+    ),
+    # the NextN draft model, whose forward the step copies
+    "srt/models/deepseek_nextn.py": (
+        "model",
+        "embed_input_ids",
+        "_project_with_target_hidden",
+        "_project_with_target_hidden(forward_batch)",
+        "decoder",
+        "shared_head",
+        "logits_processor",
+        "lm_head",
+        "residual_batch",
+    ),
+    # the draft's MoE layer (layer_reasons)
+    "srt/models/deepseek_v2.py": (
+        "DeepseekV2MoE",
+        "mlp",
+        "num_fused_shared_experts",
+        "_fuse_shared_experts_inside_sbo",
+        "is_hash",
+    ),
+}
+
+# The SGLang function bodies this module copies, by the digest of their code
+# (test/unit/test_contract.py pins them)
+SGLANG_MIRRORS = {
+    "srt/models/deepseek_nextn.py:DeepseekModelNextN.forward": "c779de58258cf814",
+    "srt/models/deepseek_nextn.py:DeepseekV3ForCausalLMNextN.forward": (
+        "6eb4f3c3f815af1e"
     ),
 }
 
@@ -45,22 +106,36 @@ class DpDraft:
     graph_variants = None
     speculative_runtime_hooks = None
 
-    def __init__(self, widths) -> None:
+    def __init__(self, nextn, widths, providers: DpProviders) -> None:
+        self.nextn = nextn
         self.widths = tuple(widths)
+        self.providers = providers
 
     def summary(self) -> str:
-        return (
-            "NextN draft under DP attention: the captured draft steps on the stock body"
-        )
+        on = "kernels" if self.providers.serves() else "the stock step copy"
+        return f"NextN draft under DP attention: the captured draft steps on {on}"
 
     def plan(self, input_ids, forward_batch, pp_proxy_tensors=None) -> Optional[Step]:
         """A draft step for every captured draft-extend and draft-decode graph (draft
         decode has one row a request, off the width grid: SGLang's dispatch does not
-        check widths), decided alike on every rank at capture; else None."""
-        if pp_proxy_tensors is not None or not torch.cuda.is_current_stream_capturing():
+        check widths), decided alike on every rank at capture; under the parity switch
+        also the draft graph runners' warm-up runs; else None."""
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_is_capture_mode,
+        )
+        from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
+
+        if pp_proxy_tensors is not None:
+            return None
+        if not torch.cuda.is_current_stream_capturing() and not (
+            parity.eager_steps_allowed() and get_is_capture_mode()
+        ):
             return None
         rows = int(input_ids.shape[0])
-        if rows < 1:
+        spec_info = forward_batch.spec_info
+        if rows < 1 or (
+            isinstance(spec_info, EagleDraftExtendInput) and spec_info.kv_only
+        ):
             return None
         mode = forward_batch.forward_mode
         if mode.is_draft_extend_v2():
@@ -78,9 +153,95 @@ class DpDraft:
         forward_batch,
         pp_proxy_tensors=None,
     ):
-        """The draft model's own forward (``original``)."""
-        return original(input_ids, positions, forward_batch, pp_proxy_tensors)
+        """The covered draft step (``original``: the draft model's own forward, for the
+        parity check)."""
+        if not torch.cuda.is_current_stream_capturing():
+            # plan() covers eager steps only under the test-only parity switch
+            return parity.run_draft(
+                self, step, original, input_ids, positions, forward_batch
+            )
+        return self._logits(
+            self.providers, input_ids, positions, forward_batch, step.view
+        )
+
+    def run_stock(self, step: Step, input_ids, positions, forward_batch):
+        """The covered step on every step group's stock body (the parity check)."""
+        return self._logits(DpProviders(), input_ids, positions, forward_batch, None)
+
+    @torch.no_grad()
+    def _logits(self, providers, input_ids, positions, forward_batch, view):
+        """``DeepseekV3ForCausalLMNextN.forward`` of a draft step (not a KV-only
+        extend), on ``providers``."""
+        nextn = self.nextn
+        hidden = self._hidden(providers, input_ids, positions, forward_batch, view)
+        return nextn.logits_processor(input_ids, hidden, nextn.lm_head, forward_batch)
+
+    def _hidden(self, providers, input_ids, positions, forward_batch, view):
+        """``DeepseekModelNextN.forward`` on CUDA without input embeddings."""
+        from sglang.srt.eplb.expert_distribution import (
+            get_global_expert_distribution_recorder,
+        )
+        from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
+        from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+        from sglang.srt.utils.common import BumpAllocator
+
+        mm = self.nextn.model
+        zero_allocator = BumpAllocator(
+            buffer_size=2, dtype=torch.float32, device=input_ids.device
+        )
+        hidden = mm.embed_input_ids(input_ids, forward_batch)
+        if hidden.shape[0] > 0:
+            hidden = mm._project_with_target_hidden(hidden, forward_batch=forward_batch)
+        residual_batch.start(forward_batch)
+        topk_share = IndexTopKShareState.from_mtp_carry(forward_batch)
+        step = LayerContext(
+            forward_batch=forward_batch,
+            positions=positions,
+            zero_allocator=zero_allocator,
+            view=view,
+        )
+        with get_global_expert_distribution_recorder().disable_this_region():
+            hidden, topk_indices = run_layer(
+                providers, mm.decoder, hidden, topk_share.topk_indices, None, step
+            )
+        hidden = residual_batch.complete_output(hidden, forward_batch)
+        if not forward_batch.forward_mode.is_idle():
+            hidden = residual_batch.final_norm(
+                hidden, forward_batch, mm.shared_head.norm
+            )
+        topk_share.update(topk_indices)
+        topk_share.publish()
+        return hidden
+
+
+def layer_reasons(nextn) -> list[str]:
+    """This rank's reasons the draft's MoE layer does not take the path ``moe.PushMoe``
+    copies (without a push transport)."""
+    from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+
+    moe = nextn.model.decoder.mlp
+    if not isinstance(moe, DeepseekV2MoE):
+        return []
+    why = []
+    if moe.num_fused_shared_experts:
+        why.append("fused shared experts")
+    if moe._fuse_shared_experts_inside_sbo:
+        why.append("shared experts inside single-batch overlap")
+    if getattr(moe, "is_hash", False):
+        why.append("hash routing")
+    return [f"the NextN draft's MoE layer: {', '.join(why)}"] if why else []
 
 
 def build_draft(model, hf_config, ctx) -> DpDraft:
-    return DpDraft(ctx.widths)
+    """The draft's steps: the MoE router on the tiny GEMM with ``dp.router_tiny_gemm``,
+    every other group stock."""
+    from sgl_nvidia_mega.glm5_3.dp import moe
+    from sgl_nvidia_mega.glm5_3.runtime import SLOTS
+
+    if "dp.router_tiny_gemm" in SLOTS:
+        providers = DpProviders(
+            mlp=moe.PushMoe(None, router_rows=moe.ROUTER_TINY_GEMM_MAX_ROWS)
+        )
+    else:
+        providers = DpProviders()
+    return DpDraft(model, ctx.widths, providers)

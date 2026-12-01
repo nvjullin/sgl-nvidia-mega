@@ -351,11 +351,7 @@ class DpVerify:
         from sglang.srt.eplb.expert_distribution import (
             get_global_expert_distribution_recorder,
         )
-        from sglang.srt.layers.attention.dsa.utils import (
-            maybe_prefetch_next_full_attention_kv,
-        )
         from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
-        from sglang.srt.layers.layer_boundary.residual import access as residual_access
         from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
         from sglang.srt.model_executor.cuda_graph_config import (
             Backend,
@@ -387,26 +383,44 @@ class DpVerify:
         hidden = mm.embed_tokens(input_ids)
         residual_batch.start(forward_batch)
         topk_share = IndexTopKShareState(forward_batch, None)
-        hops, attention, mlp = providers.hops, providers.attention, providers.mlp
         no_layer_context = check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
         recorder = get_global_expert_distribution_recorder()
         for i in range(mm.start_layer, mm.end_layer):
             layer = mm.layers[i]
             ctx = nullcontext() if no_layer_context else recorder.with_current_layer(i)
             with ctx:
-                # The consumed layer output's storage may take this layer's MoE output.
-                buffer = residual_access.buffer(hidden)
-                x = hops.pre_attention(layer, hidden, step)
-                out, topk_indices = attention.forward(
-                    layer, x, topk_share.topk_indices, step
+                hidden, topk_indices = run_layer(
+                    providers,
+                    layer,
+                    hidden,
+                    topk_share.topk_indices,
+                    mm.next_full_attention_layer_id.get(i),
+                    step,
                 )
-                maybe_prefetch_next_full_attention_kv(
-                    forward_batch, mm.next_full_attention_layer_id.get(i)
-                )
-                x = hops.post_attention(layer, out, step)
-                hidden = mlp.forward(layer, x, buffer, step)
                 topk_share.update(topk_indices)
         hidden = residual_batch.complete_output(hidden, forward_batch)
         if not forward_batch.forward_mode.is_idle():
             hidden = residual_batch.final_norm(hidden, forward_batch, mm.norm)
         return hidden
+
+
+def run_layer(
+    providers, layer, hidden, prev_topk_indices, next_full_attention_layer_id, step
+):
+    """``DeepseekV2DecoderLayer.forward`` of one layer on ``providers``' step groups:
+    the layer output and the top-k indices it computed (None when it reused
+    ``prev_topk_indices``)."""
+    from sglang.srt.layers.attention.dsa.utils import (
+        maybe_prefetch_next_full_attention_kv,
+    )
+    from sglang.srt.layers.layer_boundary.residual import access as residual_access
+
+    # The consumed layer output's storage may take this layer's MoE output.
+    buffer = residual_access.buffer(hidden)
+    x = providers.hops.pre_attention(layer, hidden, step)
+    out, topk_indices = providers.attention.forward(layer, x, prev_topk_indices, step)
+    maybe_prefetch_next_full_attention_kv(
+        step.forward_batch, next_full_attention_layer_id
+    )
+    x = providers.hops.post_attention(layer, out, step)
+    return providers.mlp.forward(layer, x, buffer, step), topk_indices
