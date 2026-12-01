@@ -56,6 +56,10 @@ SGLANG_MIRRORS = {
         # top-p renorm on multi-CTA kernels; this copy keeps the one-CTA kernels (the
         # flag-off branch), so while it is installed the option does not engage
         "6fe869173a497726",
+        # and SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING (opt-in): a sampled top-k 1 chain at
+        # thresholds 1 draws one top-p target sample per row, then chain-accepts; this
+        # copy has no such branch, and hooks.py refuses the flag while it is installed
+        "b7caa2f5ee67613f",
     ),
 }
 
