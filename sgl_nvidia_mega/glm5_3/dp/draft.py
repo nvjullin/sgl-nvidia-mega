@@ -249,7 +249,7 @@ def build_draft(model, hf_config, ctx) -> DpDraft:
     group_rows = range(1, max(max(ctx.widths), max_bs * tokens) + 1)
     hops, collectives = build_hops(parallel, SLOTS, group_rows)
     if collectives is not None and parallel.tp_rank == 0:
-        logger.info("NVIDIA megakernel: GLM-5.3 draft %s", collectives)
+        logger.info("NVIDIA megakernel: GLM-5.3 draft %s", collectives.summary())
     providers = DpProviders(hops=hops)
     tiny = "dp.router_tiny_gemm" in SLOTS
     mask = router.SLOT in SLOTS

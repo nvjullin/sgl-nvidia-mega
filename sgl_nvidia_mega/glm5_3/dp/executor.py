@@ -167,6 +167,11 @@ class LayerContext:
     # FFN exit out (the next hop or ``hops.finish`` completes the output).
     owns_residual: bool = False
     residual: Optional[torch.Tensor] = None
+    # Set by hops.TpHops per layer: the attention input stayed on this rank's slice of
+    # the rows (the attention gathers its projection), and the hops' gather of a slice
+    # (an attention that runs SGLang's module gathers the input first)
+    input_on_slices: bool = False
+    gather_input: Any = None
 
     def mlp_exit(self, layer):
         """The MLP group's exit scope: SGLang's FFN exit of ``layer``, or (with the

@@ -18,6 +18,8 @@ from __future__ import annotations
 
 import logging
 
+import torch
+
 logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
@@ -190,6 +192,84 @@ def is_dp_attention(cfg=None) -> bool:
     return bool(get_parallel().attn_dp_enabled)
 
 
+def _attention_tp(model, ctx, widths, rank0):
+    """(hops, attention-TP collectives or None, attention group or None) of the target's
+    verify step: SGLang's boundary at attention TP 1; above it ``hops.TpHops``, with the
+    push collectives, the merged qkv_a projection and its push, the o_proj push and the
+    attention kernels of the requested slots that the setup takes (each not applied is
+    logged)."""
+    from sglang.srt.runtime_context import get_parallel
+
+    from sgl_nvidia_mega.glm5_3.dp import qkv_a
+    from sgl_nvidia_mega.glm5_3.dp.attention import build_attention, oproj_push_gemm
+    from sgl_nvidia_mega.glm5_3.dp.hops import build_hops, tp_hops_reason
+    from sgl_nvidia_mega.glm5_3.runtime import SLOTS
+
+    parallel = get_parallel()
+    if tp_hops_reason(parallel) is not None:
+        hops, _ = build_hops(parallel, SLOTS, widths)
+        return hops, None, None
+    world = parallel.attn_tp_size
+    gather = qkv_a.GATHER_SLOT in SLOTS
+    if gather:
+        why = qkv_a.setup_reasons(parallel, model.config) + qkv_a.layer_reasons(model)
+        if why:
+            gather = False
+            if rank0:
+                logger.info(
+                    "NVIDIA megakernel: GLM-5.3 %s not applied: %s",
+                    qkv_a.GATHER_SLOT,
+                    "; ".join(why),
+                )
+    pushes = "dp.attn_tp_push" in SLOTS
+    flags = {}
+    if gather and pushes and qkv_a.PUSH_SLOT in SLOTS:
+        flags.update(
+            qkv_a_push=qkv_a.push_gemm(
+                torch.device("cuda", torch.cuda.current_device())
+            ),
+            qkv_a_push_norms=True,
+            early_pdl=True,
+        )
+    if pushes and "dp.attn_tp_oproj_push" in SLOTS:
+        if "dp.attn_tp_fused_rs_norm" in SLOTS:
+            flags["oproj_push"] = oproj_push_gemm(model, widths, world)
+    slice_inputs = frozenset()
+    if gather:
+        mm = model.model
+        slice_inputs = frozenset(
+            mm.layers[i].self_attn.layer_id for i in range(mm.start_layer, mm.end_layer)
+        )
+    hops, collectives = build_hops(
+        parallel, SLOTS, widths, slice_inputs=slice_inputs, **flags
+    )
+    if collectives is not None and rank0:
+        logger.info("NVIDIA megakernel: GLM-5.3 %s", collectives.summary())
+    qkv = None
+    if gather:
+        # the push GEMM projects this rank's rows of a width
+        push_rows = (
+            sorted({w // world for w in widths if w % world == 0} - {0})
+            if "qkv_a_push" in flags
+            else None
+        )
+        qkv = qkv_a.build(
+            model, ctx.binding, collectives=collectives, push_rows=push_rows
+        )
+        if rank0:
+            logger.info(
+                "NVIDIA megakernel: GLM-5.3 %s: %d layers project their rows' slice "
+                "with [fused_qkv_a | indexer wk + gate] and gather the projection%s",
+                qkv_a.GATHER_SLOT,
+                len(qkv.layers),
+                " (pushed from the GEMM)" if push_rows else "",
+            )
+    attention = build_attention(
+        model, SLOTS, widths, rank0=rank0, qkv=qkv, collectives=collectives
+    )
+    return hops, collectives, attention
+
+
 def build_target(model, hf_config, ctx):
     """The target's verify step under DP attention (``executor.DpVerify``): every
     width on the MoE slots built (``moe.PushMoe``), the other groups stock. Runs
@@ -200,7 +280,6 @@ def build_target(model, hf_config, ctx):
 
     from sgl_nvidia_mega.glm5_3.dp import moe, tp1_proj
     from sgl_nvidia_mega.glm5_3.dp.executor import DpProviders, DpVerify
-    from sgl_nvidia_mega.glm5_3.dp.hops import build_hops
     from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
     rank0 = get_parallel().tp_rank == 0
@@ -280,15 +359,8 @@ def build_target(model, hf_config, ctx):
     else:
         mlp = None
     # at attention TP > 1 the step holds the residual (dp.hops.TpHops), on the
-    # attention-TP push collectives with dp.attn_tp_push
-    hops, collectives = build_hops(get_parallel(), SLOTS, widths)
-    if collectives is not None and rank0:
-        logger.info("NVIDIA megakernel: GLM-5.3 %s", collectives)
-    attention = None
-    if getattr(hops, "owns_residual", False):
-        from sgl_nvidia_mega.glm5_3.dp.attention import build_attention
-
-        attention = build_attention(model, SLOTS, widths, rank0=rank0)
+    # attention-TP push collectives with dp.attn_tp_push; the attention's G2 kernels
+    hops, collectives, attention = _attention_tp(model, ctx, widths, rank0)
     groups = {"hops": hops}
     if mlp is not None:
         groups["mlp"] = mlp

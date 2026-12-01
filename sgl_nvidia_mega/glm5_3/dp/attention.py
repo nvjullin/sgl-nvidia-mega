@@ -25,6 +25,7 @@ import torch
 
 from sgl_nvidia_mega.glm5_3.attention.step import (
     AttentionStep,
+    PrologueOut,
     StepContext,
     pad_topk_indices,
     pad_trtllm_sparse_page_table,
@@ -46,11 +47,18 @@ SGLANG_READS = {
         "num_local_heads",
         "kv_lora_rank",
         "qk_rope_head_dim",
+        "q_lora_rank",
+        "q_b_proj_forward",
+        "post_attention_layernorm",
+        "weight",
         "indexer",
         "model",
         "layers",
         "start_layer",
         "end_layer",
+    ),
+    "srt/models/deepseek_common/attention_forward_methods/forward_mla.py": (
+        "_split_q_nope_pe",
     ),
     "srt/layers/radix_attention.py": (
         "layer_id",
@@ -137,12 +145,16 @@ class TpAttention:
         if not self._copied(int(step.forward_batch.input_ids.shape[0]), step):
             from sgl_nvidia_mega.glm5_3.dp.executor import DpAttention
 
+            if step.input_on_slices:
+                # SGLang's module takes the group's rows
+                x = step.gather_input(x)
             return DpAttention().forward(layer, x, prev_topk_indices, step)
         sc = StepContext(
             forward_batch=step.forward_batch,
             positions=step.positions,
             zero_allocator=step.zero_allocator,
             view=step.view,
+            input_on_slices=step.input_on_slices,
         )
         out, topk_indices = self.steps.forward(layer, x, prev_topk_indices, sc)
         with attn.maybe_use_decode_attn_tp(step.forward_batch):
@@ -165,9 +177,13 @@ class G2Steps(AttentionStep):
       the TRT-LLM sparse MLA (changes the arithmetic: softmax over 8 or 4 KV splits).
     """
 
-    def __init__(self, *, uk=None, kmla=None, layer_ids: Sequence[int] = ()) -> None:
+    def __init__(
+        self, *, uk=None, kmla=None, qkv=None, layer_ids: Sequence[int] = ()
+    ) -> None:
         self.uk = uk
         self.kmla = kmla
+        # dp.qkv_a.QkvAGather (slots dp.attn_tp_qkv_a_gather / _push), or None
+        self.qkv = qkv
         self.layer_ids = tuple(layer_ids)
         self._uk_rows: dict = {}
         self._kmla_checked = False
@@ -181,6 +197,41 @@ class G2Steps(AttentionStep):
                 step.view, self.layer_ids, step.forward_batch.forward_mode
             )
         return got
+
+    def qkv_a(self, attn, x, step: StepContext):
+        """With the merged projection: [q_lora | kv_lora + rope] of the group's rows,
+        the indexer's [key | head gate] columns handed on in ``step.index_kw`` and the
+        q_a / kv_a norms in ``step.pre_normed`` when the pushed receive wrote them
+        (``forward_absorb_prepare``'s split of a gathered projection)."""
+        step.pre_normed = None
+        if self.qkv is None or attn.layer_id not in self.qkv.layers:
+            if step.input_on_slices:
+                raise RuntimeError(
+                    f"layer {attn.layer_id}: the attention input is on attention-TP "
+                    "slices but the layer has no gathered projection"
+                )
+            return super().qkv_a(attn, x, step)
+        latent = self.qkv.project(attn, x, step)
+        width = attn.q_lora_rank + attn.kv_lora_rank + attn.qk_rope_head_dim
+        if latent.shape[-1] > width:
+            latent, step.index_kw = latent.split(
+                [width, latent.shape[-1] - width], dim=-1
+            )
+        return latent
+
+    def prologue(self, attn, qkv_latent, step: StepContext) -> PrologueOut:
+        if step.pre_normed is None:
+            return super().prologue(attn, qkv_latent, step)
+        # forward_absorb_prepare with the norms the gather already wrote
+        _, latent_cache = qkv_latent.split(
+            [attn.q_lora_rank, attn.kv_lora_rank + attn.qk_rope_head_dim], dim=-1
+        )
+        q, k_nope = step.pre_normed
+        q_lora = q
+        k_nope = k_nope.unsqueeze(1)
+        q = attn.q_b_proj_forward(q)
+        q_nope, q_pe, k_pe = attn._split_q_nope_pe(q, latent_cache)
+        return PrologueOut(q_lora, q_nope, q_pe, k_nope, k_pe)
 
     def q_absorb(self, attn, q_nope, step: StepContext):
         if self._uk_serves(step, q_nope.shape[0]):
@@ -237,12 +288,16 @@ class G2Steps(AttentionStep):
         return out.view(-1, attn.num_local_heads, attn.kv_lora_rank)
 
 
-def build_attention(model, slots, widths, *, rank0: bool):
+def build_attention(model, slots, widths, *, rank0: bool, qkv=None, collectives=None):
     """The ``attention`` group of a target verify step served by ``hops.TpHops``:
     ``TpAttention`` on ``G2Steps`` with the kernels of the requested slots that the
     setup takes (each built before the KV cache is sized; one that cannot serve is
-    logged, not applied), or None (SGLang's attention module) with none of them."""
-    if not {"dp.attn_tp_uk_qpack", "dp.attn_tp_kmla"} & set(slots):
+    logged, not applied), ``qkv`` (``dp.qkv_a.QkvAGather``) and the o_proj push of
+    ``collectives`` (``dp.attn_tp.AttnTpPush`` built with it), or None (SGLang's
+    attention module) with none of them."""
+    want = {"dp.attn_tp_uk_qpack", "dp.attn_tp_kmla"} & set(slots)
+    oproj = collectives is not None and collectives.has_oproj_push
+    if not want and qkv is None and not oproj:
         return None
     from sglang.srt.runtime_context import get_parallel
 
@@ -256,7 +311,7 @@ def build_attention(model, slots, widths, *, rank0: bool):
     # the attention runs on a DP group's rows (the step's width)
     rows = sorted(set(widths))
     uk = kmla = None
-    if "dp.attn_tp_uk_qpack" in slots:
+    if "dp.attn_tp_uk_qpack" in want:
         why = uk_qpack.setup_reasons(
             w_kc=attn.w_kc,
             cos_sin_cache=attn.rotary_emb.cos_sin_cache,
@@ -272,7 +327,7 @@ def build_attention(model, slots, widths, *, rank0: bool):
                 rows=rows,
             )
             _log(rank0, "dp.attn_tp_uk_qpack: %s", uk.summary())
-    if "dp.attn_tp_kmla" in slots:
+    if "dp.attn_tp_kmla" in want:
         device = attn.w_kc.device
         why = kmla_mod.setup_reasons(
             capability=torch.cuda.get_device_capability(device),
@@ -292,9 +347,41 @@ def build_attention(model, slots, widths, *, rank0: bool):
         else:
             kmla = kmla_mod.build(device=device, heads=attn.num_local_heads, rows=rows)
             _log(rank0, "dp.attn_tp_kmla: %s", kmla.summary())
-    if uk is None and kmla is None:
+    push = None
+    if oproj:
+
+        def push(out, layer):
+            return collectives.projection_reduce_scatter_push(
+                out, layer.self_attn.o_proj.weight, norm=layer.post_attention_layernorm
+            )
+
+    steps = (
+        G2Steps(uk=uk, kmla=kmla, qkv=qkv, layer_ids=layer_ids)
+        if uk is not None or kmla is not None or qkv is not None
+        else None
+    )
+    if steps is None and push is None:
         return None
-    return TpAttention(model, G2Steps(uk=uk, kmla=kmla, layer_ids=layer_ids))
+    return TpAttention(model, steps, oproj=push)
+
+
+def oproj_push_gemm(model, rows, world_size: int):
+    """The o_proj push GEMM (slot ``dp.attn_tp_oproj_push``) as ``dp.attn_tp.PushGemm``,
+    compiled for the group row counts ``rows`` where SGLang's BF16 GEMM runs TGV
+    (``oproj_push.build``; every target layer's o_proj has one shape), with the tactic
+    its build compiled (None declines the push before any launch)."""
+    from sgl_nvidia_mega.glm5_3.dp.attn_tp import PushGemm
+    from sgl_nvidia_mega.glm5_3.sm103.attn_tp import oproj_push
+
+    mm = model.model
+    weight = mm.layers[mm.start_layer].self_attn.o_proj.weight
+    oproj_push.build(weight, rows, world_size)
+    index = weight.device.index
+
+    def tactic(m: int, n: int, k: int):
+        return oproj_push.built_tactic(index, m, n, k, world_size)
+
+    return PushGemm(tactic=tactic, launch=oproj_push.gemm_reduce_scatter_push)
 
 
 def _log(rank0: bool, msg: str, *args) -> None:
