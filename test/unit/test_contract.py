@@ -409,9 +409,10 @@ def test_every_binding_callable_the_plugin_reads_is_tolerated():
         "indexer",
         "caches",
     }
-    # Startup agreement is a host preparation API, not a borrowed runtime-view
-    # callable to replace with data. Keep its exact signature covered separately.
-    preparation = {"megakernel_agree"}
+    # Startup agreement and the build's weight relayout are host preparation APIs,
+    # not borrowed runtime-view callables to replace with data. Keep the agreement's
+    # exact signature covered separately.
+    preparation = {"megakernel_agree", "relayout_weights"}
     for path in READERS:
         names = {
             n.split("(", 1)[0]

@@ -125,6 +125,11 @@ def config_reasons(cfg, hf_config) -> list[str]:
     if ep != tp:
         reasons.append(f"EP size {ep}: the MoE spans the TP group (EP = TP = {tp})")
     reasons += pinned_reasons(cfg, SERVER_ARGS, ENV)
+    from sgl_nvidia_mega.glm5_3.dp import tp1_proj
+    from sgl_nvidia_mega.glm5_3.runtime import SLOTS
+
+    if "dp.tp1_proj_tgv" in SLOTS:
+        reasons += tp1_proj.config_reasons(cfg)
     mode = getattr(cfg, "disaggregation_mode", None) or "null"
     if mode not in ("null", "decode"):
         reasons.append(
@@ -166,16 +171,29 @@ def is_dp_attention(cfg=None) -> bool:
 
 def build_target(model, hf_config, ctx):
     """The target's verify step under DP attention (``executor.DpVerify``): every
-    width on the MoE slots built (``moe.PushMoe``), the other groups stock. Builds
-    the push all-to-all's inbox (a collective allocation on the EP group) here,
-    before the KV cache is sized."""
+    width on the MoE slots built (``moe.PushMoe``), the other groups stock. Runs
+    before the KV cache is sized: registers the TGV projections and moves the o_proj
+    weights into padded storage (``tp1_proj``), and allocates the push all-to-all's
+    inbox (a collective on the EP group)."""
     from sglang.srt.runtime_context import get_parallel
 
-    from sgl_nvidia_mega.glm5_3.dp import moe
+    from sgl_nvidia_mega.glm5_3.dp import moe, tp1_proj
     from sgl_nvidia_mega.glm5_3.dp.executor import DpProviders, DpVerify
     from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
+    rank0 = get_parallel().tp_rank == 0
     widths = tuple(ctx.widths)
+    if "dp.tp1_proj_tgv" in SLOTS:
+        # every rank decides alike: attention TP and the BF16 backend are global
+        why = tp1_proj.build_reason()
+        if why is None:
+            done = tp1_proj.build(model, ctx.binding)
+            if rank0:
+                logger.info("NVIDIA megakernel: GLM-5.3 dp.tp1_proj_tgv: %s", done)
+        elif rank0:
+            logger.info(
+                "NVIDIA megakernel: GLM-5.3 dp.tp1_proj_tgv not applied: %s", why
+            )
     transport = None
     if "dp.push_a2a" in SLOTS:
         from sgl_nvidia_mega.glm5_3.dp.transport import PushA2ATransport
@@ -198,6 +216,6 @@ def build_target(model, hf_config, ctx):
     else:
         providers = {w: DpProviders() for w in widths}
     built = DpVerify(model, providers, widths=widths, binding=ctx.binding)
-    if get_parallel().tp_rank == 0:
+    if rank0:
         logger.info("NVIDIA megakernel: GLM-5.3 %s", built.summary())
     return built

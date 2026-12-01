@@ -384,3 +384,116 @@ def test_the_build_makes_the_moe_group_of_the_requested_slots(
         ]
     else:
         assert made == []
+
+
+# ---------------------------------------------------------------- dp.tp1_proj_tgv
+
+_GLM = SimpleNamespace(
+    num_attention_heads=64,
+    qk_nope_head_dim=192,
+    qk_rope_head_dim=64,
+    v_head_dim=256,
+    hidden_size=6144,
+    q_lora_rank=2048,
+)
+
+
+def test_the_tgv_shapes_are_the_attention_tp1_projections():
+    from sgl_nvidia_mega.glm5_3.dp import tp1_proj
+
+    assert tp1_proj.tgv_shapes(_GLM) == {"o_proj": (6144, 16384), "q_b": (16384, 2048)}
+
+
+@pytest.mark.parametrize(
+    "over, why",
+    [
+        (
+            {"remote_instance_weight_loader_start_seed_via_transfer_engine": True},
+            "transfer-engine",
+        ),
+        ({"load_format": "remote_instance"}, "load_format remote_instance"),
+        (
+            {"speculative_draft_load_format": "remote_instance"},
+            "speculative_draft_load_format",
+        ),
+    ],
+)
+def test_remote_instance_weight_transfer_is_refused(over, why):
+    from sgl_nvidia_mega.glm5_3.dp import tp1_proj
+
+    assert tp1_proj.config_reasons(SimpleNamespace(load_format="auto")) == []
+    reasons = tp1_proj.config_reasons(
+        SimpleNamespace(**{"load_format": "auto", **over})
+    )
+    assert len(reasons) == 1 and why in reasons[0]
+
+
+@pytest.mark.parametrize(
+    "attn_tp, cutedsl, want",
+    [(1, True, None), (4, True, "attention TP"), (1, False, "BF16 GEMM backend")],
+)
+def test_the_slot_applies_at_attention_tp1_on_the_cutedsl_backend(
+    monkeypatch, attn_tp, cutedsl, want
+):
+    from sgl_nvidia_mega.glm5_3.dp import tp1_proj
+
+    _module(
+        monkeypatch,
+        "sglang.srt.runtime_context",
+        get_parallel=lambda: SimpleNamespace(attn_tp_size=attn_tp),
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.layers.quantization.unquant",
+        get_bf16_gemm_backend=lambda: SimpleNamespace(is_cutedsl=lambda: cutedsl),
+    )
+    why = tp1_proj.build_reason()
+    assert why is None if want is None else want in why
+
+
+def test_the_build_registers_tgv_and_pads_each_bf16_o_proj(monkeypatch):
+    from sgl_nvidia_mega.glm5_3.dp import tp1_proj
+
+    registered = {}
+    _module(
+        monkeypatch,
+        "sglang.kernels.ops.gemm.cutedsl_bf16_gemm",
+        register_tgv_m_ranges=registered.update,
+    )
+    _module(
+        monkeypatch,
+        "sglang.kernels.plugin_kernels.nvidia.spec",
+        WeightRelayout=lambda params, row_pad: (params, row_pad),
+    )
+    dtypes = [torch.bfloat16, torch.float32, torch.bfloat16]
+    layers = [
+        SimpleNamespace(
+            self_attn=SimpleNamespace(
+                o_proj=SimpleNamespace(weight=torch.zeros(2, 4, dtype=d))
+            )
+        )
+        for d in dtypes
+    ]
+    model = SimpleNamespace(
+        config=_GLM,
+        model=SimpleNamespace(layers=[None, *layers], start_layer=1, end_layer=4),
+    )
+    seen = []
+
+    def relayout(specs):
+        seen.extend(specs)
+        return [
+            torch.zeros(6144, 16384 + 128, dtype=torch.bfloat16, device="meta")
+            for _ in specs
+        ]
+
+    done = tp1_proj.build(model, SimpleNamespace(relayout_weights=relayout))
+    assert registered == {
+        (6144, 16384): ((32, 128, None),),
+        (16384, 2048): ((32, 128, None),),
+    }
+    assert seen == [
+        (("model.layers.1.self_attn.o_proj.weight",), 128),
+        (("model.layers.3.self_attn.o_proj.weight",), 128),
+    ]
+    assert "in 2 layers" in done and "+3.0 MiB" in done
