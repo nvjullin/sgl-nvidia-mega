@@ -669,3 +669,33 @@ def test_create_reads_the_attention_tp_group(split, monkeypatch):
     )
     parallel.attn_tp_size = 1
     assert split.mod.create(widths=(28,), rows_per_req=RPR) is None
+
+
+@pytest.mark.parametrize(
+    "world, rpr, widths, want",
+    [
+        (2, 6, [24, 42], {48}),  # 24 < MIN_ROWS; 7 requests -> 4 a rank
+        (2, 6, [36, 48], {36, 48}),
+        (4, 6, [36, 60], {48, 72}),  # 6 -> 2 a rank; 10 -> 3 a rank
+        (8, 6, [72], {96}),  # 12 requests -> 2 a rank
+    ],
+)
+def test_the_gather_rows_pad_every_served_width_to_whole_rank_slots(
+    split, world, rpr, widths, want
+):
+    s = split.mod.IndexerTpSplit(world=world, rank=0, rows_per_req=rpr, widths=widths)
+    assert s.gathered_rows() == frozenset(want)
+
+
+def test_the_push_gather_is_built_for_the_padded_rows(split):
+    """The split's all-gather output (world * local slots) is a row count the
+    attention-TP push collectives were built for, so its admission check passes."""
+    from sgl_nvidia_mega.glm5_3.dp.attn_tp import AttnTpPush
+
+    push = AttnTpPush.__new__(AttnTpPush)
+    push._comm, push._rows = object(), frozenset({24, 42})  # the target widths
+    s = split.mod.IndexerTpSplit(world=2, rank=0, rows_per_req=6, widths=[24, 42])
+    with pytest.raises(RuntimeError, match="48 group rows were not built"):
+        push._check_rows(48)
+    push._rows = push._rows | s.gathered_rows()  # what build_attention adds
+    push._check_rows(48)

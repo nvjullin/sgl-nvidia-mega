@@ -477,6 +477,9 @@ def build_attention(model, slots, widths, *, rank0: bool, qkv=None, collectives=
                 index_head_dim=indexer.head_dim,
                 topk=indexer.index_topk,
             )
+            if collectives is not None:
+                # the top-k all-gather's output rows, padded past the step's widths
+                collectives.build(split.gathered_rows())
             _log(rank0, "dp.attn_tp_indexer_split: %s", split.summary())
     discard = "dp.attn_tp_topk_discard" in want
     if discard:

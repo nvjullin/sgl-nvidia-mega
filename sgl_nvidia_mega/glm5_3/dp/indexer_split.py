@@ -432,6 +432,16 @@ class IndexerTpSplit:
         """Whether the split serves steps of ``rows`` rows (per-step facts aside)."""
         return rows in self.widths and rows not in self.reasons
 
+    def gathered_rows(self) -> frozenset:
+        """The row counts of the top-k all-gather's output at the served widths: every
+        rank's local row slots (``world * rows_per_rank``), which pad a width whose
+        requests the ranks do not share evenly (6-row requests: width 42 gathers 48)."""
+        return frozenset(
+            self.world * rows_per_rank(w, self.rows_per_req, self.world)
+            for w in self.widths
+            if self.serves(w)
+        )
+
     def summary(self) -> str:
         served = [w for w in self.widths if self.serves(w)]
         return (
