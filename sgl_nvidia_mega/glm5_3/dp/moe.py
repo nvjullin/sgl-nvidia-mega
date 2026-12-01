@@ -21,6 +21,9 @@ no single-batch overlap), with two kernel slots:
   FlashInfer dispatch's, except that unrouted slots carry expert id -1, which the
   CuTe DSL runner treats as non-local. The combine sums each row's expert outputs in
   fp32 in rank order.
+- ``dp.push_fused_quant`` (with ``dp.push_a2a``): the push dispatch quantizes the
+  BF16 rows to NVFP4 itself, bit-identical to FlashInfer's ``fp4_quantize`` with
+  linear scales, instead of a separate quantize kernel before it.
 
 Dense layers run the stock MLP body (``executor.DpMlp``).
 """
@@ -146,9 +149,17 @@ class PushMoe:
     built (``transport``: the push all-to-all, or None; ``router_rows``: the router's
     tiny-GEMM cutoff, or None for the layer's own)."""
 
-    def __init__(self, transport=None, *, router_rows: Optional[int] = None) -> None:
+    def __init__(
+        self,
+        transport=None,
+        *,
+        router_rows: Optional[int] = None,
+        fused_quant: bool = False,
+    ) -> None:
         self.transport = transport
         self.router_rows = router_rows
+        # the push dispatch quantizes (dp.push_fused_quant)
+        self.fused_quant = fused_quant and transport is not None
         self._dense = DpMlp()
 
     def forward(self, layer, x, buffer: Optional[torch.Tensor], step: LayerContext):
@@ -280,6 +291,31 @@ class PushMoe:
         topk_ids = topk_output.topk_ids.to(torch.int32)
         topk_weights = topk_output.topk_weights
         global_scale = dispatcher.quant_config["input_global_scale"]
+        if (
+            self.fused_quant
+            and x.shape[0] > 0
+            and x.dtype == torch.bfloat16
+            and global_scale.dtype == torch.float32
+            and global_scale.numel() == 1
+        ):
+            # every rank's rows per source are equal, so all ranks take one kernel
+            assert rows >= x.shape[0], (rows, x.shape[0])
+            x, x_sf, ids_recv, weights_recv = self.transport.dispatch_quant(
+                x.contiguous(),
+                global_scale.reshape(1),
+                topk_ids,
+                topk_weights.float(),
+                rows,
+                early=False,
+            )
+            output = FlashinferDispatchOutput(
+                x,
+                x_sf,
+                StandardTopKOutput(weights_recv, ids_recv, topk_output.router_logits),
+                None,
+                output_dtype,
+            )
+            return output, (ids_recv, topk_ids, rows)
         if x.shape[0] > 0:
             x, x_sf = fp4_quantize(x, global_scale, is_sf_swizzled_layout=False)
         else:

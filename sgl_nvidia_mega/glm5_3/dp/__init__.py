@@ -211,7 +211,11 @@ def build_target(model, hf_config, ctx):
         moe.ROUTER_TINY_GEMM_MAX_ROWS if "dp.router_tiny_gemm" in SLOTS else None
     )
     if transport is not None or router_rows is not None:
-        mlp = moe.PushMoe(transport, router_rows=router_rows)
+        mlp = moe.PushMoe(
+            transport,
+            router_rows=router_rows,
+            fused_quant="dp.push_fused_quant" in SLOTS,
+        )
         providers = {w: DpProviders(mlp=mlp) for w in widths}
     else:
         providers = {w: DpProviders() for w in widths}

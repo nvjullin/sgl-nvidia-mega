@@ -184,6 +184,13 @@ class _Transport:
         )
         return "x_recv", "sf_recv", "ids_recv", "w_recv"
 
+    def dispatch_quant(self, x, scale, ids, weights, rows, *, early):
+        self.log.append(
+            f"push.dispatch_quant({tuple(x.shape)}, {x.dtype}, {tuple(scale.shape)}, {ids.dtype}, "
+            f"{weights.dtype}, {rows}, early={early})"
+        )
+        return "x_recv", "sf_recv", "ids_recv", "w_recv"
+
     def combine(self, hidden, ids_recv, topk_ids, rows):
         self.log.append(f"push.combine({ids_recv}, {topk_ids.dtype}, {rows})")
         return torch.ones(hidden.shape[0], 8)
@@ -225,6 +232,26 @@ def test_the_push_serves_the_experts_in_forward_impl_order(log):
         "push.combine(ids_recv, torch.int32, 30)",
     ]
     assert out.shape == (5, 8)
+
+
+def test_the_fused_quant_dispatch_quantizes_the_bf16_rows_itself(log):
+    group = moe.PushMoe(_Transport(log, cap=128), fused_quant=True)
+    out = group._experts(
+        _experts(log), torch.zeros(5, 32, dtype=torch.bfloat16), _topk(5)
+    )
+    assert log == [
+        "push.dispatch_quant((5, 32), torch.bfloat16, (1,), torch.int32, torch.float32, 30, early=False)",
+        "run_moe_core(dispatch_output, ('w_recv', 'ids_recv', 'logits'))",
+        "symm(disabled=False)",
+        "push.combine(ids_recv, torch.int32, 30)",
+    ]
+    assert out.shape == (5, 8)
+    # an fp32 input keeps the separate quantize
+    log.clear()
+    group._experts(_experts(log), torch.zeros(5, 32), _topk(5))
+    assert log[0].startswith("fp4_quantize")
+    # without the transport the flag is off
+    assert not moe.PushMoe(None, fused_quant=True).fused_quant
 
 
 def test_more_rows_than_the_inbox_holds_run_sglangs_experts(log):
