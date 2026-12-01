@@ -207,7 +207,7 @@ class PushMoe:
             buffer_ctx = moe_output_buffer_ctx(buffer)
         else:
             buffer_ctx = nullcontext()
-        with layer.ffn_boundary.exit(step.forward_batch) as ffn_exit, buffer_ctx:
+        with step.mlp_exit(layer) as ffn_exit, buffer_ctx:
             out = self._moe(moe, x)
         return ffn_exit.finish(out)
 

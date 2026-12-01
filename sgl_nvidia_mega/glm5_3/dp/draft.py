@@ -46,6 +46,7 @@ SGLANG_READS = {
         "is_idle",
     ),
     "srt/model_executor/runner_utils/capture_mode.py": ("get_is_capture_mode",),
+    "srt/runtime_context.py": ("get_parallel",),
     "srt/speculative/eagle_info.py": ("EagleDraftExtendInput", "kv_only"),
     "srt/utils/common.py": ("BumpAllocator",),
     "srt/eplb/expert_distribution.py": (
@@ -58,11 +59,6 @@ SGLANG_READS = {
         "topk_indices",
         "update",
         "publish",
-    ),
-    "srt/layers/layer_boundary/residual/batch.py": (
-        "start",
-        "complete_output",
-        "final_norm",
     ),
     # the NextN draft model, whose forward the step copies
     "srt/models/deepseek_nextn.py": (
@@ -166,7 +162,9 @@ class DpDraft:
 
     def run_stock(self, step: Step, input_ids, positions, forward_batch):
         """The covered step on every step group's stock body (the parity check)."""
-        return self._logits(DpProviders(), input_ids, positions, forward_batch, None)
+        return self._logits(
+            DpProviders.stock(), input_ids, positions, forward_batch, None
+        )
 
     @torch.no_grad()
     def _logits(self, providers, input_ids, positions, forward_batch, view):
@@ -182,7 +180,6 @@ class DpDraft:
             get_global_expert_distribution_recorder,
         )
         from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
-        from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
         from sglang.srt.utils.common import BumpAllocator
 
         mm = self.nextn.model
@@ -192,23 +189,20 @@ class DpDraft:
         hidden = mm.embed_input_ids(input_ids, forward_batch)
         if hidden.shape[0] > 0:
             hidden = mm._project_with_target_hidden(hidden, forward_batch=forward_batch)
-        residual_batch.start(forward_batch)
-        topk_share = IndexTopKShareState.from_mtp_carry(forward_batch)
         step = LayerContext(
             forward_batch=forward_batch,
             positions=positions,
             zero_allocator=zero_allocator,
             view=view,
+            owns_residual=providers.hops.owns_residual,
         )
+        hidden = providers.hops.start(hidden, step)
+        topk_share = IndexTopKShareState.from_mtp_carry(forward_batch)
         with get_global_expert_distribution_recorder().disable_this_region():
             hidden, topk_indices = run_layer(
                 providers, mm.decoder, hidden, topk_share.topk_indices, None, step
             )
-        hidden = residual_batch.complete_output(hidden, forward_batch)
-        if not forward_batch.forward_mode.is_idle():
-            hidden = residual_batch.final_norm(
-                hidden, forward_batch, mm.shared_head.norm
-            )
+        hidden = providers.hops.finish(hidden, mm.shared_head.norm, step)
         topk_share.update(topk_indices)
         topk_share.publish()
         return hidden
@@ -235,13 +229,13 @@ def layer_reasons(nextn) -> list[str]:
 def build_draft(model, hf_config, ctx) -> DpDraft:
     """The draft's steps: the MoE router on the tiny GEMM with ``dp.router_tiny_gemm``,
     every other group stock."""
+    from sglang.srt.runtime_context import get_parallel
+
     from sgl_nvidia_mega.glm5_3.dp import moe
+    from sgl_nvidia_mega.glm5_3.dp.hops import hops_for
     from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
+    providers = DpProviders(hops=hops_for(get_parallel()))
     if "dp.router_tiny_gemm" in SLOTS:
-        providers = DpProviders(
-            mlp=moe.PushMoe(None, router_rows=moe.ROUTER_TINY_GEMM_MAX_ROWS)
-        )
-    else:
-        providers = DpProviders()
+        providers.mlp = moe.PushMoe(None, router_rows=moe.ROUTER_TINY_GEMM_MAX_ROWS)
     return DpDraft(model, ctx.widths, providers)

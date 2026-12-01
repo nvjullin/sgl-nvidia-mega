@@ -109,9 +109,14 @@ def test_the_spec_lists_the_features_and_sizes():
     assert {Feature.DP_ATTENTION, Feature.EXPERT_PARALLEL} <= draft.SPEC.features
 
 
-def _parallel(monkeypatch, *, attn_dp_enabled, tp_rank=0):
+def _parallel(monkeypatch, *, attn_dp_enabled, tp_rank=0, attn_tp_size=1):
     mod = ModuleType("sglang.srt.runtime_context")
-    par = SimpleNamespace(attn_dp_enabled=attn_dp_enabled, tp_rank=tp_rank)
+    par = SimpleNamespace(
+        attn_dp_enabled=attn_dp_enabled,
+        tp_rank=tp_rank,
+        attn_tp_size=attn_tp_size,
+        moe_dense_tp_size=1,
+    )
     mod.get_parallel = lambda: par
     monkeypatch.setitem(sys.modules, mod.__name__, mod)
 
@@ -345,6 +350,11 @@ def _fake_sglang(monkeypatch, log, *, piecewise=False):
         check_cuda_graph_backend=lambda phase, backend: piecewise,
     )
     _module(monkeypatch, "sglang.srt.utils.common", BumpAllocator=Bump)
+    _module(
+        monkeypatch,
+        "sglang.srt.runtime_context",
+        get_parallel=lambda: SimpleNamespace(attn_tp_size=1, moe_dense_tp_size=1),
+    )
     _module(
         monkeypatch,
         "sglang.srt.layers.moe.moe_runner.base",

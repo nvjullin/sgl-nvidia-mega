@@ -65,6 +65,13 @@ SGLANG_READS = {
         "is_idle",
     ),
     "srt/model_executor/runner_utils/capture_mode.py": ("get_is_capture_mode",),
+    "srt/runtime_context.py": (
+        "get_parallel",
+        '"attn_tp_size"',
+        "get_forward",
+        "scoped",
+        '"defer_moe_finalize"',
+    ),
     "srt/model_executor/cuda_graph_config.py": (
         "check_cuda_graph_backend",
         "Phase",
@@ -155,11 +162,60 @@ class LayerContext:
     zero_allocator: Any
     gemm_output_zero_allocator: Any = None
     view: Any = None  # SGLang's ForwardView of the step (None for the stock copy)
+    # Hops that hold the residual between layers themselves (hops.TpHops) keep it
+    # here (None before the stack's first layer); the MLP group then leaves SGLang's
+    # FFN exit out (the next hop or ``hops.finish`` completes the output).
+    owns_residual: bool = False
+    residual: Optional[torch.Tensor] = None
+
+    def mlp_exit(self, layer):
+        """The MLP group's exit scope: SGLang's FFN exit of ``layer``, or (with the
+        residual held by the hops) a scope with no deferred MoE finalize whose
+        ``finish`` returns the output as it is."""
+        if self.owns_residual:
+            return _CompleteOutput()
+        return layer.ffn_boundary.exit(self.forward_batch)
+
+
+class _CompleteOutput:
+    """An MLP exit whose output is complete: the MoE finalizes in its own call."""
+
+    def __enter__(self):
+        from sglang.srt.runtime_context import get_forward
+
+        self._scope = get_forward().scoped(defer_moe_finalize=False)
+        self._scope.__enter__()
+        return self
+
+    def __exit__(self, *exc_info):
+        return self._scope.__exit__(*exc_info)
+
+    def finish(self, hidden):
+        return hidden
 
 
 class DpHops:
     """Stock boundary steps of a layer: SGLang's attention-input, attention-output
     and MLP-input boundaries."""
+
+    owns_residual = False
+
+    def start(self, hidden, step: LayerContext):
+        """The stack's input (the embedding, or the NextN draft's projection)."""
+        from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+
+        residual_batch.start(step.forward_batch)
+        return hidden
+
+    def finish(self, hidden, norm, step: LayerContext):
+        """The stack's output: the last layer's output completed, then ``norm``."""
+        from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+
+        fb = step.forward_batch
+        hidden = residual_batch.complete_output(hidden, fb)
+        if not fb.forward_mode.is_idle():
+            hidden = residual_batch.final_norm(hidden, fb, norm)
+        return hidden
 
     def pre_attention(self, layer, hidden, step: LayerContext):
         """The attention input from the previous layer's output (first layer: the
@@ -223,7 +279,7 @@ class DpMlp:
             buffer_ctx = moe_output_buffer_ctx(buffer)
         else:
             buffer_ctx = nullcontext()
-        with layer.ffn_boundary.exit(step.forward_batch) as ffn_exit, buffer_ctx:
+        with step.mlp_exit(layer) as ffn_exit, buffer_ctx:
             out = mlp(x, step.forward_batch, gemm_zero)
         return ffn_exit.finish(out)
 
@@ -239,10 +295,20 @@ class DpProviders:
     def serves(self) -> bool:
         """Whether any group runs a kernel family instead of its stock body."""
         return not (
-            type(self.hops) is DpHops
+            getattr(self.hops, "is_stock", type(self.hops) is DpHops)
             and type(self.attention) is DpAttention
             and type(self.mlp) is DpMlp
         )
+
+    @staticmethod
+    def stock() -> DpProviders:
+        """Every group on its stock body: SGLang's boundary at attention TP 1, its
+        copy (``hops.TpHops`` on SGLang's collectives) above."""
+        from sglang.srt.runtime_context import get_parallel
+
+        from sgl_nvidia_mega.glm5_3.dp.hops import hops_for
+
+        return DpProviders(hops=hops_for(get_parallel()))
 
 
 class DpVerify:
@@ -332,7 +398,9 @@ class DpVerify:
 
     def run_stock(self, step: Step, input_ids, positions, forward_batch):
         """The covered step on every step group's stock body (the parity check)."""
-        return self._logits(DpProviders(), input_ids, positions, forward_batch, None)
+        return self._logits(
+            DpProviders.stock(), input_ids, positions, forward_batch, None
+        )
 
     @torch.no_grad()
     def _logits(self, providers, input_ids, positions, forward_batch, view):
@@ -352,7 +420,6 @@ class DpVerify:
             get_global_expert_distribution_recorder,
         )
         from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
-        from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
         from sglang.srt.model_executor.cuda_graph_config import (
             Backend,
             Phase,
@@ -379,9 +446,9 @@ class DpVerify:
                 else None
             ),
             view=view,
+            owns_residual=providers.hops.owns_residual,
         )
-        hidden = mm.embed_tokens(input_ids)
-        residual_batch.start(forward_batch)
+        hidden = providers.hops.start(mm.embed_tokens(input_ids), step)
         topk_share = IndexTopKShareState(forward_batch, None)
         no_layer_context = check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
         recorder = get_global_expert_distribution_recorder()
@@ -398,10 +465,7 @@ class DpVerify:
                     step,
                 )
                 topk_share.update(topk_indices)
-        hidden = residual_batch.complete_output(hidden, forward_batch)
-        if not forward_batch.forward_mode.is_idle():
-            hidden = residual_batch.final_norm(hidden, forward_batch, mm.norm)
-        return hidden
+        return providers.hops.finish(hidden, mm.norm, step)
 
 
 def run_layer(

@@ -191,6 +191,7 @@ def build_target(model, hf_config, ctx):
 
     from sgl_nvidia_mega.glm5_3.dp import moe, tp1_proj
     from sgl_nvidia_mega.glm5_3.dp.executor import DpProviders, DpVerify
+    from sgl_nvidia_mega.glm5_3.dp.hops import hops_for
     from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
     rank0 = get_parallel().tp_rank == 0
@@ -252,9 +253,14 @@ def build_target(model, hf_config, ctx):
             fused_recv=fused_recv,
             shared_mlp=shared,
         )
-        providers = {w: DpProviders(mlp=mlp) for w in widths}
     else:
-        providers = {w: DpProviders() for w in widths}
+        mlp = None
+    # at attention TP > 1 the step holds the residual (dp.hops.TpHops)
+    hops = hops_for(get_parallel())
+    providers = {
+        w: DpProviders(hops=hops) if mlp is None else DpProviders(hops=hops, mlp=mlp)
+        for w in widths
+    }
     built = DpVerify(model, providers, widths=widths, binding=ctx.binding)
     if rank0:
         logger.info("NVIDIA megakernel: GLM-5.3 %s", built.summary())

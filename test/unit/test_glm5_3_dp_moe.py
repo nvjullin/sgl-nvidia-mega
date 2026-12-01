@@ -82,7 +82,10 @@ def log(monkeypatch):
         monkeypatch,
         "sglang.srt.runtime_context",
         get_parallel=lambda: SimpleNamespace(
-            attn_tp_size=monkeypatch.attn_tp, tp_group="tp", tp_rank=0
+            attn_tp_size=monkeypatch.attn_tp,
+            tp_group="tp",
+            tp_rank=0,
+            moe_dense_tp_size=1,
         ),
     )
     _module(
