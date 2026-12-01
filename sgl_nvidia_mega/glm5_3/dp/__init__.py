@@ -211,10 +211,22 @@ def build_target(model, hf_config, ctx):
         moe.ROUTER_TINY_GEMM_MAX_ROWS if "dp.router_tiny_gemm" in SLOTS else None
     )
     if transport is not None or router_rows is not None:
+        fused_tail = transport is not None and "dp.push_fused_tail" in SLOTS
+        fused_recv = fused_tail and "dp.push_fused_recv" in SLOTS
+        if fused_tail:
+            # a FlashInfer whose CuTe DSL MoE the tail cannot hook stops every rank
+            from sgl_nvidia_mega.glm5_3.dp import push_tail
+
+            push_tail.check_hookable()
+            if fused_recv:
+                push_tail.check_route_hookable()
         mlp = moe.PushMoe(
             transport,
             router_rows=router_rows,
             fused_quant="dp.push_fused_quant" in SLOTS,
+            fused_tail=fused_tail,
+            shared_add=fused_tail and "dp.push_fused_shared_add" in SLOTS,
+            fused_recv=fused_recv,
         )
         providers = {w: DpProviders(mlp=mlp) for w in widths}
     else:

@@ -22,12 +22,13 @@ The stock bodies below call SGLang's own boundary, attention and MLP modules in
 SGLang's forward bit for bit. Kernel families replace groups per built width.
 
 ``plan`` decides from host state that every rank shares: whether the step is a
-captured target-verify forward of a built width that this copy reproduces. Such a step
-runs the width's groups, stock where no kernel family serves (with every slot off, the
-stock copy runs every captured step); every other step is handed back (SGLang's forward
-runs it). Under the test-only parity switch (``runtime.parity``), the decode graph
-runner's eager warm-up steps, which every rank runs alike, run SGLang's forward and
-then the stock copy and log the difference.
+target-verify forward of a built width that this copy reproduces, captured or one of
+the decode graph runner's eager warm-up runs before a capture (which every rank runs
+alike). Such a step runs the width's groups, stock where no kernel family serves (with
+every slot off, the stock copy runs every captured step); every other step is handed
+back (SGLang's forward runs it). Under the test-only parity switch
+(``runtime.parity``), the warm-up runs run SGLang's forward and then the stock copy and
+log the difference.
 """
 
 from __future__ import annotations
@@ -286,8 +287,10 @@ class DpVerify:
             return None
         if torch.cuda.is_current_stream_capturing():
             return Step(mode="target_verify", rows=rows)
-        # The decode graph runner's eager warm-up runs, alike on every rank.
-        if parity.eager_steps_allowed() and get_is_capture_mode():
+        # The decode graph runner's eager warm-up runs before each capture, alike on
+        # every rank: they run the groups too (a routing tile the push learns there
+        # serves the capture), or the parity check under its switch.
+        if get_is_capture_mode():
             return Step(mode="target_verify", rows=rows)
         return None
 
@@ -315,8 +318,11 @@ class DpVerify:
     ):
         """The covered step (``original``: the model's own forward, bound, for the
         parity check)."""
-        if not torch.cuda.is_current_stream_capturing():
-            # plan() covers eager steps only under the test-only parity switch
+        if (
+            parity.eager_steps_allowed()
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            # the graph runner's warm-up steps, under the test-only parity switch
             return parity.run(
                 self, step, original, input_ids, positions, forward_batch, input_embeds
             )

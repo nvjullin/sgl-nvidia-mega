@@ -275,7 +275,8 @@ def test_more_rows_than_the_inbox_holds_run_sglangs_experts(log):
 def test_a_combine_of_non_bf16_output_is_refused(log):
     with pytest.raises(TypeError, match="BF16"):
         moe.PushMoe(_Transport(log, 128))._combine(
-            SimpleNamespace(hidden_states=torch.zeros(2, 8)), ("ids", torch.zeros(1), 4)
+            SimpleNamespace(hidden_states=torch.zeros(2, 8)),
+            ("ids", torch.zeros(1), 4, None),
         )
 
 
@@ -295,7 +296,7 @@ def test_the_moe_layer_runs_forward_deepeps_order(log):
         routed_scaling_factor_fused_in_topk=False,
     )
     group = moe.PushMoe(router_rows=160)
-    group._experts = lambda experts, hidden, topk: (
+    group._experts = lambda experts, hidden, topk, fold: (
         log.append(f"experts({topk})") or "routed"
     )
     assert group._moe(layer, torch.zeros(4, 8)) == "out"
@@ -524,3 +525,178 @@ def test_the_build_registers_tgv_and_pads_each_bf16_o_proj(monkeypatch):
         (("model.layers.3.self_attn.o_proj.weight",), 128),
     ]
     assert "in 2 layers" in done and "+3.0 MiB" in done
+
+
+# ---------------------------------------------------------------- dp.push_fused_tail
+
+
+def _fake_tail(monkeypatch, log, *, out):
+    """moe.push_dispatch / moe.fused_push_tail faked: the tail yields ``out`` (None:
+    the expert body kept FlashInfer's finalize) and records the PushTail it got."""
+    from contextlib import contextmanager
+
+    seen = []
+
+    def dispatch(transport, x, x_sf, ids, w, rows, *, quant_scale, early, route):
+        log.append(
+            f"push_dispatch(rows={rows}, quant={quant_scale is not None}, route={route})"
+        )
+        return "x_recv", "sf_recv", "ids_recv", "w_recv", "routing"
+
+    @contextmanager
+    def tail(t):
+        seen.append(t)
+        log.append("enter tail")
+        result = SimpleNamespace(out=out)
+        yield result
+        if out is not None and t.shared is not None:
+            t.shared.done = True
+        log.append("exit tail")
+
+    monkeypatch.setattr(moe, "push_dispatch", dispatch)
+    monkeypatch.setattr(moe, "fused_push_tail", tail)
+    return seen
+
+
+@pytest.mark.parametrize("recv", [False, True])
+def test_the_fused_tail_replaces_the_push_combine(log, monkeypatch, recv):
+    combined = torch.ones(5, 8)
+    seen = _fake_tail(monkeypatch, log, out=combined)
+    group = moe.PushMoe(_Transport(log, cap=128), fused_tail=True, fused_recv=recv)
+    fold = moe.SharedFold(addend=torch.zeros(5, 8))
+    out = group._experts(
+        _experts(log), torch.zeros(5, 32, dtype=torch.bfloat16), _topk(5), fold
+    )
+    assert log == [
+        "fp4_quantize((5, 32), swizzled=False)",
+        f"push_dispatch(rows=30, quant=False, route={recv})",
+        "enter tail",
+        "run_moe_core(dispatch_output, ('w_recv', 'ids_recv', 'logits'))",
+        "exit tail",
+        "symm(disabled=False)",
+    ]
+    (t,) = seen
+    assert (t.ids_recv, t.rows_per_src, t.route, t.learn_route) == (
+        "ids_recv",
+        30,
+        "routing",
+        recv,
+    )
+    assert t.shared is fold and t.topk_ids.dtype == torch.int32
+    assert torch.equal(out, combined)
+
+
+def test_a_call_the_tail_did_not_finalize_runs_the_push_combine(log, monkeypatch):
+    _fake_tail(monkeypatch, log, out=None)
+    group = moe.PushMoe(_Transport(log, cap=128), fused_tail=True)
+    group._experts(_experts(log), torch.zeros(5, 32, dtype=torch.bfloat16), _topk(5))
+    assert log[-2:] == [
+        "symm(disabled=False)",
+        "push.combine(ids_recv, torch.int32, 30)",
+    ]
+
+
+def test_the_tail_flags_need_the_push_and_the_tail():
+    t = object()
+    assert not moe.PushMoe(None, fused_tail=True).fused_tail
+    group = moe.PushMoe(t, shared_add=True, fused_recv=True)
+    assert not (group.fused_tail or group.shared_add or group.fused_recv)
+    group = moe.PushMoe(t, fused_tail=True, shared_add=True, fused_recv=True)
+    assert group.fused_tail and group.shared_add and group.fused_recv
+
+
+def _fold_layer(log, fused_in_topk=True):
+    class TopK:
+        def __call__(self, hidden, logits):
+            return "topk_out"
+
+    return SimpleNamespace(
+        gate=_gate(),
+        alt_stream=None,
+        _forward_shared_experts=lambda h: log.append("shared") or "shared_out",
+        topk=TopK(),
+        experts="experts",
+        routed_scaling_factor=2.5,
+        routed_scaling_factor_fused_in_topk=fused_in_topk,
+    )
+
+
+@pytest.mark.parametrize("done", [False, True])
+def test_a_folded_shared_output_is_the_layer_output(log, done):
+    group = moe.PushMoe(object(), router_rows=160, fused_tail=True, shared_add=True)
+    folds = []
+
+    def experts(experts, hidden, topk, fold):
+        folds.append(fold)
+        fold.done = done
+        return "folded" if done else "routed"
+
+    group._experts = experts
+    out = group._moe(_fold_layer(log), torch.zeros(4, 8))
+    (fold,) = folds
+    assert fold.addend == "shared_out" and fold.ready is None
+    if done:
+        assert out == "folded" and not any(e.startswith("scale_add") for e in log)
+    else:
+        assert out == "out" and log[-1] == "scale_add(routed, shared_out, 2.5)"
+
+
+def test_only_the_scale_in_topk_form_folds(log):
+    group = moe.PushMoe(object(), router_rows=160, fused_tail=True, shared_add=True)
+    folds = []
+    group._experts = lambda experts, hidden, topk, fold: folds.append(fold) or "routed"
+    group._moe(_fold_layer(log, fused_in_topk=False), torch.zeros(4, 8))
+    assert folds == [None] and log[-1] == "scale_add(routed, shared_out, 2.5)"
+
+
+@pytest.mark.parametrize(
+    "slots, checks, flags",
+    [
+        (
+            {
+                "dp.push_a2a",
+                "dp.push_fused_tail",
+                "dp.push_fused_shared_add",
+                "dp.push_fused_recv",
+            },
+            ["hookable", "route_hookable"],
+            (True, True, True),
+        ),
+        ({"dp.push_a2a", "dp.push_fused_tail"}, ["hookable"], (True, False, False)),
+        ({"dp.push_fused_tail", "dp.push_fused_recv"}, [], (False, False, False)),
+    ],
+)
+def test_the_build_checks_the_tail_hooks(log, monkeypatch, slots, checks, flags):
+    from sgl_nvidia_mega.glm5_3 import dp, runtime
+    from sgl_nvidia_mega.glm5_3.dp import push_tail
+
+    class Transport:
+        def __init__(self, group, **kw):
+            pass
+
+        def build(self):
+            pass
+
+    _module(
+        monkeypatch, "sgl_nvidia_mega.glm5_3.dp.transport", PushA2ATransport=Transport
+    )
+    ran = []
+    monkeypatch.setattr(push_tail, "check_hookable", lambda: ran.append("hookable"))
+    monkeypatch.setattr(
+        push_tail, "check_route_hookable", lambda: ran.append("route_hookable")
+    )
+    monkeypatch.setattr(runtime, "SLOTS", frozenset(slots))
+    config = SimpleNamespace(
+        hidden_size=6144, n_routed_experts=256, num_experts_per_tok=8
+    )
+    built = dp.build_target(
+        SimpleNamespace(config=config), None, SimpleNamespace(widths=(6,), binding=None)
+    )
+    group = built.providers[6].mlp
+    assert ran == checks
+    got = (
+        (group.fused_tail, group.shared_add, group.fused_recv)
+        if isinstance(group, moe.PushMoe)
+        else (False,) * 3
+    )
+    assert got == flags

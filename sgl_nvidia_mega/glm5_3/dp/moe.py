@@ -24,6 +24,12 @@ no single-batch overlap), with two kernel slots:
 - ``dp.push_fused_quant`` (with ``dp.push_a2a``): the push dispatch quantizes the
   BF16 rows to NVFP4 itself, bit-identical to FlashInfer's ``fp4_quantize`` with
   linear scales, instead of a separate quantize kernel before it.
+- ``dp.push_fused_tail`` (with ``dp.push_a2a``): the CuTe DSL MoE's finalize and the
+  push combine run as one kernel (``push_tail``), the push combine's output bit for
+  bit; with ``dp.push_fused_shared_add`` that kernel also adds the shared experts'
+  output (bit for bit ``shared.add_(routed)``), and with ``dp.push_fused_recv`` the
+  dispatch also writes the expert body's routing (``moe_sort``'s outputs) at the
+  routing tile learned from an earlier call of the same receive-row count.
 
 Dense layers run the stock MLP body (``executor.DpMlp``).
 """
@@ -38,6 +44,12 @@ import torch
 import torch.nn.functional as F
 
 from sgl_nvidia_mega.glm5_3.dp.executor import DpMlp, LayerContext
+from sgl_nvidia_mega.glm5_3.dp.push_tail import (
+    PushTail,
+    SharedFold,
+    fused_push_tail,
+    push_dispatch,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -155,11 +167,21 @@ class PushMoe:
         *,
         router_rows: Optional[int] = None,
         fused_quant: bool = False,
+        fused_tail: bool = False,
+        shared_add: bool = False,
+        fused_recv: bool = False,
     ) -> None:
         self.transport = transport
         self.router_rows = router_rows
+        push = transport is not None
         # the push dispatch quantizes (dp.push_fused_quant)
-        self.fused_quant = fused_quant and transport is not None
+        self.fused_quant = fused_quant and push
+        # the finalize and the combine run as one kernel (dp.push_fused_tail), which
+        # also adds the shared experts' output (dp.push_fused_shared_add) and takes
+        # the dispatch's routing (dp.push_fused_recv)
+        self.fused_tail = fused_tail and push
+        self.shared_add = shared_add and self.fused_tail
+        self.fused_recv = fused_recv and self.fused_tail
         self._dense = DpMlp()
 
     def forward(self, layer, x, buffer: Optional[torch.Tensor], step: LayerContext):
@@ -207,14 +229,33 @@ class PushMoe:
         else:
             topk_output = moe.topk.empty_topk_output(hidden_states.device)
 
-        final_hidden_states = self._experts(moe.experts, hidden_states, topk_output)
-
-        if (
+        shared_on_alt = (
             hidden_states.shape[0] > 0
             and moe.alt_stream is not None
             and not is_in_breakable_cuda_graph()
+        )
+        fold = None
+        if (
+            self.shared_add
+            and shared_output is not None
+            and moe.routed_scaling_factor_fused_in_topk
         ):
+            # the tail adds the combined routed output to shared_output in place, bit
+            # for bit shared_output.add_(routed); only the scale-in-top-k form folds
+            fold = SharedFold(
+                addend=shared_output, ready=shared_event if shared_on_alt else None
+            )
+        final_hidden_states = self._experts(
+            moe.experts, hidden_states, topk_output, fold
+        )
+
+        folded = fold is not None and fold.done
+        # A fold joined the shared stream before the tail read shared_output; a second
+        # join would give the next kernel a cross-stream parent and cost it its PDL edge.
+        if shared_on_alt and not folded:
             torch.cuda.current_stream().wait_event(shared_event)
+        if folded:
+            return final_hidden_states
 
         return _scale_routed_and_add_shared(
             final_hidden_states,
@@ -238,9 +279,10 @@ class PushMoe:
             return tiny_gemm_bf16(hidden_states, gate.weight, out_dtype=torch.float32)
         return linear_bf16_fp32(hidden_states, gate.weight)
 
-    def _experts(self, experts, hidden_states: torch.Tensor, topk_output):
+    def _experts(self, experts, hidden_states: torch.Tensor, topk_output, fold=None):
         """``FusedMoE.forward_impl`` with the push dispatch and combine, when the push
-        takes this forward's rows per source; else SGLang's ``FusedMoE.forward``."""
+        takes this forward's rows per source; else SGLang's ``FusedMoE.forward``.
+        ``fold``: a ``SharedFold`` the fused tail may add."""
         from sglang.srt.distributed.communication_op import (
             tensor_model_parallel_all_reduce,
         )
@@ -257,17 +299,35 @@ class PushMoe:
         dispatch_output, sent = self._dispatch(
             experts.dispatcher, hidden_states, topk_output, rows
         )
-        combine_input = experts.run_moe_core(dispatch_output=dispatch_output)
+        combined = None
+        if self.fused_tail:
+            ids_recv, topk_ids, _, route = sent
+            tail = PushTail(
+                transport=self.transport,
+                ids_recv=ids_recv,
+                topk_ids=topk_ids,
+                rows_per_src=rows,
+                shared=fold,
+                route=route,
+                learn_route=self.fused_recv,
+            )
+            with fused_push_tail(tail) as result:
+                combine_input = experts.run_moe_core(dispatch_output=dispatch_output)
+            # the tail ran the push combine (and the shared add) inside the expert body
+            combined = result.out
+        else:
+            combine_input = experts.run_moe_core(dispatch_output=dispatch_output)
         with use_symmetric_memory(
             get_parallel().tp_group, disabled=not is_allocation_symmetric()
         ):
-            final_hidden_states = self._combine(combine_input, sent)
-            final_hidden_states = final_hidden_states[
-                ..., :origin_hidden_states_dim
-            ].contiguous()
+            if combined is None:
+                combined = self._combine(combine_input, sent)
+            final_hidden_states = combined[..., :origin_hidden_states_dim].contiguous()
         if experts.reduce_results and (
             experts.moe_tp_size > 1 or experts.moe_ep_size > 1
         ):
+            # a folded shared output must not be summed again (layer_reasons)
+            assert fold is None or not fold.done
             final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
         return final_hidden_states
 
@@ -291,6 +351,7 @@ class PushMoe:
         topk_ids = topk_output.topk_ids.to(torch.int32)
         topk_weights = topk_output.topk_weights
         global_scale = dispatcher.quant_config["input_global_scale"]
+        quant_scale = None
         if (
             self.fused_quant
             and x.shape[0] > 0
@@ -298,34 +359,28 @@ class PushMoe:
             and global_scale.dtype == torch.float32
             and global_scale.numel() == 1
         ):
-            # every rank's rows per source are equal, so all ranks take one kernel
-            assert rows >= x.shape[0], (rows, x.shape[0])
-            x, x_sf, ids_recv, weights_recv = self.transport.dispatch_quant(
-                x.contiguous(),
-                global_scale.reshape(1),
-                topk_ids,
-                topk_weights.float(),
-                rows,
-                early=False,
-            )
-            output = FlashinferDispatchOutput(
-                x,
-                x_sf,
-                StandardTopKOutput(weights_recv, ids_recv, topk_output.router_logits),
-                None,
-                output_dtype,
-            )
-            return output, (ids_recv, topk_ids, rows)
-        if x.shape[0] > 0:
+            quant_scale = global_scale.reshape(1)
+            x = x.contiguous()
+            x_sf = None
+        elif x.shape[0] > 0:
             x, x_sf = fp4_quantize(x, global_scale, is_sf_swizzled_layout=False)
         else:
             x = torch.zeros(0, hidden // 2, dtype=torch.uint8, device=x.device)
             x_sf = torch.zeros(0, hidden // 16, dtype=torch.uint8, device=x.device)
         # every source's own rows fit the receive slots it owns
         assert rows >= x.shape[0], (rows, x.shape[0])
-        x_sf = x_sf.view(torch.uint8).reshape(x.shape[0], hidden // 16)
-        x, x_sf, ids_recv, weights_recv = self.transport.dispatch(
-            x, x_sf, topk_ids, topk_weights.float(), rows
+        if x_sf is not None:
+            x_sf = x_sf.view(torch.uint8).reshape(x.shape[0], hidden // 16)
+        x, x_sf, ids_recv, weights_recv, route = push_dispatch(
+            self.transport,
+            x,
+            x_sf,
+            topk_ids,
+            topk_weights.float(),
+            rows,
+            quant_scale=quant_scale,
+            early=False,
+            route=self.fused_recv,
         )
         output = FlashinferDispatchOutput(
             x,
@@ -334,12 +389,12 @@ class PushMoe:
             None,
             output_dtype,
         )
-        return output, (ids_recv, topk_ids, rows)
+        return output, (ids_recv, topk_ids, rows, route)
 
     def _combine(self, combine_input, sent) -> torch.Tensor:
         """The push combine of the expert body's output (``FlashinferDispatcher.combine``
         after a push dispatch)."""
-        ids_recv, topk_ids, rows = sent
+        ids_recv, topk_ids, rows, _ = sent
         hidden_states = combine_input.hidden_states
         if hidden_states.dtype != torch.bfloat16:
             raise TypeError(

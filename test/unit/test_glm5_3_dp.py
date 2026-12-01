@@ -213,23 +213,33 @@ def test_plan_covers_every_captured_width_the_copy_reproduces(monkeypatch, captu
     for rows in (4, 8):  # stock groups, and a width a family serves
         step = built.plan(_ids(rows), _batch())
         assert (step.mode, step.rows) == ("target_verify", rows)
-    # eager steps run SGLang's forward
+    # the graph runner's eager warm-up runs before a capture run the groups too
     capture.stream = False
+    step = built.plan(_ids(8), _batch())
+    assert (step.mode, step.rows) == ("target_verify", 8)
+    # other eager steps may differ across DP ranks (IDLE): SGLang's forward
+    capture.mode = False
     assert built.plan(_ids(8), _batch()) is None
 
 
-def test_the_parity_switch_covers_only_the_graph_runner_warm_up(monkeypatch, capture):
+@pytest.mark.parametrize("switch", ["0", "1"])
+def test_warm_up_runs_take_the_groups_or_the_parity_check(monkeypatch, capture, switch):
     from sgl_nvidia_mega.glm5_3.runtime import parity
 
-    monkeypatch.setenv(parity.PARITY_ENV, "1")
+    monkeypatch.setenv(parity.PARITY_ENV, switch)
     built = _build(monkeypatch)
-    # an eager step outside the capture procedure may differ across DP ranks (IDLE)
-    assert built.plan(_ids(4), _batch()) is None
     capture.mode = True
     step = built.plan(_ids(4), _batch())
-    assert (step.mode, step.rows) == ("target_verify", 4)
-    monkeypatch.setenv(parity.PARITY_ENV, "0")
-    assert built.plan(_ids(4), _batch()) is None
+    ran = []
+    monkeypatch.setattr(parity, "run", lambda *a: ran.append("parity") or "p")
+    monkeypatch.setattr(built, "_logits", lambda *a: ran.append("groups") or "g")
+    built.forward(step, None, _ids(4), None, _batch())
+    assert ran == (["parity"] if switch == "1" else ["groups"])
+    # a captured step always runs the groups
+    ran.clear()
+    capture.stream = True
+    built.forward(step, None, _ids(4), None, _batch())
+    assert ran == ["groups"]
 
 
 def _module(monkeypatch, name, **attrs):
