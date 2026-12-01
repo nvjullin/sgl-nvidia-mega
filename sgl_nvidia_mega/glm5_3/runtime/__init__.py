@@ -68,6 +68,11 @@ LL_SLOTS = (
     "ll.gemm.shared_down",
 )
 SHIPPED_SLOTS += LL_SLOTS
+# The DP-attention verify step's kernels (glm5_3/dp): the MoE dispatch and combine by
+# one-way pushes over symmetric memory, and the MoE router GEMM on the tiny GEMM up to
+# dp.moe.ROUTER_TINY_GEMM_MAX_ROWS rows
+DP_SLOTS = ("dp.push_a2a", "dp.router_tiny_gemm")
+SHIPPED_SLOTS += DP_SLOTS
 # Slots that run only when listed in SLOTS_ENV. ll.moe.alt_stream_priority: the TP4
 # MoE's shared expert on a stream of the greatest priority at <= 6 rows; it gains with
 # FlashInfer's small-batch routing kernel and loses on stock FlashInfer 0.7.2 (+1.2%

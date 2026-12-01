@@ -117,7 +117,10 @@ def _parallel(monkeypatch, *, attn_dp_enabled, tp_rank=0):
 
 
 def _build(monkeypatch, widths=(4, 8)):
+    """The DP build with no slot requested (every group stock)."""
+    from sgl_nvidia_mega.glm5_3 import runtime
 
+    monkeypatch.setattr(runtime, "SLOTS", frozenset())
     _parallel(monkeypatch, attn_dp_enabled=True)
     binding = SimpleNamespace(dp_view=lambda fb: "dp" if fb.dp else None)
     ctx = SimpleNamespace(widths=widths, binding=binding)

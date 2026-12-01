@@ -54,7 +54,11 @@ SGLANG_READS = {
         "enable_dp_lm_head",
         "disable_cuda_graph",
         "disable_decode_cuda_graph",
+        "enable_deterministic_inference",
+        "enable_two_batch_overlap",
+        "enable_single_batch_overlap",
     ),
+    "srt/environ.py": ("SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO",),
 }
 
 ISA = "sm_103"
@@ -86,8 +90,13 @@ SERVER_ARGS = {
     "enable_dp_lm_head": frozenset(_OFF),
     "disable_cuda_graph": frozenset(_OFF),
     "disable_decode_cuda_graph": frozenset(_OFF),
+    # the MoE layer's copy (dp.moe) runs the router and the shared experts as the
+    # non-deterministic, non-overlapped decode path does
+    "enable_deterministic_inference": frozenset(_OFF),
+    "enable_two_batch_overlap": frozenset(_OFF),
+    "enable_single_batch_overlap": frozenset(_OFF),
 }
-ENV: dict = {}
+ENV = {"SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO": False}
 
 
 def attention_tp_size(cfg) -> int:
@@ -140,6 +149,11 @@ def model_reasons(model) -> list[str]:
     if getattr(inner, "llama_4_scaling_config", None) is not None:
         # the step's copy of DeepseekV2Model.forward passes no attention scaling
         return ["glm5_3/dp: Llama-4 attention scaling"]
+    from sgl_nvidia_mega.glm5_3.dp import moe
+    from sgl_nvidia_mega.glm5_3.runtime import DP_SLOTS, SLOTS
+
+    if SLOTS & set(DP_SLOTS):
+        return [f"glm5_3/dp: {r}" for r in moe.layer_reasons(model)]
     return []
 
 
@@ -154,19 +168,39 @@ def is_dp_attention(cfg=None) -> bool:
 
 
 def build_target(model, hf_config, ctx):
-    """The target's verify step under DP attention (``executor.DpVerify``), every
-    width on the stock step groups."""
+    """The target's verify step under DP attention (``executor.DpVerify``): every
+    width on the MoE slots built (``moe.PushMoe``), the other groups stock. Builds
+    the push all-to-all's inbox (a collective allocation on the EP group) here,
+    before the KV cache is sized."""
     from sglang.srt.runtime_context import get_parallel
 
+    from sgl_nvidia_mega.glm5_3.dp import moe
     from sgl_nvidia_mega.glm5_3.dp.executor import DpProviders, DpVerify
+    from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
     widths = tuple(ctx.widths)
-    built = DpVerify(
-        model,
-        {w: DpProviders() for w in widths},
-        widths=widths,
-        binding=ctx.binding,
+    transport = None
+    if "dp.push_a2a" in SLOTS:
+        from sgl_nvidia_mega.glm5_3.dp.transport import PushA2ATransport
+
+        config = model.config
+        transport = PushA2ATransport(
+            get_parallel().tp_group,
+            hidden_size=config.hidden_size,
+            num_experts=config.n_routed_experts,
+            top_k=config.num_experts_per_tok,
+            max_tokens=moe.PUSH_MAX_ROWS,
+        )
+        transport.build()
+    router_rows = (
+        moe.ROUTER_TINY_GEMM_MAX_ROWS if "dp.router_tiny_gemm" in SLOTS else None
     )
+    if transport is not None or router_rows is not None:
+        mlp = moe.PushMoe(transport, router_rows=router_rows)
+        providers = {w: DpProviders(mlp=mlp) for w in widths}
+    else:
+        providers = {w: DpProviders() for w in widths}
+    built = DpVerify(model, providers, widths=widths, binding=ctx.binding)
     if get_parallel().tp_rank == 0:
         logger.info("NVIDIA megakernel: GLM-5.3 %s", built.summary())
     return built

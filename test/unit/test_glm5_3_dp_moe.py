@@ -1,0 +1,386 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""The DP-attention MoE step group (glm5_3/dp/moe.py), on CPU with SGLang faked.
+
+- the router runs the tiny GEMM up to the slot's cutoff (the layer's own without the
+  slot), cuBLAS above it, and an fp32 router weight in fp32;
+- the experts take the push dispatch and combine when the transport takes the rows
+  per source, in FusedMoE.forward_impl's order, and SGLang's FusedMoE otherwise;
+- the dispatch quantizes as SGLang's dispatcher does and hands the push transport int32
+  expert ids and fp32 weights;
+- dense layers keep the stock body; the layer refusals are named;
+- the build makes one transport (built before the KV cache is sized) and the MoE group
+  on every width only for the requested slots.
+"""
+
+import sys
+from contextlib import contextmanager
+from types import ModuleType, SimpleNamespace
+
+import pytest
+import torch
+
+from sgl_nvidia_mega.glm5_3.dp import moe
+
+
+def _module(monkeypatch, name, **attrs):
+    mod = ModuleType(name)
+    mod.__dict__.update(attrs)
+    monkeypatch.setitem(sys.modules, name, mod)
+    return mod
+
+
+@pytest.fixture
+def log(monkeypatch):
+    """The SGLang modules the MoE group calls, faked; each call appends to the log."""
+
+    class Log(list):
+        moe_cls = None
+
+    calls = Log()
+
+    class MoE:
+        pass
+
+    class Std(tuple):
+        def __new__(cls, weights, ids, logits):
+            return super().__new__(cls, (weights, ids, logits))
+
+    @contextmanager
+    def symm(group, disabled):
+        calls.append(f"symm(disabled={disabled})")
+        yield
+
+    def fp4_quantize(x, scale, is_sf_swizzled_layout):
+        calls.append(
+            f"fp4_quantize({tuple(x.shape)}, swizzled={is_sf_swizzled_layout})"
+        )
+        n, h = x.shape
+        return torch.zeros(n, h // 2, dtype=torch.uint8), torch.zeros(
+            n, h // 16, dtype=torch.uint8
+        )
+
+    _module(
+        monkeypatch,
+        "sglang.kernels.ops.gemm.tiny_gemm",
+        tiny_gemm_bf16=lambda x, w, out_dtype: (
+            calls.append(f"tiny({x.shape[0]})") or "tiny"
+        ),
+    )
+    _module(
+        monkeypatch,
+        "sglang.kernels.ops.gemm.bf16_fp32",
+        linear_bf16_fp32=lambda x, w: calls.append(f"cublas({x.shape[0]})") or "cublas",
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.layers.dp_attention",
+        get_dp_global_num_tokens=lambda: monkeypatch.dp_tokens,
+        is_allocation_symmetric=lambda: True,
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.runtime_context",
+        get_parallel=lambda: SimpleNamespace(
+            attn_tp_size=monkeypatch.attn_tp, tp_group="tp", tp_rank=0
+        ),
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.distributed.device_communicators.pynccl_allocator",
+        use_symmetric_memory=symm,
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.distributed.communication_op",
+        tensor_model_parallel_all_reduce=lambda x: calls.append("all_reduce") or x,
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context",
+        is_in_breakable_cuda_graph=lambda: False,
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.layers.moe.token_dispatcher.flashinfer",
+        FlashinferDispatchOutput=lambda *a: ("dispatch_output", *a),
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.layers.moe.topk",
+        StandardTopKOutput=Std,
+        TopKOutputChecker=SimpleNamespace(format_is_bypassed=lambda t: False),
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.layers.quantization.fp4_utils",
+        fp4_quantize=fp4_quantize,
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.layers.moe.moe_runner.base",
+        moe_output_buffer_ctx=lambda buf: calls.append("moe_output_buffer"),
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.models.deepseek_v2",
+        DeepseekV2MoE=MoE,
+        _scale_routed_and_add_shared=lambda routed, shared, routed_scaling_factor, fused_in_topk: (
+            calls.append(f"scale_add({routed}, {shared}, {routed_scaling_factor})")
+            or "out"
+        ),
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.layers.moe.utils",
+        FlashinferA2ADispatchType=SimpleNamespace(NVFP4="nvfp4", BF16="bf16"),
+    )
+    monkeypatch.dp_tokens, monkeypatch.attn_tp = [12, 30, 7], 1
+    calls.moe_cls = MoE
+    return calls
+
+
+def _gate(dtype=torch.bfloat16, own=16):
+    return SimpleNamespace(
+        weight=torch.zeros(4, 8, dtype=dtype), tiny_router_gemm_max_tokens=own
+    )
+
+
+@pytest.mark.parametrize(
+    "router_rows, rows, want",
+    [
+        (160, 160, "tiny(160)"),
+        (160, 161, "cublas(161)"),
+        (None, 16, "tiny(16)"),
+        (None, 17, "cublas(17)"),
+    ],
+)
+def test_the_router_runs_the_tiny_gemm_up_to_the_cutoff(log, router_rows, rows, want):
+    out = moe.PushMoe(router_rows=router_rows)._gate(_gate(), torch.zeros(rows, 8))
+    assert log == [want] and out in ("tiny", "cublas")
+
+
+def test_an_fp32_router_weight_runs_in_fp32(log):
+    out = moe.PushMoe(router_rows=160)._gate(_gate(torch.float32), torch.zeros(3, 8))
+    assert log == [] and out.dtype == torch.float32 and out.shape == (3, 4)
+
+
+def test_rows_per_source_is_the_largest_group_over_attention_tp(log, monkeypatch):
+    assert moe.rows_per_source() == 30
+    monkeypatch.attn_tp = 4
+    assert moe.rows_per_source() == 8  # ceil(30 / 4)
+
+
+class _Transport:
+    def __init__(self, log, cap):
+        self.log, self.cap = log, cap
+
+    def takes(self, rows):
+        return 1 <= rows <= self.cap
+
+    def dispatch(self, x, x_sf, ids, weights, rows):
+        self.log.append(
+            f"push.dispatch({tuple(x.shape)}, {tuple(x_sf.shape)}, {ids.dtype}, {weights.dtype}, {rows})"
+        )
+        return "x_recv", "sf_recv", "ids_recv", "w_recv"
+
+    def combine(self, hidden, ids_recv, topk_ids, rows):
+        self.log.append(f"push.combine({ids_recv}, {topk_ids.dtype}, {rows})")
+        return torch.ones(hidden.shape[0], 8)
+
+
+def _experts(log, reduce_results=False):
+    def run_moe_core(dispatch_output):
+        log.append(f"run_moe_core({dispatch_output[0]}, {dispatch_output[3]})")
+        return SimpleNamespace(hidden_states=torch.zeros(5, 8, dtype=torch.bfloat16))
+
+    return SimpleNamespace(
+        dispatcher=SimpleNamespace(quant_config={"input_global_scale": torch.ones(1)}),
+        run_moe_core=run_moe_core,
+        reduce_results=reduce_results,
+        moe_tp_size=1,
+        moe_ep_size=8,
+        __call__=None,
+    )
+
+
+def _topk(rows):
+    return SimpleNamespace(
+        topk_ids=torch.zeros(rows, 8, dtype=torch.int64),
+        topk_weights=torch.zeros(rows, 8, dtype=torch.bfloat16),
+        router_logits="logits",
+    )
+
+
+def test_the_push_serves_the_experts_in_forward_impl_order(log):
+    group = moe.PushMoe(_Transport(log, cap=128))
+    out = group._experts(
+        _experts(log), torch.zeros(5, 32, dtype=torch.bfloat16), _topk(5)
+    )
+    assert log == [
+        "fp4_quantize((5, 32), swizzled=False)",
+        "push.dispatch((5, 16), (5, 2), torch.int32, torch.float32, 30)",
+        "run_moe_core(dispatch_output, ('w_recv', 'ids_recv', 'logits'))",
+        "symm(disabled=False)",
+        "push.combine(ids_recv, torch.int32, 30)",
+    ]
+    assert out.shape == (5, 8)
+
+
+def test_more_rows_than_the_inbox_holds_run_sglangs_experts(log):
+    class Experts:
+        def __call__(self, hidden_states, topk_output):
+            log.append("FusedMoE.forward")
+            return "stock"
+
+    assert (
+        moe.PushMoe(_Transport(log, cap=29))._experts(
+            Experts(), torch.zeros(5, 32), _topk(5)
+        )
+        == "stock"
+    )
+    assert (
+        moe.PushMoe(None)._experts(Experts(), torch.zeros(5, 32), _topk(5)) == "stock"
+    )
+    assert log == ["FusedMoE.forward", "FusedMoE.forward"]
+
+
+def test_a_combine_of_non_bf16_output_is_refused(log):
+    with pytest.raises(TypeError, match="BF16"):
+        moe.PushMoe(_Transport(log, 128))._combine(
+            SimpleNamespace(hidden_states=torch.zeros(2, 8)), ("ids", torch.zeros(1), 4)
+        )
+
+
+def test_the_moe_layer_runs_forward_deepeps_order(log):
+    class TopK:
+        def __call__(self, hidden, logits):
+            log.append(f"topk({logits})")
+            return "topk_out"
+
+    layer = SimpleNamespace(
+        gate=_gate(),
+        alt_stream=None,
+        _forward_shared_experts=lambda h: log.append("shared") or "shared_out",
+        topk=TopK(),
+        experts="experts",
+        routed_scaling_factor=2.5,
+        routed_scaling_factor_fused_in_topk=False,
+    )
+    group = moe.PushMoe(router_rows=160)
+    group._experts = lambda experts, hidden, topk: (
+        log.append(f"experts({topk})") or "routed"
+    )
+    assert group._moe(layer, torch.zeros(4, 8)) == "out"
+    assert log == [
+        "tiny(4)",
+        "shared",
+        "topk(tiny)",
+        "experts(topk_out)",
+        "scale_add(routed, shared_out, 2.5)",
+    ]
+
+
+def test_dense_layers_keep_the_stock_body(log, monkeypatch):
+    group = moe.PushMoe(router_rows=160)
+    monkeypatch.setattr(group._dense, "forward", lambda *a: "dense")
+    layer = SimpleNamespace(mlp=object())
+    assert group.forward(layer, None, None, None) == "dense"
+
+
+def _moe_layer(log, layer_id, **over):
+    m = log.moe_cls()
+    m.num_fused_shared_experts = 0
+    m._fuse_shared_experts_inside_sbo = False
+    m.is_hash = False
+    m.experts = SimpleNamespace(
+        dispatcher=SimpleNamespace(
+            dispatch_type="nvfp4", quant_config={"input_global_scale": torch.ones(1)}
+        )
+    )
+    for k, v in over.items():
+        if k == "dispatch_type":
+            m.experts.dispatcher.dispatch_type = v
+        elif k == "quant_config":
+            m.experts.dispatcher.quant_config = v
+        else:
+            setattr(m, k, v)
+    return SimpleNamespace(mlp=m, layer_id=layer_id)
+
+
+def test_each_layer_refusal_is_named(log):
+    layers = [
+        SimpleNamespace(mlp=object(), layer_id=0),
+        _moe_layer(log, 1),
+        _moe_layer(log, 2, num_fused_shared_experts=1, is_hash=True),
+        _moe_layer(log, 3, dispatch_type="bf16"),
+        _moe_layer(log, 4, quant_config={}),
+    ]
+    model = SimpleNamespace(
+        model=SimpleNamespace(layers=layers, start_layer=0, end_layer=5)
+    )
+    assert moe.layer_reasons(model) == [
+        "MoE layer 2: fused shared experts, hash routing",
+        "MoE layer 3: the dispatch payload is not NVFP4",
+        "MoE layer 4: no NVFP4 input global scale",
+    ]
+
+
+@pytest.mark.parametrize(
+    "slots, push, router",
+    [
+        ({"dp.push_a2a", "dp.router_tiny_gemm"}, True, 160),
+        ({"dp.router_tiny_gemm"}, False, 160),
+        ({"dp.push_a2a"}, True, None),
+        (set(), False, None),
+    ],
+)
+def test_the_build_makes_the_moe_group_of_the_requested_slots(
+    log, monkeypatch, slots, push, router
+):
+    from sgl_nvidia_mega.glm5_3 import dp, runtime
+    from sgl_nvidia_mega.glm5_3.dp import executor
+
+    made = []
+
+    class Transport:
+        def __init__(self, group, **kw):
+            made.append((group, kw))
+
+        def build(self):
+            made.append("build")
+
+    _module(
+        monkeypatch,
+        "sgl_nvidia_mega.glm5_3.dp.transport",
+        PushA2ATransport=Transport,
+    )
+    monkeypatch.setattr(runtime, "SLOTS", frozenset(slots))
+    config = SimpleNamespace(
+        hidden_size=6144, n_routed_experts=256, num_experts_per_tok=8
+    )
+    ctx = SimpleNamespace(widths=(4, 8), binding=None)
+    built = dp.build_target(SimpleNamespace(config=config), None, ctx)
+    groups = {w: p.mlp for w, p in built.providers.items()}
+    if push or router:
+        assert all(isinstance(g, moe.PushMoe) for g in groups.values())
+        assert len({id(g) for g in groups.values()}) == 1
+        assert groups[4].router_rows == router
+        assert (groups[4].transport is not None) == push
+    else:
+        assert all(type(g) is executor.DpMlp for g in groups.values())
+    if push:
+        assert made == [
+            (
+                "tp",
+                dict(
+                    hidden_size=6144,
+                    num_experts=256,
+                    top_k=8,
+                    max_tokens=moe.PUSH_MAX_ROWS,
+                ),
+            ),
+            "build",
+        ]
+    else:
+        assert made == []
