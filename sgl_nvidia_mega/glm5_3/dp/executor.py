@@ -1,0 +1,405 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# Portions Copyright 2023-2024 SGLang Team (Apache-2.0)
+# Adapted from SGLang (Apache-2.0, SGLang Team):
+# python/sglang/srt/models/deepseek_v2.py (DeepseekV2ForCausalLM.forward, DeepseekV2Model.forward and DeepseekV2DecoderLayer.forward: a target-verify step under DP attention).
+"""The GLM-5.3 target's verify step under DP attention, as step groups.
+
+``DpVerify.forward`` takes and returns what ``GlmMoeDsaForCausalLM.forward`` does. It
+owns the layer loop and runs each layer as three step groups:
+
+- ``hops.pre_attention``: the layer's attention-input boundary (the residual add and
+  input norm, and any attention-TP gather the boundary plans);
+- ``attention.forward``: the attention module, up to its (attention-TP partial)
+  output, and the top-k indices it hands to the next skip-top-k layer;
+- ``hops.post_attention``: the attention-output boundary and the MLP-input boundary
+  (the attention-TP reduction, residual add and norm);
+- ``mlp.forward``: the dense MLP or MoE (the MoE all-to-all included) inside the
+  MLP-output boundary.
+
+The stock bodies below call SGLang's own boundary, attention and MLP modules in
+``DeepseekV2DecoderLayer.forward``'s order, so with every group stock the step equals
+SGLang's forward bit for bit. Kernel families replace groups per built width.
+
+``plan`` decides from host state that every rank shares: whether the step is a
+target-verify forward of a built width that this copy reproduces, and whether a
+kernel family serves that width. A width no family serves is handed back (SGLang's
+forward runs it). Under the test-only parity switch (``runtime.parity``), the decode
+graph runner's eager warm-up steps, which every rank runs alike, run SGLang's forward
+and then the stock copy and log the difference.
+"""
+
+from __future__ import annotations
+
+import logging
+from contextlib import nullcontext
+from dataclasses import dataclass, field
+from typing import Any, Optional
+
+import torch
+from sglang.kernels.plugin_kernels.nvidia.spec import Step
+
+from sgl_nvidia_mega.glm5_3.runtime import parity
+
+logger = logging.getLogger(__name__)
+
+# The SGLang names this module reads (test/unit/test_contract.py pins them)
+SGLANG_READS = {
+    # Step, and the BuiltMegakernel members SGLang reads
+    "kernels/plugin_kernels/nvidia/spec.py": (
+        "Step",
+        "mode",
+        "rows",
+        "view",
+        "widths",
+        "summary",
+        "plan",
+        "forward",
+    ),
+    "srt/kernel_plugins/nvidia/binding.py": ("dp_view",),
+    "srt/model_executor/forward_batch_info.py": ("forward_mode", "can_run_tbo"),
+    "srt/model_executor/forward_mode.py|srt/model_executor/forward_batch_info.py": (
+        "is_target_verify",
+        "is_idle",
+    ),
+    "srt/model_executor/runner_utils/capture_mode.py": ("get_is_capture_mode",),
+    "srt/model_executor/cuda_graph_config.py": (
+        "check_cuda_graph_backend",
+        "Phase",
+        "PREFILL",
+        "Backend",
+        "TC_PIECEWISE",
+    ),
+    "srt/utils/common.py": ("BumpAllocator",),
+    "srt/eplb/expert_distribution.py": (
+        "get_global_expert_distribution_recorder",
+        "with_current_layer",
+    ),
+    "srt/layers/attention/dsa/utils.py": ("maybe_prefetch_next_full_attention_kv",),
+    "srt/layers/attention/index_topk_share.py": (
+        "IndexTopKShareState",
+        "topk_indices",
+        "update",
+    ),
+    "srt/layers/layer_boundary/__init__.py": ("get_attn_tp_context",),
+    "srt/layers/layer_boundary/adapters/attention.py": (
+        "maybe_input_scattered",
+        "clear_attn_inputs",
+    ),
+    "srt/layers/layer_boundary/residual/access.py": ("buffer",),
+    "srt/layers/layer_boundary/residual/batch.py": (
+        "start",
+        "complete_output",
+        "final_norm",
+    ),
+    "srt/layers/layer_boundary/stage.py": (
+        "prepare",
+        "finish",
+        "exit",
+        "input_on_attn_tp_slices",
+    ),
+    "srt/layers/moe/moe_runner/base.py": ("moe_output_buffer_ctx", "inplace"),
+    "srt/layers/moe/fused_moe_triton/layer.py": ("moe_runner_config",),
+    # GlmMoeDsaForCausalLM / DeepseekV2Model / DeepseekV2DecoderLayer, which the
+    # executor stands in for
+    "srt/models/deepseek_v2.py": (
+        "capture_aux_hidden_states",
+        "logits_processor",
+        "lm_head",
+        "model",
+        "embed_tokens",
+        "norm",
+        "start_layer",
+        "end_layer",
+        "layers",
+        "next_full_attention_layer_id",
+        "gemm_output_zero_allocator_size",
+        # the residual modules as the model imports them
+        "residual_access",
+        "residual_batch",
+        "attn_boundary",
+        "ffn_boundary",
+        "_resolve_gfx95_quant_format",
+        "self_attn",
+        "maybe_use_decode_attn_tp",
+        "forward(input_on_attn_tp_slices)",
+        "forward(prev_topk_indices)",
+        "mlp",
+        "experts",
+        "DeepseekV2MLP",
+        "DeepseekV2MoE",
+    ),
+}
+
+# The SGLang function bodies this module's stock steps copy, by the digest of their
+# code (test/unit/test_contract.py pins them)
+SGLANG_MIRRORS = {
+    "srt/models/deepseek_v2.py:DeepseekV2ForCausalLM.forward": "bbdd93599bb4ff3d",
+    "srt/models/deepseek_v2.py:DeepseekV2Model.forward": "25335aebe84fee87",
+    "srt/models/deepseek_v2.py:DeepseekV2DecoderLayer.forward": (
+        "228c19b34f667210",
+        "900db5edf6e80c13",
+    ),
+}
+
+
+@dataclass
+class LayerContext:
+    """What a step's layers share: the forward batch, the positions and the
+    allocators ``DeepseekV2Model.forward`` creates per step."""
+
+    forward_batch: Any
+    positions: torch.Tensor
+    zero_allocator: Any
+    gemm_output_zero_allocator: Any = None
+    view: Any = None  # SGLang's ForwardView of the step (None for the stock copy)
+
+
+class DpHops:
+    """Stock boundary steps of a layer: SGLang's attention-input, attention-output
+    and MLP-input boundaries."""
+
+    def pre_attention(self, layer, hidden, step: LayerContext):
+        """The attention input from the previous layer's output (first layer: the
+        embedding)."""
+        return layer.attn_boundary.prepare(
+            hidden,
+            step.forward_batch,
+            capture_gathered=None,
+            quant_format=layer._resolve_gfx95_quant_format(),
+        )
+
+    def post_attention(self, layer, attn_out, step: LayerContext):
+        """The MLP input from the attention output."""
+        hidden = layer.attn_boundary.finish(attn_out, step.forward_batch)
+        return layer.ffn_boundary.prepare(hidden, step.forward_batch)
+
+
+class DpAttention:
+    """Stock attention of a layer: SGLang's attention module, inside its decode
+    attention-TP weight context."""
+
+    def forward(self, layer, x, prev_topk_indices, step: LayerContext):
+        """The attention output and the top-k indices this layer computed (None
+        when it reused the previous layer's)."""
+        from sglang.srt.layers.layer_boundary import get_attn_tp_context
+
+        with layer.self_attn.maybe_use_decode_attn_tp(step.forward_batch):
+            out = layer.self_attn(
+                positions=step.positions,
+                hidden_states=x,
+                forward_batch=step.forward_batch,
+                zero_allocator=step.zero_allocator,
+                llama_4_scaling=None,
+                input_on_attn_tp_slices=layer.attn_boundary.input_on_attn_tp_slices,
+                prev_topk_indices=prev_topk_indices,
+            )
+        out, topk_indices = out if isinstance(out, tuple) else (out, None)
+        get_attn_tp_context().clear_attn_inputs()
+        return out, topk_indices
+
+
+class DpMlp:
+    """Stock dense MLP / MoE of a layer, inside SGLang's MLP-output boundary."""
+
+    def forward(self, layer, x, buffer: Optional[torch.Tensor], step: LayerContext):
+        """``buffer``: the layer input's storage, dead once the attention input is
+        read (an out-of-place MoE may write its output into it)."""
+        from sglang.srt.layers.moe.moe_runner.base import moe_output_buffer_ctx
+        from sglang.srt.models.deepseek_v2 import DeepseekV2MLP, DeepseekV2MoE
+
+        mlp = layer.mlp
+        gemm_zero = (
+            None if isinstance(mlp, DeepseekV2MLP) else step.gemm_output_zero_allocator
+        )
+        if (
+            isinstance(mlp, DeepseekV2MoE)
+            and not mlp.experts.moe_runner_config.inplace
+            and not torch.compiler.is_compiling()
+            and isinstance(buffer, torch.Tensor)
+        ):
+            buffer_ctx = moe_output_buffer_ctx(buffer)
+        else:
+            buffer_ctx = nullcontext()
+        with layer.ffn_boundary.exit(step.forward_batch) as ffn_exit, buffer_ctx:
+            out = mlp(x, step.forward_batch, gemm_zero)
+        return ffn_exit.finish(out)
+
+
+@dataclass
+class DpProviders:
+    """The step groups of one width; each stock unless a kernel family serves it."""
+
+    hops: Any = field(default_factory=DpHops)
+    attention: Any = field(default_factory=DpAttention)
+    mlp: Any = field(default_factory=DpMlp)
+
+    def serves(self) -> bool:
+        """Whether any group runs a kernel family instead of its stock body."""
+        return not (
+            type(self.hops) is DpHops
+            and type(self.attention) is DpAttention
+            and type(self.mlp) is DpMlp
+        )
+
+
+class DpVerify:
+    """One rank's verify steps under DP attention (SGLang's BuiltMegakernel)."""
+
+    # the target offers no speculative entries or graph variants (BuiltMegakernel)
+    draft_sampler = None
+    draft_loop = None
+    draft_extend = None
+    begin_draft_round = None
+    graph_variants = None
+    speculative_runtime_hooks = None
+
+    def __init__(self, lm, providers: dict, *, widths, binding=None) -> None:
+        self.lm = lm
+        # width -> DpProviders
+        self.providers = providers
+        self.widths = tuple(sorted(widths))
+        # SGLang's MegakernelBinding (BuildContext.binding)
+        self.binding = binding
+
+    def summary(self) -> str:
+        served = [w for w in self.widths if self.providers[w].serves()]
+        if not served:
+            return "DP attention: no step served (SGLang's forward)"
+        return f"DP attention: verify widths {served}"
+
+    def plan(
+        self, input_ids, forward_batch, input_embeds=None, pp_proxy_tensors=None
+    ) -> Optional[Step]:
+        """The step if this forward is covered, else None (SGLang's forward runs)."""
+        from sglang.srt.model_executor.runner_utils.capture_mode import (
+            get_is_capture_mode,
+        )
+
+        rows = int(input_ids.shape[0])
+        if rows not in self.widths or not self._copied(
+            forward_batch, input_embeds, pp_proxy_tensors
+        ):
+            return None
+        if torch.cuda.is_current_stream_capturing():
+            if self.providers[rows].serves():
+                return Step(mode="target_verify", rows=rows)
+            return None
+        # The decode graph runner's eager warm-up runs, alike on every rank.
+        if parity.eager_steps_allowed() and get_is_capture_mode():
+            return Step(mode="target_verify", rows=rows)
+        return None
+
+    def _copied(self, forward_batch, input_embeds, pp_proxy_tensors) -> bool:
+        """A DP-attention verify forward that the stock copy reproduces."""
+        return (
+            forward_batch.forward_mode.is_target_verify()
+            and input_embeds is None
+            and pp_proxy_tensors is None
+            and not getattr(forward_batch, "can_run_tbo", False)
+            and not getattr(self.lm, "capture_aux_hidden_states", False)
+            and self.binding is not None
+            and self.binding.dp_view(forward_batch) is not None
+        )
+
+    def forward(
+        self,
+        step: Step,
+        original,
+        input_ids,
+        positions,
+        forward_batch,
+        input_embeds=None,
+        pp_proxy_tensors=None,
+    ):
+        """The covered step (``original``: the model's own forward, bound, for the
+        parity check)."""
+        if not torch.cuda.is_current_stream_capturing():
+            # plan() covers eager steps only under the test-only parity switch
+            return parity.run(
+                self, step, original, input_ids, positions, forward_batch, input_embeds
+            )
+        return self._logits(
+            self.providers[step.rows], input_ids, positions, forward_batch, step.view
+        )
+
+    def run_stock(self, step: Step, input_ids, positions, forward_batch):
+        """The covered step on every step group's stock body (the parity check)."""
+        return self._logits(DpProviders(), input_ids, positions, forward_batch, None)
+
+    @torch.no_grad()
+    def _logits(self, providers, input_ids, positions, forward_batch, view):
+        """``DeepseekV2ForCausalLM.forward`` on a covered step, on ``providers``."""
+        from sglang.srt.layers.layer_boundary import get_attn_tp_context
+
+        lm = self.lm
+        with get_attn_tp_context().maybe_input_scattered(forward_batch):
+            hidden = self._stack(providers, input_ids, positions, forward_batch, view)
+        return lm.logits_processor(input_ids, hidden, lm.lm_head, forward_batch, None)
+
+    def _stack(self, providers, input_ids, positions, forward_batch, view):
+        """``DeepseekV2Model.forward`` on a covered step (one pipeline stage, no input
+        embeddings, no two-batch overlap, no auxiliary hidden states), on
+        ``providers``."""
+        from sglang.srt.eplb.expert_distribution import (
+            get_global_expert_distribution_recorder,
+        )
+        from sglang.srt.layers.attention.dsa.utils import (
+            maybe_prefetch_next_full_attention_kv,
+        )
+        from sglang.srt.layers.attention.index_topk_share import IndexTopKShareState
+        from sglang.srt.layers.layer_boundary.residual import access as residual_access
+        from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
+        from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
+            Phase,
+            check_cuda_graph_backend,
+        )
+        from sglang.srt.utils.common import BumpAllocator
+
+        mm = self.lm.model
+        device = positions.device
+        gemm_zero_size = getattr(mm, "gemm_output_zero_allocator_size", 0)
+        step = LayerContext(
+            forward_batch=forward_batch,
+            positions=positions,
+            zero_allocator=BumpAllocator(
+                buffer_size=(mm.end_layer - mm.start_layer) * 2,
+                dtype=torch.float32,
+                device=device,
+            ),
+            gemm_output_zero_allocator=(
+                BumpAllocator(
+                    buffer_size=gemm_zero_size, dtype=torch.float32, device=device
+                )
+                if gemm_zero_size > 0
+                else None
+            ),
+            view=view,
+        )
+        hidden = mm.embed_tokens(input_ids)
+        residual_batch.start(forward_batch)
+        topk_share = IndexTopKShareState(forward_batch, None)
+        hops, attention, mlp = providers.hops, providers.attention, providers.mlp
+        no_layer_context = check_cuda_graph_backend(Phase.PREFILL, Backend.TC_PIECEWISE)
+        recorder = get_global_expert_distribution_recorder()
+        for i in range(mm.start_layer, mm.end_layer):
+            layer = mm.layers[i]
+            ctx = nullcontext() if no_layer_context else recorder.with_current_layer(i)
+            with ctx:
+                # The consumed layer output's storage may take this layer's MoE output.
+                buffer = residual_access.buffer(hidden)
+                x = hops.pre_attention(layer, hidden, step)
+                out, topk_indices = attention.forward(
+                    layer, x, topk_share.topk_indices, step
+                )
+                maybe_prefetch_next_full_attention_kv(
+                    forward_batch, mm.next_full_attention_layer_id.get(i)
+                )
+                x = hops.post_attention(layer, out, step)
+                hidden = mlp.forward(layer, x, buffer, step)
+                topk_share.update(topk_indices)
+        hidden = residual_batch.complete_output(hidden, forward_batch)
+        if not forward_batch.forward_mode.is_idle():
+            hidden = residual_batch.final_norm(hidden, forward_batch, mm.norm)
+        return hidden

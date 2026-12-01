@@ -8,8 +8,11 @@
   with EP = TP, the one-sided NVLink all-to-all and the CuTe DSL MoE runner, on GB300,
   in the decode role of a PD deployment or without PD, and names every refusal;
 - the TP branches refuse expert parallelism, which the spec now lists as a feature;
-- the built object serves no step (plan returns None), and the NextN draft covers no
-  step under DP attention.
+- the built target (``dp.executor.DpVerify``) hands back every step no kernel family
+  serves, runs the stock copy only for the graph runner's warm-up steps under the
+  parity switch, and its stock step calls SGLang's modules in
+  ``DeepseekV2DecoderLayer.forward``'s order;
+- the NextN draft covers no step under DP attention.
 """
 
 import sys
@@ -113,16 +116,358 @@ def _parallel(monkeypatch, *, attn_dp_enabled, tp_rank=0):
     monkeypatch.setitem(sys.modules, mod.__name__, mod)
 
 
-def test_the_built_object_serves_no_step(monkeypatch, caplog):
+def _build(monkeypatch, widths=(4, 8)):
+
     _parallel(monkeypatch, attn_dp_enabled=True)
+    binding = SimpleNamespace(dp_view=lambda fb: "dp" if fb.dp else None)
+    ctx = SimpleNamespace(widths=widths, binding=binding)
+    return spec._build(SimpleNamespace(capture_aux_hidden_states=False), None, ctx)
+
+
+def test_the_built_target_serves_no_width_without_a_kernel_family(monkeypatch, caplog):
+    from sgl_nvidia_mega.glm5_3.dp import executor
+
     with caplog.at_level("INFO", logger=dp.logger.name):
-        built = spec._build(None, None, SimpleNamespace(widths=(7, 14)))
-    assert isinstance(built, dp.HandBack) and built.widths == (7, 14)
-    assert built.plan(None, None) is None
+        built = _build(monkeypatch)
+    assert isinstance(built, executor.DpVerify) and built.widths == (4, 8)
     assert built.speculative_runtime_hooks is None and built.draft_loop is None
     assert "no step served" in built.summary() and "no step served" in caplog.text
-    with pytest.raises(AssertionError):
-        built.forward(None, None)
+    assert not any(p.serves() for p in built.providers.values())
+
+
+class _Mode:
+    def __init__(self, verify=True, idle=False):
+        self.verify, self.idle = verify, idle
+
+    def is_target_verify(self):
+        return self.verify
+
+    def is_idle(self):
+        return self.idle
+
+
+def _batch(verify=True, dp=True, tbo=False):
+    return SimpleNamespace(forward_mode=_Mode(verify), dp=dp, can_run_tbo=tbo)
+
+
+@pytest.fixture
+def capture(monkeypatch):
+    """The stream-capture and capture-mode state plan() reads, set per test."""
+    import torch
+
+    mod = ModuleType("sglang.srt.model_executor.runner_utils.capture_mode")
+    mod.get_is_capture_mode = lambda: capture.mode
+    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    monkeypatch.setattr(
+        torch.cuda, "is_current_stream_capturing", lambda: capture.stream
+    )
+    capture.mode = capture.stream = False
+    return capture
+
+
+def _ids(rows):
+    import torch
+
+    return torch.zeros(rows, dtype=torch.long)
+
+
+@pytest.mark.parametrize(
+    "rows, fb, embeds",
+    [
+        (5, _batch(), None),  # not a built width
+        (4, _batch(verify=False), None),  # not a target verify
+        (4, _batch(dp=False), None),  # no DP-attention facts
+        (4, _batch(tbo=True), None),  # two-batch overlap
+        (4, _batch(), "embeds"),  # input embeddings
+    ],
+)
+def test_plan_hands_back_what_the_stock_copy_does_not_reproduce(
+    monkeypatch, capture, rows, fb, embeds
+):
+    from sgl_nvidia_mega.glm5_3.dp import executor
+    from sgl_nvidia_mega.glm5_3.runtime import parity
+
+    monkeypatch.setenv(parity.PARITY_ENV, "1")
+    built = _build(monkeypatch)
+    built.providers[4] = executor.DpProviders(mlp=object())
+    capture.mode = capture.stream = True
+    assert built.plan(_ids(rows), fb, embeds) is None
+    capture.stream = False
+    assert built.plan(_ids(rows), fb, embeds) is None
+
+
+def test_plan_covers_a_captured_width_only_when_a_family_serves_it(
+    monkeypatch, capture
+):
+    from sgl_nvidia_mega.glm5_3.dp import executor
+
+    built = _build(monkeypatch)
+    built.providers[8] = executor.DpProviders(mlp=object())
+    capture.mode = capture.stream = True
+    assert built.plan(_ids(4), _batch()) is None
+    step = built.plan(_ids(8), _batch())
+    assert (step.mode, step.rows) == ("target_verify", 8)
+    # eager steps run SGLang's forward
+    capture.stream = False
+    assert built.plan(_ids(8), _batch()) is None
+
+
+def test_the_parity_switch_covers_only_the_graph_runner_warm_up(monkeypatch, capture):
+    from sgl_nvidia_mega.glm5_3.runtime import parity
+
+    monkeypatch.setenv(parity.PARITY_ENV, "1")
+    built = _build(monkeypatch)
+    # an eager step outside the capture procedure may differ across DP ranks (IDLE)
+    assert built.plan(_ids(4), _batch()) is None
+    capture.mode = True
+    step = built.plan(_ids(4), _batch())
+    assert (step.mode, step.rows) == ("target_verify", 4)
+    monkeypatch.setenv(parity.PARITY_ENV, "0")
+    assert built.plan(_ids(4), _batch()) is None
+
+
+def _module(monkeypatch, name, **attrs):
+    mod = ModuleType(name)
+    mod.__dict__.update(attrs)
+    monkeypatch.setitem(sys.modules, name, mod)
+    return mod
+
+
+class _Ctx:
+    def __init__(self, log, name, value=None):
+        self.log, self.name, self.value = log, name, value
+
+    def __enter__(self):
+        self.log.append(f"enter {self.name}")
+        return self.value
+
+    def __exit__(self, *exc):
+        self.log.append(f"exit {self.name}")
+
+
+# names of the tensors the fake layers return (log entries name them)
+_NAMES: dict = {}
+
+
+def _nm(x):
+    return _NAMES.get(id(x), x)
+
+
+def _fake_sglang(monkeypatch, log, *, piecewise=False):
+    """The SGLang modules the stock step calls, recording each call in ``log``."""
+
+    class Recorder:
+        def with_current_layer(self, i):
+            return _Ctx(log, f"layer {i}")
+
+    class TopkShare:
+        def __init__(self, fb, initial):
+            log.append(f"topk_share({initial})")
+            self.topk_indices = initial
+
+        def update(self, topk):
+            log.append(f"topk_share.update({topk})")
+            self.topk_indices = topk if topk is not None else self.topk_indices
+
+    class Bump:
+        def __init__(self, buffer_size, dtype, device):
+            log.append(f"BumpAllocator({buffer_size})")
+
+    class MoE:
+        pass
+
+    class MLP:
+        pass
+
+    context = SimpleNamespace(
+        maybe_input_scattered=lambda fb: _Ctx(log, "input_scattered"),
+        clear_attn_inputs=lambda: log.append("clear_attn_inputs"),
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.eplb.expert_distribution",
+        get_global_expert_distribution_recorder=Recorder,
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.layers.attention.dsa.utils",
+        maybe_prefetch_next_full_attention_kv=lambda fb, nxt: log.append(
+            f"prefetch({nxt})"
+        ),
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.layers.attention.index_topk_share",
+        IndexTopKShareState=TopkShare,
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.layers.layer_boundary",
+        get_attn_tp_context=lambda: context,
+    )
+    access = SimpleNamespace(buffer=lambda h: log.append(f"buffer({_nm(h)})") or h)
+    batch = SimpleNamespace(
+        start=lambda fb: log.append("residual.start"),
+        complete_output=lambda h, fb: (
+            log.append(f"complete_output({_nm(h)})") or f"c({_nm(h)})"
+        ),
+        final_norm=lambda h, fb, norm: (
+            log.append(f"final_norm({h}, {norm})") or f"n({h})"
+        ),
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.layers.layer_boundary.residual",
+        access=access,
+        batch=batch,
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.model_executor.cuda_graph_config",
+        Phase=SimpleNamespace(PREFILL="prefill"),
+        Backend=SimpleNamespace(TC_PIECEWISE="tc_piecewise"),
+        check_cuda_graph_backend=lambda phase, backend: piecewise,
+    )
+    _module(monkeypatch, "sglang.srt.utils.common", BumpAllocator=Bump)
+    _module(
+        monkeypatch,
+        "sglang.srt.layers.moe.moe_runner.base",
+        moe_output_buffer_ctx=lambda buf: _Ctx(log, f"moe_output_buffer({_nm(buf)})"),
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.models.deepseek_v2",
+        DeepseekV2MoE=MoE,
+        DeepseekV2MLP=MLP,
+    )
+    return MoE, MLP
+
+
+def _layer(log, i, mlp_cls, topk):
+    class Boundary:
+        input_on_attn_tp_slices = f"slices{i}"
+
+        def __init__(self, name):
+            self.name = name
+
+        def prepare(self, h, fb, **kw):
+            log.append(f"{self.name}.prepare({_nm(h)}, {sorted(kw.items())})")
+            return f"{self.name}_in{i}"
+
+        def finish(self, h, fb):
+            log.append(f"{self.name}.finish({h})")
+            return f"{self.name}_out{i}"
+
+        def exit(self, fb):
+            import torch
+
+            out = torch.zeros(1)  # a layer output: its storage may take a MoE output
+            _NAMES[id(out)] = f"h{i}"
+            fin = SimpleNamespace(
+                finish=lambda h: log.append(f"exit.finish({h})") or out
+            )
+            return _Ctx(log, f"{self.name}.exit", fin)
+
+    class Attn:
+        def maybe_use_decode_attn_tp(self, fb):
+            return _Ctx(log, "decode_attn_tp")
+
+        def __call__(self, **kw):
+            log.append(
+                f"self_attn({kw['hidden_states']}, {kw['input_on_attn_tp_slices']}, "
+                f"prev={kw['prev_topk_indices']}, scaling={kw['llama_4_scaling']})"
+            )
+            return (f"attn{i}", topk) if topk else f"attn{i}"
+
+    mlp = mlp_cls()
+    mlp.experts = SimpleNamespace(moe_runner_config=SimpleNamespace(inplace=False))
+    mlp.__class__.__call__ = lambda self, x, fb, gz: (
+        log.append(f"mlp({x}, {gz})") or f"m{i}"
+    )
+    return SimpleNamespace(
+        attn_boundary=Boundary("attn"),
+        ffn_boundary=Boundary("ffn"),
+        _resolve_gfx95_quant_format=lambda: "",
+        self_attn=Attn(),
+        mlp=mlp,
+    )
+
+
+@pytest.mark.parametrize("piecewise", [False, True])
+def test_the_stock_step_runs_sglang_modules_in_the_decoder_order(
+    monkeypatch, piecewise
+):
+    import torch
+
+    from sgl_nvidia_mega.glm5_3.dp import executor
+
+    log = []
+    moe_cls, mlp_cls = _fake_sglang(monkeypatch, log, piecewise=piecewise)
+    # a dense first layer that computes top-k, then a MoE layer that reuses it
+    layers = [_layer(log, 0, mlp_cls, "topk0"), _layer(log, 1, moe_cls, None)]
+    inner = SimpleNamespace(
+        embed_tokens=lambda ids: log.append("embed") or "emb",
+        start_layer=0,
+        end_layer=2,
+        layers=layers,
+        next_full_attention_layer_id={0: 1},
+        norm="norm",
+        gemm_output_zero_allocator_size=0,
+    )
+    lm = SimpleNamespace(
+        model=inner,
+        lm_head="head",
+        logits_processor=lambda ids, h, head, fb, aux: (
+            log.append(f"logits({h}, {head}, {aux})") or "out"
+        ),
+    )
+    built = executor.DpVerify(lm, {4: executor.DpProviders()}, widths=(4,))
+    fb = _batch()
+    out = built.run_stock(None, _ids(4), torch.zeros(4), fb)
+    assert out == "out"
+
+    def layer(i, h, prev, topk, mlp):
+        enter = [] if piecewise else [f"enter layer {i}"]
+        leave = [] if piecewise else [f"exit layer {i}"]
+        # an out-of-place MoE may write into the layer input's storage (a tensor)
+        moe = mlp == "MoE" and h != "emb"
+        buffer = [f"enter moe_output_buffer({h})"] if moe else []
+        buffer_exit = [f"exit moe_output_buffer({h})"] if moe else []
+        gz = None
+        return [
+            *enter,
+            f"buffer({h})",
+            f"attn.prepare({h}, [('capture_gathered', None), ('quant_format', '')])",
+            "enter decode_attn_tp",
+            f"self_attn(attn_in{i}, slices{i}, prev={prev}, scaling=None)",
+            "exit decode_attn_tp",
+            "clear_attn_inputs",
+            f"prefetch({ {0: 1}.get(i) })",
+            f"attn.finish(attn{i})",
+            f"ffn.prepare(attn_out{i}, [])",
+            "enter ffn.exit",
+            *buffer,
+            f"mlp(ffn_in{i}, {gz})",
+            *buffer_exit,
+            "exit ffn.exit",
+            f"exit.finish(m{i})",
+            f"topk_share.update({topk})",
+            *leave,
+        ]
+
+    assert log == [
+        "enter input_scattered",
+        "BumpAllocator(4)",
+        "embed",
+        "residual.start",
+        "topk_share(None)",
+        *layer(0, "emb", None, "topk0", "MLP"),
+        *layer(1, "h0", "topk0", None, "MoE"),
+        "complete_output(h1)",
+        "final_norm(c(h1), norm)",
+        "exit input_scattered",
+        "logits(n(c(h1)), head, None)",
+    ]
 
 
 def test_the_draft_covers_no_step_under_dp_attention(monkeypatch):

@@ -9,8 +9,9 @@ Layouts: attention TP 1 (one attention rank per DP group, e.g. 8 or 16 GPUs with
 with EP 32), the MoE on FlashInfer's one-sided NVLink all-to-all with the CuTe DSL
 runner (the NextN draft's MoE on TRT-LLM), MTP with top-1 drafts.
 
-The built object serves no step: ``plan`` returns None for every step, so SGLang's
-forward runs each one. Admission names every reason a setup is refused.
+The built object (``executor.DpVerify``) runs the target's verify step as step
+groups whose stock bodies reproduce SGLang's forward; a width no kernel family serves
+is handed back to SGLang's forward. Admission names every reason a setup is refused.
 """
 
 from __future__ import annotations
@@ -23,6 +24,10 @@ logger = logging.getLogger(__name__)
 SGLANG_READS = {
     "srt/runtime_context.py": ("get_parallel", "tp_rank"),
     "srt/kernel_plugins/nvidia/binding.py": ("device_isa",),
+    # BuildContext
+    "kernels/plugin_kernels/nvidia/spec.py": ("widths", "binding"),
+    # the loaded target (model_reasons)
+    "srt/models/deepseek_v2.py": ("model", "llama_4_scaling_config"),
     # the parallel state and the server arguments config_reasons checks (SERVER_ARGS)
     "srt/arg_groups/fields/*.py": (
         "attn_dp_enabled",
@@ -132,6 +137,9 @@ def model_reasons(model) -> list[str]:
         return [
             f"glm5_3/dp: the decoder is {type(inner).__name__}, not DeepseekV2Model"
         ]
+    if getattr(inner, "llama_4_scaling_config", None) is not None:
+        # the step's copy of DeepseekV2Model.forward passes no attention scaling
+        return ["glm5_3/dp: Llama-4 attention scaling"]
     return []
 
 
@@ -145,33 +153,20 @@ def is_dp_attention(cfg=None) -> bool:
     return bool(get_parallel().attn_dp_enabled)
 
 
-class HandBack:
-    """What build_target returns (SGLang's BuiltMegakernel): it serves no step, so
-    every step runs SGLang's forward."""
-
-    draft_sampler = None
-    draft_loop = None
-    draft_extend = None
-    begin_draft_round = None
-    graph_variants = None
-    speculative_runtime_hooks = None
-
-    def __init__(self, widths) -> None:
-        self.widths = tuple(widths)
-
-    def summary(self) -> str:
-        return "DP attention: no step served (SGLang's forward)"
-
-    def plan(self, input_ids, forward_batch, *args, **kwargs):
-        return None
-
-    def forward(self, step, original, *args, **kwargs):
-        raise AssertionError("glm5_3/dp serves no step")
-
-
-def build_target(model, hf_config, ctx) -> HandBack:
+def build_target(model, hf_config, ctx):
+    """The target's verify step under DP attention (``executor.DpVerify``), every
+    width on the stock step groups."""
     from sglang.srt.runtime_context import get_parallel
 
+    from sgl_nvidia_mega.glm5_3.dp.executor import DpProviders, DpVerify
+
+    widths = tuple(ctx.widths)
+    built = DpVerify(
+        model,
+        {w: DpProviders() for w in widths},
+        widths=widths,
+        binding=ctx.binding,
+    )
     if get_parallel().tp_rank == 0:
-        logger.info("NVIDIA megakernel: GLM-5.3 DP attention: no step served")
-    return HandBack(ctx.widths)
+        logger.info("NVIDIA megakernel: GLM-5.3 %s", built.summary())
+    return built

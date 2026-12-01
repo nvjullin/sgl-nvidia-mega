@@ -382,6 +382,8 @@ def test_every_binding_callable_the_plugin_reads_is_tolerated():
         "request_window",
         "write_slots",
         "forward_view",
+        # the running forward's DP-attention facts, for plan()
+        "dp_view",
         "engram_history",
         "engram_host_table",
         # the DSA backend's view: its layout and state, and the pool's MLA facts
