@@ -9,9 +9,9 @@ TP 1, or DP 8 x attention TP 4), the MoE expert-parallel over the whole TP group
 FlashInfer's one-sided NVLink all-to-all with the CuTe DSL runner (the NextN draft's MoE
 on TRT-LLM), MTP with top-1 drafts.
 
-The built object (``executor.DpVerify``) runs the target's verify step as step
-groups whose stock bodies reproduce SGLang's forward; a width no kernel family serves
-is handed back to SGLang's forward. Admission names every reason a setup is refused.
+The built object (``executor.DpVerify``) runs the target's captured verify steps as
+step groups whose stock bodies reproduce SGLang's forward bit for bit, each group on
+its kernels where a slot serves it. Admission names every reason a setup is refused.
 """
 
 from __future__ import annotations

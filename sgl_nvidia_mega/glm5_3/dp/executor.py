@@ -22,11 +22,12 @@ The stock bodies below call SGLang's own boundary, attention and MLP modules in
 SGLang's forward bit for bit. Kernel families replace groups per built width.
 
 ``plan`` decides from host state that every rank shares: whether the step is a
-target-verify forward of a built width that this copy reproduces, and whether a
-kernel family serves that width. A width no family serves is handed back (SGLang's
-forward runs it). Under the test-only parity switch (``runtime.parity``), the decode
-graph runner's eager warm-up steps, which every rank runs alike, run SGLang's forward
-and then the stock copy and log the difference.
+captured target-verify forward of a built width that this copy reproduces. Such a step
+runs the width's groups, stock where no kernel family serves (with every slot off, the
+stock copy runs every captured step); every other step is handed back (SGLang's forward
+runs it). Under the test-only parity switch (``runtime.parity``), the decode graph
+runner's eager warm-up steps, which every rank runs alike, run SGLang's forward and
+then the stock copy and log the difference.
 """
 
 from __future__ import annotations
@@ -264,9 +265,11 @@ class DpVerify:
 
     def summary(self) -> str:
         served = [w for w in self.widths if self.providers[w].serves()]
-        if not served:
-            return "DP attention: no step served (SGLang's forward)"
-        return f"DP attention: verify widths {served}"
+        stock = [w for w in self.widths if w not in served]
+        parts = [f"verify widths {served} on kernels"] if served else []
+        if stock:
+            parts.append(f"widths {stock} on the stock step copy")
+        return "DP attention: " + "; ".join(parts)
 
     def plan(
         self, input_ids, forward_batch, input_embeds=None, pp_proxy_tensors=None
@@ -282,9 +285,7 @@ class DpVerify:
         ):
             return None
         if torch.cuda.is_current_stream_capturing():
-            if self.providers[rows].serves():
-                return Step(mode="target_verify", rows=rows)
-            return None
+            return Step(mode="target_verify", rows=rows)
         # The decode graph runner's eager warm-up runs, alike on every rank.
         if parity.eager_steps_allowed() and get_is_capture_mode():
             return Step(mode="target_verify", rows=rows)

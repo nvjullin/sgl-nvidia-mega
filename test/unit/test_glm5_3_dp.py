@@ -8,10 +8,10 @@
   the one-sided NVLink all-to-all and the CuTe DSL MoE runner, on GB300, in the
   decode role of a PD deployment or without PD, and names every refusal;
 - the TP branches refuse expert parallelism, which the spec now lists as a feature;
-- the built target (``dp.executor.DpVerify``) hands back every step no kernel family
-  serves, runs the stock copy only for the graph runner's warm-up steps under the
-  parity switch, and its stock step calls SGLang's modules in
-  ``DeepseekV2DecoderLayer.forward``'s order;
+- the built target (``dp.executor.DpVerify``) runs every captured verify width the
+  copy reproduces (stock groups where no kernel family serves), runs the stock copy
+  eagerly only for the graph runner's warm-up steps under the parity switch, and its
+  stock step calls SGLang's modules in ``DeepseekV2DecoderLayer.forward``'s order;
 - the NextN draft covers no step under DP attention.
 """
 
@@ -127,15 +127,20 @@ def _build(monkeypatch, widths=(4, 8)):
     return spec._build(SimpleNamespace(capture_aux_hidden_states=False), None, ctx)
 
 
-def test_the_built_target_serves_no_width_without_a_kernel_family(monkeypatch, caplog):
+def test_without_slots_every_width_runs_the_stock_copy(monkeypatch, caplog):
     from sgl_nvidia_mega.glm5_3.dp import executor
 
     with caplog.at_level("INFO", logger=dp.logger.name):
         built = _build(monkeypatch)
     assert isinstance(built, executor.DpVerify) and built.widths == (4, 8)
     assert built.speculative_runtime_hooks is None and built.draft_loop is None
-    assert "no step served" in built.summary() and "no step served" in caplog.text
+    want = "DP attention: widths [4, 8] on the stock step copy"
+    assert built.summary() == want and want in caplog.text
     assert not any(p.serves() for p in built.providers.values())
+    built.providers[8] = executor.DpProviders(mlp=object())
+    assert built.summary() == (
+        "DP attention: verify widths [8] on kernels; widths [4] on the stock step copy"
+    )
 
 
 class _Mode:
@@ -199,17 +204,15 @@ def test_plan_hands_back_what_the_stock_copy_does_not_reproduce(
     assert built.plan(_ids(rows), fb, embeds) is None
 
 
-def test_plan_covers_a_captured_width_only_when_a_family_serves_it(
-    monkeypatch, capture
-):
+def test_plan_covers_every_captured_width_the_copy_reproduces(monkeypatch, capture):
     from sgl_nvidia_mega.glm5_3.dp import executor
 
     built = _build(monkeypatch)
     built.providers[8] = executor.DpProviders(mlp=object())
     capture.mode = capture.stream = True
-    assert built.plan(_ids(4), _batch()) is None
-    step = built.plan(_ids(8), _batch())
-    assert (step.mode, step.rows) == ("target_verify", 8)
+    for rows in (4, 8):  # stock groups, and a width a family serves
+        step = built.plan(_ids(rows), _batch())
+        assert (step.mode, step.rows) == ("target_verify", rows)
     # eager steps run SGLang's forward
     capture.stream = False
     assert built.plan(_ids(8), _batch()) is None
