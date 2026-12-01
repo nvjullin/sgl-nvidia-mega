@@ -476,9 +476,43 @@ def test_the_stock_step_runs_sglang_modules_in_the_decoder_order(
     ]
 
 
-def test_the_draft_covers_no_step_under_dp_attention(monkeypatch):
+class _DraftMode:
+    def __init__(self, extend=False, decode=False):
+        self.extend, self.decode = extend, decode
+
+    def is_draft_extend_v2(self):
+        return self.extend
+
+    def is_decode(self):
+        return self.decode
+
+
+@pytest.mark.parametrize(
+    "mode, want",
+    [
+        (_DraftMode(extend=True), "draft_extend"),
+        (_DraftMode(decode=True), "draft_decode"),
+        (_DraftMode(), None),
+    ],
+)
+def test_the_draft_runs_its_own_forward_in_every_captured_draft_graph(
+    monkeypatch, capture, mode, want
+):
+    from sgl_nvidia_mega.glm5_3.dp.draft import DpDraft
+
     _parallel(monkeypatch, attn_dp_enabled=True)
-    built = draft._build(None, None, SimpleNamespace(widths=(7,)))
-    assert isinstance(built, draft.NoDraftStep)
-    assert built.plan(None, None) is None
-    assert "DP attention" in built.summary()
+    built = draft._build(None, None, SimpleNamespace(widths=(6, 12)))
+    assert isinstance(built, DpDraft) and built.widths == (6, 12)
+    assert built.speculative_runtime_hooks is None and built.draft_sampler is None
+    fb = SimpleNamespace(forward_mode=mode)
+    capture.stream = True
+    step = built.plan(_ids(4), fb)
+    assert (step and (step.mode, step.rows)) == (want and (want, 4))
+    # off the width grid (one row a request), never eager, never on a PP stage
+    assert built.plan(_ids(0), fb) is None
+    assert built.plan(_ids(4), fb, pp_proxy_tensors=object()) is None
+    capture.stream = False
+    assert built.plan(_ids(4), fb) is None
+    calls = []
+    out = built.forward(step, lambda *a: calls.append(a) or "logits", "ids", "pos", fb)
+    assert out == "logits" and calls == [("ids", "pos", fb, None)]

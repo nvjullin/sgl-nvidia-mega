@@ -118,11 +118,8 @@ class NoDraftStep:
     graph_variants = None
     speculative_runtime_hooks = None
 
-    def __init__(self, why: str = "slot draft off") -> None:
-        self.why = why
-
     def summary(self) -> str:
-        return f"GLM-5.3 / GLM-5.2 NextN draft: SGLang's forward ({self.why})"
+        return "GLM-5.3 / GLM-5.2 NextN draft: SGLang's forward (slot draft off)"
 
     def plan(self, input_ids, forward_batch, *args, **kwargs):
         return None
@@ -173,8 +170,9 @@ def _build(model, hf_config, ctx):
     from sgl_nvidia_mega.glm5_3 import dp
 
     if dp.is_dp_attention():
-        # the draft covers no step under DP attention (SGLang's draft forward)
-        return NoDraftStep("DP attention")
+        from sgl_nvidia_mega.glm5_3.dp.draft import build_draft
+
+        return build_draft(model, hf_config, ctx)
     if target._tp_size() == target.SM107_TP_SIZE:
         from sgl_nvidia_mega.glm5_3 import sm107
 
