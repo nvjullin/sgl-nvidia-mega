@@ -19,6 +19,13 @@ _WORKER = "sglang.srt.speculative.eagle_worker_v2.EAGLEWorkerV2"
 _DRAFT_WORKER = "sglang.srt.speculative.eagle_worker_v2.EagleDraftWorker"
 _FUTURE_MAP = "sglang.srt.managers.overlap_utils.FutureMap"
 _SPEC_UTILS = "sglang.srt.speculative.spec_utils"
+# SGLang's chain top-p verify sampling is a branch of eagle_utils._tree_accept; lifted.py's copy has no such branch.
+_CHAIN_TOPP = "SGLANG_OPT_SPEC_CHAIN_TOPP_SAMPLING"
+_LIFTED_TREE_ACCEPT = (
+    switches.PACKED_VERIFY_BROADCAST,
+    switches.LEAN_SAMPLED_VERIFY,
+    switches.CHUNKED_VERIFY_SAMPLING,
+)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
@@ -392,14 +399,14 @@ def hooks():
             ),
             (f"{_FUTURE_MAP}.stash", "AROUND", around_stash),
         ]
-    if any(
-        switches.enabled(name)
-        for name in (
-            switches.PACKED_VERIFY_BROADCAST,
-            switches.LEAN_SAMPLED_VERIFY,
-            switches.CHUNKED_VERIFY_SAMPLING,
-        )
-    ):
+    lifted_on = [name for name in _LIFTED_TREE_ACCEPT if switches.enabled(name)]
+    if lifted_on:
+        if switches.enabled(_CHAIN_TOPP):
+            raise RuntimeError(
+                f"{_CHAIN_TOPP} runs in SGLang's eagle_utils._tree_accept, which "
+                f"{', '.join(lifted_on)} replace with sgl-nvidia-mega's copy (no chain top-p branch); "
+                "unset one of them."
+            )
         out += [
             (
                 "sglang.srt.speculative.eagle_utils._tree_accept",
