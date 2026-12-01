@@ -118,8 +118,11 @@ class NoDraftStep:
     graph_variants = None
     speculative_runtime_hooks = None
 
+    def __init__(self, why: str = "slot draft off") -> None:
+        self.why = why
+
     def summary(self) -> str:
-        return "GLM-5.3 / GLM-5.2 NextN draft: SGLang's forward (slot draft off)"
+        return f"GLM-5.3 / GLM-5.2 NextN draft: SGLang's forward ({self.why})"
 
     def plan(self, input_ids, forward_batch, *args, **kwargs):
         return None
@@ -130,6 +133,10 @@ class NoDraftStep:
 
 def _model_disable_reasons(model, hf_config) -> list[str]:
     """What the draft step needs beyond the requirements, read at load."""
+    from sgl_nvidia_mega.glm5_3 import dp
+
+    if dp.is_dp_attention():
+        return dp.model_reasons(model)
     if target._tp_size() == target.SM107_TP_SIZE:
         from sgl_nvidia_mega.glm5_3 import sm107
 
@@ -163,6 +170,11 @@ def _model_disable_reasons(model, hf_config) -> list[str]:
 
 
 def _build(model, hf_config, ctx):
+    from sgl_nvidia_mega.glm5_3 import dp
+
+    if dp.is_dp_attention():
+        # the draft covers no step under DP attention (SGLang's draft forward)
+        return NoDraftStep("DP attention")
     if target._tp_size() == target.SM107_TP_SIZE:
         from sgl_nvidia_mega.glm5_3 import sm107
 
@@ -209,8 +221,16 @@ SPEC = MegakernelSpec(
         },
         env=target.SPEC.requires.env,
     ),
-    # the target's TP group, also across two trays
-    features=frozenset({Feature.SPECULATIVE_DECODING, Feature.MULTI_NODE_TP}),
+    # the target's TP group, also across two trays; DP attention with an
+    # expert-parallel MoE as the target (glm5_3/dp)
+    features=frozenset(
+        {
+            Feature.SPECULATIVE_DECODING,
+            Feature.MULTI_NODE_TP,
+            Feature.DP_ATTENTION,
+            Feature.EXPERT_PARALLEL,
+        }
+    ),
     numerics=NUMERICS,
     max_rows=_max_rows(),
     build=_build,

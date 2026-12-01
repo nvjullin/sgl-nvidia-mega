@@ -1,0 +1,177 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""GLM-5.3 decode with DP attention and an expert-parallel MoE on GB300: the spec's
+DP-attention branch (``spec._config_disable_reasons`` / ``_build`` select it whenever
+the server runs DP attention, before any TP-size branch).
+
+Layouts: attention TP 1 (one attention rank per DP group, e.g. 8 or 16 GPUs with EP 8 /
+16) and attention TP 4 (four attention ranks per DP group, e.g. DP 8 x attention TP 4
+with EP 32), the MoE on FlashInfer's one-sided NVLink all-to-all with the CuTe DSL
+runner (the NextN draft's MoE on TRT-LLM), MTP with top-1 drafts.
+
+The built object serves no step: ``plan`` returns None for every step, so SGLang's
+forward runs each one. Admission names every reason a setup is refused.
+"""
+
+from __future__ import annotations
+
+import logging
+
+logger = logging.getLogger(__name__)
+
+# The SGLang names this module reads (test/unit/test_contract.py pins them)
+SGLANG_READS = {
+    "srt/runtime_context.py": ("get_parallel", "tp_rank"),
+    "srt/kernel_plugins/nvidia/binding.py": ("device_isa",),
+    # the parallel state and the server arguments config_reasons checks (SERVER_ARGS)
+    "srt/arg_groups/fields/*.py": (
+        "attn_dp_enabled",
+        "tp_size",
+        "attn_dp_size",
+        "ep_size",
+        "disaggregation_mode",
+        "kv_cache_dtype",
+        "page_size",
+        "attention_backend",
+        "decode_attention_backend",
+        "dsa_decode_backend",
+        "moe_a2a_backend",
+        "moe_runner_backend",
+        "speculative_moe_runner_backend",
+        "moe_dense_tp_size",
+        "init_expert_location",
+        "expert_distribution_recorder_mode",
+        "ep_num_redundant_experts",
+        "speculative_algorithm",
+        "speculative_eagle_topk",
+        "speculative_adaptive",
+        "enable_multi_layer_eagle",
+        "enable_dp_lm_head",
+        "disable_cuda_graph",
+        "disable_decode_cuda_graph",
+    ),
+}
+
+ISA = "sm_103"
+# tp_size (= ep_size) -> the attention TP sizes served at it
+LAYOUTS = {8: frozenset({1}), 16: frozenset({1, 4}), 32: frozenset({4})}
+TP_SIZES = frozenset(LAYOUTS)
+
+_OFF = (None, False)
+# Server arguments the DP-attention decode step is built for: argument -> the accepted
+# values (None: unset). TP size, DP size and EP size are checked in config_reasons.
+SERVER_ARGS = {
+    "kv_cache_dtype": frozenset({"fp8_e4m3"}),
+    "page_size": frozenset({64}),
+    "attention_backend": frozenset({"dsa"}),
+    "decode_attention_backend": frozenset({None, "dsa"}),
+    "dsa_decode_backend": frozenset({"trtllm"}),
+    "moe_a2a_backend": frozenset({"flashinfer_nvlink_one_sided"}),
+    "moe_runner_backend": frozenset({"flashinfer_cutedsl"}),
+    "speculative_moe_runner_backend": frozenset({"flashinfer_trtllm"}),
+    "moe_dense_tp_size": frozenset({None, 1}),
+    "init_expert_location": frozenset({None, "trivial"}),
+    "expert_distribution_recorder_mode": frozenset({None}),
+    "ep_num_redundant_experts": frozenset({None, 0}),
+    # MTP / EAGLE with top-1 drafts (NEXTN resolves to EAGLE)
+    "speculative_algorithm": frozenset({"EAGLE", "NEXTN"}),
+    "speculative_eagle_topk": frozenset({1}),
+    "speculative_adaptive": frozenset(_OFF),
+    "enable_multi_layer_eagle": frozenset(_OFF),
+    "enable_dp_lm_head": frozenset(_OFF),
+    "disable_cuda_graph": frozenset(_OFF),
+    "disable_decode_cuda_graph": frozenset(_OFF),
+}
+ENV: dict = {}
+
+
+def attention_tp_size(cfg) -> int:
+    """The attention TP size of a DP-attention setup (tp_size / attn_dp_size)."""
+    dp = int(getattr(cfg, "attn_dp_size", None) or 1)
+    return int(cfg.tp_size) // dp
+
+
+def config_reasons(cfg, hf_config) -> list[str]:
+    """Every reason the DP-attention setup cannot be served, at argument resolution."""
+    from sglang.srt.kernel_plugins.nvidia.binding import device_isa
+
+    from sgl_nvidia_mega.glm5_3.spec import pinned_reasons
+
+    reasons = []
+    isa = device_isa()
+    if isa != ISA:
+        reasons.append(f"DP attention runs on {ISA} (GB300) only, not {isa}")
+    tp = int(cfg.tp_size)
+    dp = int(getattr(cfg, "attn_dp_size", None) or 1)
+    ep = int(getattr(cfg, "ep_size", None) or 1)
+    if tp not in LAYOUTS:
+        reasons.append(f"TP{tp} with DP attention: served at TP {sorted(LAYOUTS)}")
+    elif tp % dp or tp // dp not in LAYOUTS[tp]:
+        reasons.append(
+            f"attention TP {tp / dp:g} (TP{tp} / attention DP {dp}): served at "
+            f"{sorted(LAYOUTS[tp])} for TP{tp}"
+        )
+    if ep != tp:
+        reasons.append(f"EP size {ep}: the MoE spans the TP group (EP = TP = {tp})")
+    reasons += pinned_reasons(cfg, SERVER_ARGS, ENV)
+    mode = getattr(cfg, "disaggregation_mode", None) or "null"
+    if mode not in ("null", "decode"):
+        reasons.append(
+            f"PD disaggregation ({mode} role): served in the decode role only; launch "
+            f"the {mode} role without --enable-nvidia-megakernel"
+        )
+    return [f"glm5_3/dp: {r}" for r in reasons]
+
+
+def model_reasons(model) -> list[str]:
+    """This rank's reasons the loaded target or draft cannot run, at load."""
+    if type(model).__name__ == "GlmMoeDsaForCausalLMNextN":
+        return []
+    inner = getattr(model, "model", None)
+    if type(inner).__name__ != "DeepseekV2Model":
+        return [
+            f"glm5_3/dp: the decoder is {type(inner).__name__}, not DeepseekV2Model"
+        ]
+    return []
+
+
+def is_dp_attention(cfg=None) -> bool:
+    """Whether the server runs DP attention: from the server arguments when given (at
+    argument resolution), else from SGLang's parallel state (at load and build)."""
+    if cfg is not None:
+        return int(getattr(cfg, "attn_dp_size", None) or 1) > 1
+    from sglang.srt.runtime_context import get_parallel
+
+    return bool(get_parallel().attn_dp_enabled)
+
+
+class HandBack:
+    """What build_target returns (SGLang's BuiltMegakernel): it serves no step, so
+    every step runs SGLang's forward."""
+
+    draft_sampler = None
+    draft_loop = None
+    draft_extend = None
+    begin_draft_round = None
+    graph_variants = None
+    speculative_runtime_hooks = None
+
+    def __init__(self, widths) -> None:
+        self.widths = tuple(widths)
+
+    def summary(self) -> str:
+        return "DP attention: no step served (SGLang's forward)"
+
+    def plan(self, input_ids, forward_batch, *args, **kwargs):
+        return None
+
+    def forward(self, step, original, *args, **kwargs):
+        raise AssertionError("glm5_3/dp serves no step")
+
+
+def build_target(model, hf_config, ctx) -> HandBack:
+    from sglang.srt.runtime_context import get_parallel
+
+    if get_parallel().tp_rank == 0:
+        logger.info("NVIDIA megakernel: GLM-5.3 DP attention: no step served")
+    return HandBack(ctx.widths)
