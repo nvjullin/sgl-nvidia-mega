@@ -57,6 +57,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     )
 
 from sgl_nvidia_mega.glm5_3 import HF_CONFIG, MODEL_TYPE, ll
+from sgl_nvidia_mega.glm5_3.dp import MAX_ROWS as DP_MAX_ROWS
 from sgl_nvidia_mega.glm5_3.dp import TP_SIZES as DP_TP_SIZES
 from sgl_nvidia_mega.glm5_3.plan import MAX_ROWS
 from sgl_nvidia_mega.glm5_3.profile import ACCEPTED
@@ -650,8 +651,10 @@ SPEC = MegakernelSpec(
     ),
     numerics=NUMERICS,
     # the widest verify step of any accepted profile: whole requests up to 16 verify
-    # rows at TP8 (plan.supported_rows), up to 48 at TP4 (profile.UNITS); 8 at TP16
-    max_rows=SPEC_MAX_ROWS,
+    # rows at TP8 (plan.supported_rows), up to 48 at TP4 (profile.UNITS); 8 at TP16;
+    # under DP attention up to dp.MAX_ROWS (each TP path clips SGLang's widths to its
+    # own envelope)
+    max_rows=max(SPEC_MAX_ROWS, DP_MAX_ROWS),
     build=_build,
     api_version=API_VERSION,
     model_disable_reasons=_model_disable_reasons,

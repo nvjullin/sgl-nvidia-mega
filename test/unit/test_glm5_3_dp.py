@@ -118,7 +118,7 @@ def _parallel(monkeypatch, *, attn_dp_enabled, tp_rank=0, attn_tp_size=1):
         moe_dense_tp_size=1,
     )
     mod.get_parallel = lambda: par
-    decode = SimpleNamespace(max_bs=16)
+    decode = SimpleNamespace(max_bs=16, bs=None)
     mod.get_exec = lambda: SimpleNamespace(
         graph=SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
     )
@@ -133,7 +133,7 @@ def _build(monkeypatch, widths=(4, 8)):
     monkeypatch.setattr(runtime, "SLOTS", frozenset())
     _parallel(monkeypatch, attn_dp_enabled=True)
     binding = SimpleNamespace(dp_view=lambda fb: "dp" if fb.dp else None)
-    ctx = SimpleNamespace(widths=widths, binding=binding)
+    ctx = SimpleNamespace(widths=widths, binding=binding, tokens_per_request=widths[0])
     return spec._build(SimpleNamespace(capture_aux_hidden_states=False), None, ctx)
 
 
@@ -686,3 +686,22 @@ def _stock_providers():
 
 def _draft_step(mode, rows):
     return SimpleNamespace(mode=mode, rows=rows, view=None)
+
+
+@pytest.mark.parametrize(
+    "bs, max_bs, want", [(None, 4, (6, 12, 18, 24)), ([1, 2, 8], 8, (6, 12, 48))]
+)
+def test_the_build_serves_the_widths_the_decode_graphs_capture(
+    monkeypatch, bs, max_bs, want
+):
+    mod = ModuleType("sglang.srt.runtime_context")
+    decode = SimpleNamespace(bs=bs, max_bs=max_bs)
+    mod.get_exec = lambda: SimpleNamespace(
+        graph=SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
+    )
+    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    # SGLang offers every multiple of the request's rows up to the spec's max_rows
+    offered = tuple(range(6, spec.SPEC.max_rows + 1, 6))
+    assert dp.captured_widths(offered, 6) == want
+    # DEP8 decode (32 requests a rank, 6 tokens) verifies 192 rows a step
+    assert spec.SPEC.max_rows >= dp.MAX_ROWS >= 192

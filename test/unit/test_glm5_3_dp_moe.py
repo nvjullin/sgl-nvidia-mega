@@ -87,6 +87,14 @@ def log(monkeypatch):
             tp_rank=0,
             moe_dense_tp_size=1,
         ),
+        # decode graphs of batch sizes 1-16
+        get_exec=lambda: SimpleNamespace(
+            graph=SimpleNamespace(
+                cuda_graph_config=SimpleNamespace(
+                    decode=SimpleNamespace(bs=None, max_bs=16)
+                )
+            )
+        ),
     )
     _module(
         monkeypatch,
@@ -390,7 +398,7 @@ def test_the_build_makes_the_moe_group_of_the_requested_slots(
     config = SimpleNamespace(
         hidden_size=6144, n_routed_experts=256, num_experts_per_tok=8
     )
-    ctx = SimpleNamespace(widths=(4, 8), binding=None)
+    ctx = SimpleNamespace(widths=(4, 8), binding=None, tokens_per_request=4)
     built = dp.build_target(SimpleNamespace(config=config), None, ctx)
     groups = {w: p.mlp for w, p in built.providers.items()}
     if push or router:
@@ -693,7 +701,9 @@ def test_the_build_checks_the_tail_hooks(log, monkeypatch, slots, checks, flags)
         hidden_size=6144, n_routed_experts=256, num_experts_per_tok=8
     )
     built = dp.build_target(
-        SimpleNamespace(config=config), None, SimpleNamespace(widths=(6,), binding=None)
+        SimpleNamespace(config=config),
+        None,
+        SimpleNamespace(widths=(6,), binding=None, tokens_per_request=6),
     )
     group = built.providers[6].mlp
     assert ran == checks
@@ -737,7 +747,7 @@ def test_the_build_compiles_the_shared_gate_up_at_the_moe_input_rows(
     out = dp.build_target(
         SimpleNamespace(config=None),
         None,
-        SimpleNamespace(widths=(6, 12, 18), binding=None),
+        SimpleNamespace(widths=(6, 12, 18), binding=None, tokens_per_request=6),
     )
     assert built == [rows]
     group = out.providers[6].mlp
@@ -759,7 +769,7 @@ def test_the_router_mask_builds_at_the_moe_input_rows_and_routes_the_moe(
     out = dp.build_target(
         SimpleNamespace(config=None),
         None,
-        SimpleNamespace(widths=(6, 12, 18), binding=None),
+        SimpleNamespace(widths=(6, 12, 18), binding=None, tokens_per_request=6),
     )
     assert built == [rows]
     group = out.providers[6].mlp

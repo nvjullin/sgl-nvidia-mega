@@ -253,7 +253,7 @@ def build_draft(model, hf_config, ctx) -> DpDraft:
     # to the widest of them
     max_bs = int(get_exec().graph.cuda_graph_config.decode.max_bs or 1)
     tokens = int(get_spec().speculative_num_draft_tokens or 1)
-    group_rows = range(1, max(max(ctx.widths), max_bs * tokens) + 1)
+    group_rows = range(1, max_bs * tokens + 1)
     hops, collectives = build_hops(parallel, SLOTS, group_rows)
     if collectives is not None and parallel.tp_rank == 0:
         logger.info("NVIDIA megakernel: GLM-5.3 draft %s", collectives.summary())
@@ -278,7 +278,7 @@ def build_draft(model, hf_config, ctx) -> DpDraft:
     if mask:
         # the MoE input: a DP group's rows over the attention TP ranks
         attn_tp = parallel.attn_tp_size
-        rows = range(1, -(-max(ctx.widths) // attn_tp) + 1)
+        rows = range(1, -(-(max_bs * tokens) // attn_tp) + 1)
         done = router.build(model, list(rows))
         if get_parallel().tp_rank == 0:
             logger.info("NVIDIA megakernel: GLM-5.3 draft %s", done)

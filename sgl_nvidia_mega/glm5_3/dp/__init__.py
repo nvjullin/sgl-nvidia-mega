@@ -24,10 +24,20 @@ logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "srt/runtime_context.py": ("get_parallel", "tp_rank", '"attn_tp_size"'),
+    "srt/runtime_context.py": (
+        "get_parallel",
+        "tp_rank",
+        '"attn_tp_size"',
+        "get_exec",
+    ),
+    "srt/model_executor/cuda_graph_config.py": ("decode", "bs", "max_bs"),
     "srt/kernel_plugins/nvidia/binding.py": ("device_isa",),
     # BuildContext
-    "kernels/plugin_kernels/nvidia/spec.py": ("widths", "binding"),
+    "kernels/plugin_kernels/nvidia/spec.py": (
+        "widths",
+        "binding",
+        "tokens_per_request",
+    ),
     # the loaded target (model_reasons)
     "srt/models/deepseek_v2.py": ("model", "llama_4_scaling_config"),
     # the parallel state and the server arguments config_reasons checks (SERVER_ARGS)
@@ -59,11 +69,18 @@ SGLANG_READS = {
         "enable_deterministic_inference",
         "enable_two_batch_overlap",
         "enable_single_batch_overlap",
+        "cuda_graph_config",
     ),
     "srt/environ.py": ("SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO",),
 }
 
 ISA = "sm_103"
+# The verify widths (one DP group's rows) the spec offers under DP attention: SGLang asks
+# the build for range(tokens, MAX_ROWS + 1, tokens); the build serves the widths its
+# decode graphs capture (captured_widths), each kernel up to its own row limit (wider
+# steps of a kernel run its stock body). DEP8 / DEP16 decode at 32 requests a rank and 6
+# tokens a request verifies 192 rows a step.
+MAX_ROWS = 1024
 # tp_size (= ep_size) -> the attention TP sizes served at it
 # TP sizes served (the push all-to-all serves EP 2-32; EP = TP)
 TP_SIZES = frozenset({4, 8, 16, 32})
@@ -182,6 +199,17 @@ def model_reasons(model) -> list[str]:
     return [f"glm5_3/dp: {r}" for r in reasons]
 
 
+def captured_widths(widths, tokens_per_request: int) -> tuple:
+    """The ``widths`` SGLang's decode CUDA graphs capture: a decode batch size times
+    ``tokens_per_request`` (the target verify graph of each decode batch size)."""
+    from sglang.srt.runtime_context import get_exec
+
+    decode = get_exec().graph.cuda_graph_config.decode
+    sizes = set(decode.bs or ()) or set(range(1, int(decode.max_bs or 0) + 1))
+    captured = {bs * tokens_per_request for bs in sizes}
+    return tuple(w for w in widths if w in captured)
+
+
 def is_dp_attention(cfg=None) -> bool:
     """Whether the server runs DP attention: from the server arguments when given (at
     argument resolution), else from SGLang's parallel state (at load and build)."""
@@ -283,7 +311,9 @@ def build_target(model, hf_config, ctx):
     from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
     rank0 = get_parallel().tp_rank == 0
-    widths = tuple(ctx.widths)
+    # only the captured widths: SGLang offers every multiple of the request's rows up to
+    # MAX_ROWS, and only captured verify graphs run the step
+    widths = captured_widths(ctx.widths, ctx.tokens_per_request)
     if "dp.tp1_proj_tgv" in SLOTS:
         # every rank decides alike: attention TP and the BF16 backend are global
         why = tp1_proj.build_reason()
