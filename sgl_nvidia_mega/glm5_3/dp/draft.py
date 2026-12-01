@@ -11,9 +11,12 @@ decoder layer, the final norm, the logits), the decoder layer on the step groups
 ``executor.run_layer``: the stock groups, and with ``dp.router_tiny_gemm`` the MoE
 router on the tiny GEMM up to ``moe.ROUTER_TINY_GEMM_MAX_ROWS`` rows (``moe.PushMoe``
 without a push transport: the draft's MoE dispatch is BF16, which the push does not
-carry). With every group stock the step is SGLang's bit for bit. Eager draft steps run
+carry). At attention TP > 1 the attention group is ``draft_attention.DraftTpAttention``
+when a slot of its kernels applies (uk_qpack in draft decode, kmla, the top-k discard).
+With every group stock the step is SGLang's bit for bit. Eager draft steps run
 SGLang's forward, except the draft graph runners' warm-up runs under the test-only
-parity switch (``runtime.parity``).
+parity switch (``runtime.parity``), whose stock pass runs the attention copy at
+attention TP > 1.
 """
 
 from __future__ import annotations
@@ -166,9 +169,12 @@ class DpDraft:
         )
 
     def run_stock(self, step: Step, input_ids, positions, forward_batch):
-        """The covered step on every step group's stock body (the parity check)."""
+        """The covered step on every step group's stock body (the parity check): at
+        attention TP > 1 the draft attention copy, on the step's view."""
+        from sgl_nvidia_mega.glm5_3.dp.draft_attention import stock_providers
+
         return self._logits(
-            DpProviders.stock(), input_ids, positions, forward_batch, None
+            stock_providers(self.nextn), input_ids, positions, forward_batch, step.view
         )
 
     @torch.no_grad()
@@ -232,8 +238,9 @@ def layer_reasons(nextn) -> list[str]:
 
 
 def build_draft(model, hf_config, ctx) -> DpDraft:
-    """The draft's steps: the MoE router on the tiny GEMM with ``dp.router_tiny_gemm``,
-    every other group stock."""
+    """The draft's steps: the MoE router on the tiny GEMM with ``dp.router_tiny_gemm``;
+    at attention TP > 1 the attention's kernels of the slots that apply
+    (``draft_attention.build_draft_attention``); every other group stock."""
     from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 
     from sgl_nvidia_mega.glm5_3.dp import moe, router
@@ -251,6 +258,21 @@ def build_draft(model, hf_config, ctx) -> DpDraft:
     if collectives is not None and parallel.tp_rank == 0:
         logger.info("NVIDIA megakernel: GLM-5.3 draft %s", collectives.summary())
     providers = DpProviders(hops=hops)
+    if getattr(hops, "owns_residual", False):
+        # attention TP > 1 (hops.TpHops): a draft decode's DP-group rows (one a request)
+        # and a draft extend's (a request's draft tokens each)
+        from sgl_nvidia_mega.glm5_3.dp.draft_attention import build_draft_attention
+
+        decode_rows = range(1, max_bs + 1)
+        attention = build_draft_attention(
+            model,
+            SLOTS,
+            decode_rows=decode_rows,
+            extend_rows=[r * tokens for r in decode_rows],
+            rank0=parallel.tp_rank == 0,
+        )
+        if attention is not None:
+            providers.attention = attention
     tiny = "dp.router_tiny_gemm" in SLOTS
     mask = router.SLOT in SLOTS
     if mask:
