@@ -203,6 +203,12 @@ SGLANG_MIRRORS = {
         # (Kimi-K3.1 fused Q, DCP / CP live-row planning) and the store through
         # KVWriteLoc (ported above); the single-rank TRT-LLM path is unchanged
         "55b7e463512ba3cd",
+        # an eager DP-padded verify / draft extend runs only its metadata rows (attention
+        # DP only, refused here), and SGLANG_OPT_DSA_ATTN_OUT_IN_PLACE (opt-in: the
+        # sparse MLA writes into the caller's attention output buffer, which SGLang sets
+        # only for extend calls in a prefill CUDA graph; verify never has one, and the
+        # values are the same)
+        "daf33ae84bd4b6d1",
     ),
     # the fused top-k page table is the top-k indices on the top-k backends the spec
     # serves (attention_step_reasons); the two padding helpers are copied below
