@@ -10,8 +10,10 @@
 the absorbed-MLA verify path: the attention steps of ``attention.step.AttentionStep``
 (the stock copy of ``forward_absorb_prepare`` / ``forward_absorb_core`` and the DSA
 backend's TRT-LLM sparse MLA; the G2 kernels replace steps there), then the output
-projection of ``_finish_absorb_output``: ``o_proj`` on SGLang's BF16 GEMM. With every
-step stock it is SGLang's attention bit for bit.
+projection of ``_finish_absorb_output``: ``o_proj`` on SGLang's BF16 GEMM, or (slot
+``dp.attn_tp_oproj_push``) the o_proj GEMM pushing its rows into the attention-TP
+reduce-scatter that the next hop (``hops.TpHops``) only receives. With every step
+stock it is SGLang's attention bit for bit.
 """
 
 from __future__ import annotations
@@ -95,18 +97,22 @@ SGLANG_MIRRORS = {
 class TpAttention:
     """One verify width's attention group at attention TP > 1 (see the module
     docstring). ``steps``: the attention steps (``AttentionStep`` or a subclass whose
-    overrides run G2 kernels)."""
+    overrides run G2 kernels); ``oproj``: the o_proj push (``dp.attn_tp`` glue: a
+    callable ``(x, layer) -> placeholder or None``), or None."""
 
-    def __init__(self, model, steps: Optional[AttentionStep] = None) -> None:
+    def __init__(
+        self, model, steps: Optional[AttentionStep] = None, *, oproj=None
+    ) -> None:
         self.model = model
         self.steps = steps if steps is not None else AttentionStep()
+        self.oproj = oproj
         # rows -> why SGLang's verify attention leaves the branches AttentionStep copies
         # (decided at a width's first capture; such a width runs SGLang's module)
         self._reasons: dict = {}
 
     @property
     def is_stock(self) -> bool:
-        return type(self.steps) is AttentionStep
+        return type(self.steps) is AttentionStep and self.oproj is None
 
     def _copied(self, rows: int, step: LayerContext) -> bool:
         from sgl_nvidia_mega.glm5_3.attention.step import attention_step_reasons
@@ -129,9 +135,9 @@ class TpAttention:
         return not why
 
     def forward(self, layer, x, prev_topk_indices, step: LayerContext):
-        """The attention output (R rows of partial sums over the attention-TP group)
-        and the top-k indices this layer hands to the next skip-top-k layer (None when
-        it hands none)."""
+        """The attention output (R rows of partial sums over the attention-TP group,
+        or the o_proj push's placeholder) and the top-k indices this layer hands to
+        the next skip-top-k layer (None when it hands none)."""
         attn = layer.self_attn
         if x.shape[0] == 0:
             # forward_prepare: an empty batch returns its input
@@ -153,7 +159,9 @@ class TpAttention:
         out, topk_indices = self.steps.forward(layer, x, prev_topk_indices, sc)
         with attn.maybe_use_decode_attn_tp(step.forward_batch):
             # _finish_absorb_output (no attention output gate on this model)
-            output, _ = attn.o_proj(out)
+            output = None if self.oproj is None else self.oproj(out, layer)
+            if output is None:
+                output, _ = attn.o_proj(out)
         return output, topk_indices
 
 
@@ -280,14 +288,16 @@ class G2Steps(AttentionStep):
         return out.view(-1, attn.num_local_heads, attn.kv_lora_rank)
 
 
-def build_attention(model, slots, widths, *, rank0: bool, qkv=None):
+def build_attention(model, slots, widths, *, rank0: bool, qkv=None, collectives=None):
     """The ``attention`` group of a target verify step served by ``hops.TpHops``:
     ``TpAttention`` on ``G2Steps`` with the kernels of the requested slots that the
     setup takes (each built before the KV cache is sized; one that cannot serve is
-    logged, not applied) and ``qkv`` (``dp.qkv_a.QkvAGather``), or None (SGLang's
+    logged, not applied), ``qkv`` (``dp.qkv_a.QkvAGather``) and the o_proj push of
+    ``collectives`` (``dp.attn_tp.AttnTpPush`` built with it), or None (SGLang's
     attention module) with none of them."""
     want = {"dp.attn_tp_uk_qpack", "dp.attn_tp_kmla"} & set(slots)
-    if not want and qkv is None:
+    oproj = collectives is not None and collectives.has_oproj_push
+    if not want and qkv is None and not oproj:
         return None
     from sglang.srt.runtime_context import get_parallel
 
@@ -343,9 +353,41 @@ def build_attention(model, slots, widths, *, rank0: bool, qkv=None):
         else:
             kmla = kmla_mod.build(device=device, heads=attn.num_local_heads, rows=rows)
             _log(rank0, "dp.attn_tp_kmla: %s", kmla.summary())
-    if uk is None and kmla is None and qkv is None:
+    push = None
+    if oproj:
+
+        def push(out, layer):
+            return collectives.projection_reduce_scatter_push(
+                out, layer.self_attn.o_proj.weight, norm=layer.post_attention_layernorm
+            )
+
+    steps = (
+        G2Steps(uk=uk, kmla=kmla, qkv=qkv, layer_ids=layer_ids)
+        if uk is not None or kmla is not None or qkv is not None
+        else None
+    )
+    if steps is None and push is None:
         return None
-    return TpAttention(model, G2Steps(uk=uk, kmla=kmla, qkv=qkv, layer_ids=layer_ids))
+    return TpAttention(model, steps, oproj=push)
+
+
+def oproj_push_gemm(model, rows, world_size: int):
+    """The o_proj push GEMM (slot ``dp.attn_tp_oproj_push``) as ``dp.attn_tp.PushGemm``,
+    compiled for the group row counts ``rows`` where SGLang's BF16 GEMM runs TGV
+    (``oproj_push.build``; every target layer's o_proj has one shape), with the tactic
+    its build compiled (None declines the push before any launch)."""
+    from sgl_nvidia_mega.glm5_3.dp.attn_tp import PushGemm
+    from sgl_nvidia_mega.glm5_3.sm103.attn_tp import oproj_push
+
+    mm = model.model
+    weight = mm.layers[mm.start_layer].self_attn.o_proj.weight
+    oproj_push.build(weight, rows, world_size)
+    index = weight.device.index
+
+    def tactic(m: int, n: int, k: int):
+        return oproj_push.built_tactic(index, m, n, k, world_size)
+
+    return PushGemm(tactic=tactic, launch=oproj_push.gemm_reduce_scatter_push)
 
 
 def _log(rank0: bool, msg: str, *args) -> None:

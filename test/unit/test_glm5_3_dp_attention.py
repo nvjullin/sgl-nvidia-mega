@@ -67,7 +67,7 @@ def reasons(monkeypatch):
     return got
 
 
-def test_the_attention_steps_then_the_o_proj(reasons):
+def test_the_attention_steps_then_the_o_proj_or_its_push(reasons):
     log = []
     group = attention.TpAttention("model", Steps(log))
     assert not group.is_stock
@@ -79,6 +79,16 @@ def test_the_attention_steps_then_the_o_proj(reasons):
         "o_proj(uv)",
         "exit decode_attn_tp",
     ]
+    log.clear()
+    pushed = attention.TpAttention(
+        "model", Steps(log), oproj=lambda x, layer: log.append("push") or "ph"
+    )
+    assert pushed.forward(_layer(log), X, None, _step())[0] == "ph"
+    assert "o_proj(uv)" not in log
+    # a declined push runs the o_proj
+    log.clear()
+    declined = attention.TpAttention("model", Steps(log), oproj=lambda x, l: None)
+    assert declined.forward(_layer(log), X, None, _step())[0] == "o(uv)"
     assert attention.TpAttention("model").is_stock
 
 

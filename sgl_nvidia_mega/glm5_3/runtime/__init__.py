@@ -97,6 +97,9 @@ DP_SLOTS = (
     # query and KV write in one kernel) and kmla (sparse MLA over 8 or 4 KV splits)
     "dp.attn_tp_uk_qpack",
     "dp.attn_tp_kmla",
+    # at attention TP > 1: the o_proj GEMM pushing its rows into the fused
+    # reduce-scatter
+    "dp.attn_tp_oproj_push",
 )
 SHIPPED_SLOTS += DP_SLOTS
 # Slots that run only when listed in SLOTS_ENV. ll.moe.alt_stream_priority: the TP4
@@ -130,6 +133,7 @@ SLOT_NEEDS = (
     ("dp.attn_tp_fused_rs_norm", "dp.attn_tp_push"),
     ("dp.attn_tp_qkv_a_push", "dp.attn_tp_qkv_a_gather"),
     ("dp.attn_tp_qkv_a_push", "dp.attn_tp_push"),
+    ("dp.attn_tp_oproj_push", "dp.attn_tp_fused_rs_norm"),
 )
 
 

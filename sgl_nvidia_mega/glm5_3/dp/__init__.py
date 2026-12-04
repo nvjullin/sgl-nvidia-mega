@@ -273,12 +273,13 @@ def is_dp_attention(cfg=None) -> bool:
 def _attention_tp(model, ctx, widths, rank0):
     """(hops, attention-TP collectives or None, attention group or None) of the target's
     verify step: SGLang's boundary at attention TP 1; above it ``hops.TpHops``, with the
-    push collectives, the merged qkv_a projection and its push and the attention kernels
-    of the requested slots that the setup takes (each not applied is logged)."""
+    push collectives, the merged qkv_a projection and its push, the o_proj push and the
+    attention kernels of the requested slots that the setup takes (each not applied is
+    logged)."""
     from sglang.srt.runtime_context import get_parallel
 
     from sgl_nvidia_mega.glm5_3.dp import qkv_a
-    from sgl_nvidia_mega.glm5_3.dp.attention import build_attention
+    from sgl_nvidia_mega.glm5_3.dp.attention import build_attention, oproj_push_gemm
     from sgl_nvidia_mega.glm5_3.dp.hops import build_hops, tp_hops_reason
     from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
@@ -312,6 +313,9 @@ def _attention_tp(model, ctx, widths, rank0):
             qkv_a_push_norms=True,
             early_pdl=True,
         )
+    if pushes and "dp.attn_tp_oproj_push" in SLOTS:
+        if "dp.attn_tp_fused_rs_norm" in SLOTS:
+            flags["oproj_push"] = oproj_push_gemm(model, widths, world)
     slice_inputs = frozenset()
     if gather:
         mm = model.model
@@ -342,7 +346,9 @@ def _attention_tp(model, ctx, widths, rank0):
                 len(qkv.layers),
                 " (pushed from the GEMM)" if push_rows else "",
             )
-    attention = build_attention(model, SLOTS, widths, rank0=rank0, qkv=qkv)
+    attention = build_attention(
+        model, SLOTS, widths, rank0=rank0, qkv=qkv, collectives=collectives
+    )
     return hops, collectives, attention
 
 
