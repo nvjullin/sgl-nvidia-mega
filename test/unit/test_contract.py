@@ -158,7 +158,7 @@ def test_sglang_provides_what_the_plugin_reads(path):
         if skipped:
             unchecked.append(f"{reason}: {_id(path)} reads {sorted(skipped)}")
             names = [n for n in names if n not in skipped]
-        if pattern in DP_BINDING_FILES and not _has_dp_binding():
+        if any(files == _files(f) for f in DP_BINDING_FILES) and not _has_dp_binding():
             skipped = [n for n in names if n.split("(", 1)[0] in DP_BINDING_NAMES]
             if skipped:
                 unchecked.append(
@@ -273,7 +273,10 @@ NO_DRAFT_ARGMAX = "this SGLang has no draft argmax exchange (_draft_argmax_reque
 # slots (ForwardView.write) and the KV row layout (DsaView.kv_store_layout). The
 # GLM-5.3 DP-attention slots that read them decline on an SGLang without them
 # (glm5_3.dp.binding_lacks), so their reads are skipped here, naming each.
-DP_BINDING_FILES = (BINDING, "kernels/plugin_kernels/nvidia/spec.py")
+DP_BINDING_FILES = (
+    BINDING,
+    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py",
+)
 DP_BINDING_NAMES = frozenset(
     {
         "relayout_weights",
