@@ -270,15 +270,25 @@ def test_the_build_exchanges_eagerly_at_each_bound_the_graphs_reach(
     )
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
     lm_head = _Vocab(width=8, start=8, valid=7)
+    # an NVFP4 LM head: packed uint8 weights at half the hidden width
+    lm_head.weight = torch.zeros(8, 3, dtype=torch.uint8)
+    probes = []
     processor = SimpleNamespace(
         vocab_size=15,
-        _compute_lm_head=lambda h, head, bias: torch.zeros(
-            h.shape[0], 8, dtype=torch.float32
+        _compute_lm_head=lambda h, head, bias: (
+            probes.append((h.dtype, h.shape))
+            or torch.zeros(h.shape[0], 8, dtype=torch.float32)
         ),
     )
     top1 = draft_top1.build(
-        SimpleNamespace(lm_head=lm_head, logits_processor=processor)
+        SimpleNamespace(
+            lm_head=lm_head,
+            logits_processor=processor,
+            config=SimpleNamespace(hidden_size=6),
+        )
     )
+    # the probe is a hidden-state row, whatever the LM head's weight storage
+    assert probes == [(torch.bfloat16, torch.Size([1, 6]))]
     assert (top1.start, top1.valid, top1.vocab_size, top1.splits) == (8, 7, 15, 2)
     assert log[0] == ("splits", 8)
     exchanges = [e for e in log if e[0] == "exchange"]

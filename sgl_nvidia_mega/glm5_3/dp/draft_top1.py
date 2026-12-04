@@ -103,6 +103,8 @@ SGLANG_READS = {
         "logit_scale",
         "vocab_size",
     ),
+    # the NextN model's HF config, for the probe row's width (build)
+    "srt/models/deepseek_nextn.py": ("config",),
     "srt/layers/vocab_parallel_embedding.py": (
         "VocabParallelEmbedding",
         "shard_indices",
@@ -319,11 +321,12 @@ def build(nextn) -> DraftTop1:
     processor, lm_head = nextn.logits_processor, nextn.lm_head
     indices = lm_head.shard_indices
     device = lm_head.weight.device
-    # the LM head's output width and dtype, which the kernels specialize on
+    # the LM head's output width and dtype, which the kernels specialize on, from one
+    # hidden-state row: the draft's hidden size in the model's dtype (the spec admits
+    # bfloat16 only). Not the weight's shape and dtype: a quantized LM head (NVFP4)
+    # stores packed uint8 at half the width.
     probe = processor._compute_lm_head(
-        torch.zeros(
-            (1, lm_head.weight.shape[1]), dtype=lm_head.weight.dtype, device=device
-        ),
+        torch.zeros((1, nextn.config.hidden_size), dtype=torch.bfloat16, device=device),
         lm_head,
         None,
     )
