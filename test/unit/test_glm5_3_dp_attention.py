@@ -221,3 +221,39 @@ def test_uk_qpack_ships_at_16_heads_per_rank_and_above_runs_only_when_listed(
             "dp.attn_tp_uk_qpack not applied: 32 attention heads per rank"
             in caplog.text
         )
+
+
+@pytest.mark.parametrize(
+    "case, want",
+    [
+        ("push", True),
+        ("no_qkv", False),
+        ("no_collectives", False),
+        ("other_layer", False),
+        ("sglang_width", False),
+        ("declined", False),
+        ("fp32", False),
+    ],
+)
+def test_the_qkv_a_push_is_the_steps_first_launch_where_it_applies(reasons, case, want):
+    seen = []
+    collectives = SimpleNamespace(
+        qkv_a_push_applies=lambda m, n, k: seen.append((m, n, k)) or case != "declined"
+    )
+    qkv = SimpleNamespace(
+        weights={3: torch.zeros(5, 2)},
+        collectives=None if case == "no_collectives" else collectives,
+    )
+    steps = Steps([])
+    if case != "no_qkv":
+        steps.qkv = qkv
+    if case == "sglang_width":
+        reasons["why"] = ["layer 3: not absorbed MLA"]
+    group = attention.TpAttention("model", steps)
+    layer = SimpleNamespace(
+        self_attn=SimpleNamespace(layer_id=4 if case == "other_layer" else 3)
+    )
+    x = torch.zeros(4, 2, dtype=torch.float32 if case == "fp32" else torch.bfloat16)
+    assert group.pushes_qkv_a(layer, x, _step(8)) is want
+    if want:
+        assert seen == [(4, 5, 2)]

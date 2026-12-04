@@ -111,8 +111,14 @@ OPT_IN_SLOTS = ("ll.moe.alt_stream_priority",)
 # layer's slice of the rows gathered after the GEMM with the indexer's key / gate
 # (dp.qkv_a; its weights move into one storage per layer at build) and the GEMM pushing
 # its rows into the gather. Measured faster across nodes only, with the acceptance
-# length still to be checked, so they run only when listed in SLOTS_ENV.
-DP_OPT_IN_SLOTS = ("dp.attn_tp_qkv_a_gather", "dp.attn_tp_qkv_a_push")
+# length still to be checked, so they run only when listed in SLOTS_ENV. The push
+# layer's input add + RMSNorm letting the push GEMM launch at its start
+# (sm103/attn_tp/rmsnorm_early, dp.hops.TpHops) needs the push, so it is listed too.
+DP_OPT_IN_SLOTS = (
+    "dp.attn_tp_qkv_a_gather",
+    "dp.attn_tp_qkv_a_push",
+    "dp.attn_tp_input_norm_early",
+)
 OPT_IN_SLOTS += DP_OPT_IN_SLOTS
 # the draft's slots, which build with the draft spec
 DRAFT_SLOTS = frozenset({"draft", "draft_rowselect"})
@@ -134,6 +140,7 @@ SLOT_NEEDS = (
     ("dp.attn_tp_qkv_a_push", "dp.attn_tp_qkv_a_gather"),
     ("dp.attn_tp_qkv_a_push", "dp.attn_tp_push"),
     ("dp.attn_tp_oproj_push", "dp.attn_tp_fused_rs_norm"),
+    ("dp.attn_tp_input_norm_early", "dp.attn_tp_qkv_a_push"),
 )
 
 

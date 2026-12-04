@@ -34,7 +34,10 @@ attention TP > 1). With an attention-TP push (``dp.attn_tp.AttnTpPush``: slot
 with ``fused_rs_norm`` (slot ``dp.attn_tp_fused_rs_norm``) the MLP input's
 reduce-scatter, add and norm run as one kernel (its residual equals the separate
 steps', the normed output may differ in the last bit: the sum of squares is reduced
-in another order).
+in another order). With ``early_norm`` (slot ``dp.attn_tp_input_norm_early``) a
+layer's input add + RMSNorm on the slice runs on this package's copy of SGLang's kernel
+(``sm103/attn_tp/rmsnorm_early``, bit for bit) that lets the next PDL launch start when
+it starts, where that launch is the qkv_a push GEMM (which waits before reading it).
 """
 
 from __future__ import annotations
@@ -111,11 +114,19 @@ class TpHops:
         # layer ids whose attention gathers its qkv_a projection instead of its input
         # (dp.qkv_a): their input stays on this rank's slice
         self.slice_inputs = frozenset(slice_inputs)
+        # (layer ids, pushes(layer, x, step)) set by the build: the layers of
+        # slice_inputs whose input norm may trigger early, where ``pushes`` says the
+        # step's next launch is the qkv_a push GEMM on x
+        self.early_norm = None
 
     @property
     def is_stock(self) -> bool:
         """Whether these are SGLang's boundary steps bit for bit."""
-        return self.collectives is None and not self.slice_inputs
+        return (
+            self.collectives is None
+            and not self.slice_inputs
+            and self.early_norm is None
+        )
 
     def start(self, hidden, step: LayerContext):
         """The stack's input (R rows); it becomes the residual at the first layer."""
@@ -141,6 +152,15 @@ class TpHops:
         else:
             if hidden.shape[0] == 0:
                 x = step.residual = hidden
+            elif self._triggers_early(layer, hidden, step):
+                from sgl_nvidia_mega.glm5_3.sm103.attn_tp.rmsnorm_early import (
+                    fused_add_rmsnorm_early,
+                )
+
+                fused_add_rmsnorm_early(
+                    hidden, step.residual, norm.weight.data, norm.variance_epsilon
+                )
+                x = hidden
             else:
                 # residual += output; x = norm(residual), both in place on the slice
                 x, step.residual = norm(hidden, step.residual, None)
@@ -152,6 +172,21 @@ class TpHops:
             AttentionInputs(x, step.forward_batch, layer.self_attn.prepare_qkv_latent)
         )
         return x
+
+    def _triggers_early(self, layer, hidden, step: LayerContext) -> bool:
+        """Whether this layer's input norm runs the early-trigger kernel: a served
+        layer whose input stays on the slice, a row count the build compiled, and the
+        qkv_a push GEMM as the step's next launch (host state only)."""
+        if self.early_norm is None:
+            return False
+        layers, pushes = self.early_norm
+        from sgl_nvidia_mega.glm5_3.sm103.attn_tp.rmsnorm_early import built
+
+        return (
+            layer.self_attn.layer_id in layers
+            and built(hidden.shape[-1], hidden.dtype, hidden.shape[0])
+            and pushes(layer, hidden, step)
+        )
 
     def post_attention(self, layer, attn_out, step: LayerContext):
         """The MLP input (this rank's slice) from the attention output (R rows of
