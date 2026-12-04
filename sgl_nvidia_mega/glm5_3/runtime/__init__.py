@@ -100,6 +100,9 @@ DP_SLOTS = (
     # at attention TP > 1: the o_proj GEMM pushing its rows into the fused
     # reduce-scatter
     "dp.attn_tp_oproj_push",
+    # at attention TP > 1: the indexer's top-k on the build that drops its scores from
+    # L2 after their last read
+    "dp.attn_tp_topk_discard",
 )
 SHIPPED_SLOTS += DP_SLOTS
 # Slots that run only when listed in SLOTS_ENV. ll.moe.alt_stream_priority: the TP4

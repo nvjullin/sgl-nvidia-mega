@@ -95,6 +95,7 @@ SGLANG_READS = {
         "head_dim",
         "_get_topk_paged",
     ),
+    "srt/layers/attention/dsa/dsa_indexer_metadata.py": ("topk_transform",),
 }
 
 # The SGLang function bodies this module copies, by the digest of their code
@@ -235,6 +236,7 @@ class G2Steps(AttentionStep):
         kmla=None,
         qkv=None,
         split=None,
+        discard: bool = False,
         layer_ids: Sequence[int] = (),
     ) -> None:
         self.uk = uk
@@ -243,6 +245,9 @@ class G2Steps(AttentionStep):
         self.qkv = qkv
         # dp.indexer_split.IndexerTpSplit (slot dp.attn_tp_indexer_split), or None
         self.split = split
+        # the top-k on the build that drops the scores from L2 after their last read
+        # (slot dp.attn_tp_topk_discard; same top-k, an L2 cache hint)
+        self.discard = discard
         self.layer_ids = tuple(layer_ids)
         self._uk_rows: dict = {}
         self._kmla_checked = False
@@ -294,8 +299,8 @@ class G2Steps(AttentionStep):
 
     def indexer(self, attn, index_q, prev_topk_indices, step: StepContext):
         """With the split: the layer's top-k computed on this rank's share of the rows
-        and gathered over attention TP."""
-        if index_q is None or step.split_view is None:
+        and gathered over attention TP; with the discard: on the discard build."""
+        if index_q is None or (step.split_view is None and not self.discard):
             return super().indexer(attn, index_q, prev_topk_indices, step)
         from sglang.srt.state_capturer.indexer_topk import maybe_capture_indexer_topk
 
@@ -307,16 +312,27 @@ class G2Steps(AttentionStep):
                 "DP-attention verify step: the attention backend has no indexer metadata"
             )
         indexer = attn.indexer
-        topk = self.split.topk(
-            step.split_view,
-            indexer,
-            fb,
-            attn.layer_id,
-            index_q.q_fp8,
-            index_q.weights,
-            metadata,
-            local_topk=indexer._get_topk_paged,
-        )
+        local = indexer._get_topk_paged
+        if self.discard:
+
+            def local(fb, layer_id, q_fp8, weights, md):
+                return indexer._get_topk_paged(
+                    fb, layer_id, q_fp8, weights, _DiscardTopk(md)
+                )
+
+        if step.split_view is not None:
+            topk = self.split.topk(
+                step.split_view,
+                indexer,
+                fb,
+                attn.layer_id,
+                index_q.q_fp8,
+                index_q.weights,
+                metadata,
+                local_topk=local,
+            )
+        else:
+            topk = local(fb, attn.layer_id, index_q.q_fp8, index_q.weights, metadata)
         return maybe_capture_indexer_topk(attn.layer_id, topk)
 
     def q_absorb(self, attn, q_nope, step: StepContext):
@@ -385,6 +401,7 @@ def build_attention(model, slots, widths, *, rank0: bool, qkv=None, collectives=
         "dp.attn_tp_uk_qpack",
         "dp.attn_tp_kmla",
         "dp.attn_tp_indexer_split",
+        "dp.attn_tp_topk_discard",
     } & set(slots)
     oproj = collectives is not None and collectives.has_oproj_push
     if not want and qkv is None and not oproj:
@@ -470,6 +487,14 @@ def build_attention(model, slots, widths, *, rank0: bool, qkv=None, collectives=
                 # the top-k all-gather's output rows, padded past the step's widths
                 collectives.build(split.gathered_rows())
             _log(rank0, "dp.attn_tp_indexer_split: %s", split.summary())
+    discard = "dp.attn_tp_topk_discard" in want
+    if discard:
+        from sgl_nvidia_mega.glm5_3.sm103.attention import topk_v2_discard
+
+        topk_v2_discard.build()
+        _log(
+            rank0, "dp.attn_tp_topk_discard: the indexer top-k drops its scores from L2"
+        )
     push = None
     if oproj:
 
@@ -484,14 +509,37 @@ def build_attention(model, slots, widths, *, rank0: bool, qkv=None, collectives=
             kmla=kmla,
             qkv=qkv,
             split=split,
+            discard=discard,
             layer_ids=layer_ids,
         )
-        if uk is not None or kmla is not None or qkv is not None or split is not None
+        if uk is not None
+        or kmla is not None
+        or qkv is not None
+        or split is not None
+        or discard
         else None
     )
     if steps is None and push is None:
         return None
     return TpAttention(model, steps, oproj=push, split=split)
+
+
+class _DiscardTopk:
+    """An indexer metadata (DSAIndexerMetadata) whose top-k transform runs the top-k v2
+    build that drops the scores from L2 after their last read
+    (``topk_v2_discard.topk_transform``: the same slots); every other member is the
+    metadata's own. The indexer's ``_get_topk_paged`` calls ``topk_transform`` once."""
+
+    def __init__(self, inner) -> None:
+        self._inner = inner
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+    def topk_transform(self, logits, topk):
+        from sgl_nvidia_mega.glm5_3.sm103.attention import topk_v2_discard
+
+        return topk_v2_discard.topk_transform(self._inner, logits, topk)
 
 
 def oproj_push_gemm(model, rows, world_size: int):

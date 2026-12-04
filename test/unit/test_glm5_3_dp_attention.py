@@ -238,7 +238,9 @@ def capture(monkeypatch):
     monkeypatch.setitem(sys.modules, mod.__name__, mod)
 
 
-def test_the_split_takes_the_indexer_top_k(capture, monkeypatch):
+def test_the_split_and_the_discard_take_the_indexer_top_k(capture, monkeypatch):
+    from sgl_nvidia_mega.glm5_3.sm103.attention import topk_v2_discard
+
     calls = []
     indexer = SimpleNamespace(
         _get_topk_paged=lambda fb, lid, q, w, md: calls.append(("local", md)) or "t"
@@ -251,15 +253,27 @@ def test_the_split_takes_the_indexer_top_k(capture, monkeypatch):
             calls.append(("split", view, md))
             return local_topk(fb, lid, q, w, "local_md")
 
-    steps = attention.G2Steps(split=Split())
+    monkeypatch.setattr(
+        topk_v2_discard,
+        "topk_transform",
+        lambda md, logits, k: calls.append(("discard", md)) or "d",
+    )
+    steps = attention.G2Steps(split=Split(), discard=True)
     step, md = _indexer_step("sv")
     assert steps.indexer(attn, index_q, None, step) == ("captured", "t")
-    assert calls == [("split", "sv", md), ("local", "local_md")]
-    # no split view (an unserved width), or a skip-top-k layer (no index_q): stock
-    monkeypatch.setattr(AttentionStep, "indexer", lambda self, *a: "stock")
+    assert calls[0] == ("split", "sv", md)
+    wrapped = calls[1][1]  # the split's local top-k got the discard metadata
+    assert calls[1][0] == "local" and wrapped.topk_transform("l", 8) == "d"
+    assert calls[2] == ("discard", "local_md")
+    # no split view: the unsplit top-k on the discard metadata
+    calls.clear()
     step, md = _indexer_step(None)
-    assert steps.indexer(attn, index_q, None, step) == "stock"
-    assert steps.indexer(attn, None, "prev", _indexer_step("sv")[0]) == "stock"
+    steps.indexer(attn, index_q, None, step)
+    assert calls[0][0] == "local" and calls[0][1]._inner is md
+    # neither: the stock indexer; a skip-top-k layer (no index_q): stock
+    monkeypatch.setattr(AttentionStep, "indexer", lambda self, *a: "stock")
+    assert attention.G2Steps().indexer(attn, index_q, None, step) == "stock"
+    assert steps.indexer(attn, None, "prev", step) == "stock"
 
 
 def test_the_split_plans_at_the_step_start_and_joins_at_its_end():

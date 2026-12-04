@@ -104,6 +104,7 @@ The slots (`runtime.DP_SLOTS` ship; `runtime.DP_OPT_IN_SLOTS` run only when list
 | `dp.attn_tp_oproj_push` | attention TP > 1 | The o_proj GEMM pushing its rows into the fused reduce-scatter, where SGLang's own o_proj GEMM runs TGV |
 | `dp.attn_tp_uk_qpack`, `dp.attn_tp_kmla` | attention TP > 1 (uk_qpack: at most 16 attention heads a rank, above that only when listed in `SGLANG_NVIDIA_MEGAKERNEL_SLOTS`) | The W_UK absorb, RoPE, FP8 query and KV write in one kernel, and the sparse MLA over 8 or 4 KV splits |
 | `dp.attn_tp_indexer_split` (opt-in) | attention TP > 1 | The indexer's top-k on each rank's share of the verify rows, gathered |
+| `dp.attn_tp_topk_discard` | attention TP > 1 | The top-k build dropping the indexer's scores from L2 after their last read |
 
 Each kernel serves the row counts it was built for and hands the others to its group's
 stock body, and each slot logs at startup what it serves or why not.
