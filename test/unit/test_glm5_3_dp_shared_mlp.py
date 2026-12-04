@@ -150,6 +150,7 @@ def sg(monkeypatch):
 
     class Tuner:
         is_tuning_mode = False
+        _effective_skip_ops = frozenset()
         pick = (warp, (16, 8, 256, 16, 2))
 
         def choose_one(self, op, runners, config, inputs):
@@ -189,8 +190,8 @@ def sg(monkeypatch):
         get_parallel=lambda: SimpleNamespace(tp_rank=0),
     )
 
-    def warp_runner(compute_capability, auto_pdl):
-        log.append(("warp_runner", compute_capability, auto_pdl))
+    def warp_runner(compute_capability, *auto_pdl):
+        log.append(("warp_runner", compute_capability, *auto_pdl))
         return warp
 
     gemm_base = _module(
@@ -330,10 +331,6 @@ def _native(sg, moe, monkeypatch):
     "words, setup",
     [
         ("no autotuned low-M mm_bf16", _unquant("_mm_bf16", None)),
-        (
-            "FlashInfer 0.7.6",
-            lambda sg, moe, mp: mp.setattr(sg.flashinfer, "__version__", "0.7.6"),
-        ),
         ("no separate shared expert", _set("shared_experts", None)),
         ("no separate shared expert", _set("num_fused_shared_experts", 1)),
         ("tensor-parallel", _set("shared_experts.is_replicated", False)),
@@ -354,6 +351,25 @@ def test_each_setup_the_fused_launch_cannot_reproduce_is_refused(
     moe = sg.moe()
     setup(sg, moe, monkeypatch)
     assert words in shared_mlp.refusal(moe)
+
+
+@pytest.mark.parametrize("version", ["0.7.4+cu130", "0.7.6", "0.7.6+cu130"])
+def test_a_validated_flashinfer_keeps_the_slot(sg, monkeypatch, version):
+    monkeypatch.setattr(sg.flashinfer, "__version__", version)
+    assert shared_mlp.declined() is None
+    assert shared_mlp.refusal(sg.moe()) is None
+
+
+@pytest.mark.parametrize("version", ["0.7.5.post1", "0.7.7", ""])
+def test_another_flashinfer_declines_the_slot_without_refusing_the_layer(
+    sg, monkeypatch, version
+):
+    monkeypatch.setattr(sg.flashinfer, "__version__", version)
+    why = shared_mlp.declined()
+    assert f"FlashInfer {version or '<unknown>'}:" in why
+    assert "validated on 0.7.4, 0.7.6" in why
+    # the version is the install's, not the layer's: the model is not refused for it
+    assert shared_mlp.refusal(sg.moe()) is None
 
 
 def test_the_refusals_name_each_reason_with_its_layers(sg, monkeypatch):
@@ -387,6 +403,21 @@ def test_the_lookup_names_flashinfers_cached_warp_splitk_pick(sg):
     assert workspace == f"mm_bf16_workspace[{40 << 20}]"
     # FlashInfer's warp runner for SM103 without auto PDL, as _cute_dsl_bf16_runners
     assert _calls(sg, "warp_runner") == [("warp_runner", 103, False)]
+
+
+@pytest.mark.parametrize(
+    "skip, op",
+    [(frozenset(), "bf16_gemm_pdl"), (frozenset({"bf16_gemm"}), "bf16_gemm")],
+)
+def test_on_flashinfer_076_the_lookup_reads_the_pdl_op_and_runner(sg, skip, op):
+    """FlashInfer 0.7.6 tunes a pdl=True mm_bf16 under its own op (unless "bf16_gemm"
+    is skipped) and builds its warp runner from the compute capability alone."""
+    sg.flashinfer.__version__ = "0.7.6+cu130"
+    sg.tuner._effective_skip_ops = skip
+    assert _lookup(sg)[0] == (16, 8, 256, 16, 2)
+    [(_, got_op, runners, config, _inputs)] = _calls(sg, "choose_one")
+    assert (got_op, runners, config) == (op, (sg.warp, sg.direct), "bf16_config")
+    assert _calls(sg, "warp_runner") == [("warp_runner", 103)]
 
 
 def test_the_lookup_reads_the_default_tactic_without_a_cached_pick(sg):

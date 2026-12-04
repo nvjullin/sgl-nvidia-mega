@@ -108,7 +108,10 @@ The slots (`runtime.DP_SLOTS`, all shipped):
 | `dp.draft_top1_vocab_shards` | NextN draft decode | Each rank reduces its LM-head vocabulary shard to top-1 keys, which are exchanged over TP instead of all-gathering the logits; the token reaches the EAGLE worker through the draft's `draft_step_fold` entry |
 
 Each kernel serves the row counts it was built for and hands the others to its group's
-stock body, and each slot logs at startup what it serves or why not. Numerics: the
+stock body, and each slot logs at startup what it serves or why not.
+`dp.shared_gate_up_silu` reproduces FlashInfer's warp split-K GEMM and replays its
+tactic pick, both validated on FlashInfer 0.7.4 and 0.7.6; with another FlashInfer the
+slot declines and the shared expert runs SGLang's GEMM and activation. Numerics: the
 push collectives, the router, uk_qpack's tcgen05 path, the early-trigger norm and the
 draft top-1 are bit for bit SGLang's; the fused reduce-scatter + norm may differ from
 SGLang's normed output in the last bit (its residual is bitwise); uk_qpack's Triton
