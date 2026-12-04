@@ -330,7 +330,6 @@ def _native(sg, moe, monkeypatch):
 @pytest.mark.parametrize(
     "words, setup",
     [
-        ("no autotuned low-M mm_bf16", _unquant("_mm_bf16", None)),
         ("no separate shared expert", _set("shared_experts", None)),
         ("no separate shared expert", _set("num_fused_shared_experts", 1)),
         ("tensor-parallel", _set("shared_experts.is_replicated", False)),
@@ -370,6 +369,13 @@ def test_another_flashinfer_declines_the_slot_without_refusing_the_layer(
     assert "validated on 0.7.4, 0.7.6" in why
     # the version is the install's, not the layer's: the model is not refused for it
     assert shared_mlp.refusal(sg.moe()) is None
+
+
+def test_no_autotuned_low_m_mm_bf16_declines_the_slot(sg, monkeypatch):
+    moe = sg.moe()
+    _unquant("_mm_bf16", None)(sg, moe, monkeypatch)
+    assert "no autotuned low-M mm_bf16" in shared_mlp.declined()
+    assert shared_mlp.refusal(moe) is None
 
 
 def test_the_refusals_name_each_reason_with_its_layers(sg, monkeypatch):

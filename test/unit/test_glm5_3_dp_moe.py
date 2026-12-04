@@ -756,6 +756,31 @@ def test_the_build_compiles_the_shared_gate_up_at_the_moe_input_rows(
     assert group.transport is None and group.router_rows is None
 
 
+@pytest.mark.parametrize("declined", [None, "FlashInfer 9.9: not validated"])
+def test_a_declined_shared_gate_up_refuses_no_layer_at_load(monkeypatch, declined):
+    from sgl_nvidia_mega.glm5_3 import dp, runtime
+    from sgl_nvidia_mega.glm5_3.dp import shared_mlp
+
+    class DeepseekV2Model:
+        llama_4_scaling_config = None
+
+    monkeypatch.setattr(runtime, "SLOTS", frozenset({"dp.shared_gate_up_silu"}))
+    monkeypatch.setattr(moe, "layer_reasons", lambda model: [])
+    monkeypatch.setattr(shared_mlp, "declined", lambda: declined)
+    monkeypatch.setattr(
+        shared_mlp,
+        "refusals",
+        lambda model: ["MoE layers [3]: gate_up_proj has a bias"],
+    )
+    reasons = dp.model_reasons(SimpleNamespace(model=DeepseekV2Model()))
+    if declined is None:
+        assert reasons == [
+            "glm5_3/dp: slot dp.shared_gate_up_silu: MoE layers [3]: gate_up_proj has a bias"
+        ]
+    else:
+        assert reasons == []
+
+
 def test_an_unvalidated_flashinfer_declines_the_shared_gate_up_and_says_why(
     log, monkeypatch, caplog
 ):

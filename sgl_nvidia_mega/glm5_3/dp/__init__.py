@@ -204,9 +204,11 @@ def model_reasons(model) -> list[str]:
     if "dp.shared_gate_up_silu" in SLOTS:
         from sgl_nvidia_mega.glm5_3.dp import shared_mlp
 
-        reasons += [
-            f"slot dp.shared_gate_up_silu: {r}" for r in shared_mlp.refusals(model)
-        ]
+        # a declined slot (build_target logs why) runs no layer, so it refuses none
+        if shared_mlp.declined() is None:
+            reasons += [
+                f"slot dp.shared_gate_up_silu: {r}" for r in shared_mlp.refusals(model)
+            ]
     from sgl_nvidia_mega.glm5_3.dp import router
 
     if router.SLOT in SLOTS:

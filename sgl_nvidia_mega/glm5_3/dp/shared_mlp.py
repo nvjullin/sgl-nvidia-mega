@@ -119,6 +119,13 @@ def _flashinfer_version() -> str:
 def declined() -> Optional[str]:
     """Why the slot runs SGLang's shared expert on this install (the same on every
     rank), or None."""
+    from sglang.srt.layers.quantization.unquant import _mm_bf16
+
+    if _mm_bf16 is None:
+        return (
+            "SGLang's BF16 GEMM runs no autotuned low-M mm_bf16 here (the BF16 GEMM "
+            "backend is not cutedsl, the GPU is SM107, or FlashInfer autotune is off)"
+        )
     version = _flashinfer_version()
     if version not in PICK_LOOKUP:
         return (
@@ -132,13 +139,8 @@ def refusal(moe) -> Optional[str]:
     """Why this MoE layer's shared expert cannot run the fused gate_up, or None."""
     from sglang.srt.layers.activation import SiluAndMul
     from sglang.srt.layers.linear import MergedColumnParallelLinear
-    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod, _mm_bf16
+    from sglang.srt.layers.quantization.unquant import UnquantizedLinearMethod
 
-    if _mm_bf16 is None:
-        return (
-            "SGLang's BF16 GEMM runs no autotuned low-M mm_bf16 here (the BF16 GEMM "
-            "backend is not cutedsl, the GPU is SM107, or FlashInfer autotune is off)"
-        )
     mlp = moe.shared_experts
     if mlp is None or moe.num_fused_shared_experts:
         return "no separate shared expert"
