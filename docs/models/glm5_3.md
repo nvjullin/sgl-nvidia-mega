@@ -84,13 +84,24 @@ attention DP size that divides it; `--kv-cache-dtype fp8_e4m3 --page-size 64
 flashinfer_nvlink_one_sided --moe-runner-backend flashinfer_cutedsl
 --speculative-moe-runner-backend flashinfer_trtllm` and `--moe-dense-tp-size 1` (or
 unset); EAGLE (or NEXTN) with `--speculative-eagle-topk 1`; decode CUDA graphs; and
-none of the DP LM head, multi-layer EAGLE, adaptive speculation, redundant experts or
-an expert-distribution recorder. A setup it does not serve stops at startup, naming each reason. At attention
+none of deterministic inference, two-batch or single-batch overlap, the DP LM head,
+multi-layer EAGLE, adaptive speculation, redundant experts or an expert-distribution
+recorder. A setup it does not serve stops at startup, naming each reason. At attention
 TP > 1 SGLang itself must admit the FlashInfer all-to-all with attention TP inside DP
 attention, which SGLang before that change refuses at startup.
 
-With every group on its stock body the step is SGLang's bit for bit. The test-only
-parity switch (`SGLANG_NVIDIA_MEGAKERNEL_PARITY=1`) compares the stock bodies with
+The slots (`runtime.DP_SLOTS`, all shipped):
+
+| Slot | Where | Kernel |
+| --- | --- | --- |
+| `dp.push_a2a` | MoE layers | The expert-parallel NVFP4 dispatch and the combine as push kernels into a symmetric inbox on the EP group |
+
+Each kernel serves the row counts it was built for and hands the others to its group's
+stock body, and each slot logs at startup what it serves or why not. Numerics: the
+push all-to-all's combine sums each row's expert outputs in fp32 in rank order, where
+FlashInfer's combine sums them in top-k order. With
+`SGLANG_NVIDIA_MEGAKERNEL_SLOTS=draft` (no DP slot) every step runs the stock bodies,
+which the test-only parity switch (`SGLANG_NVIDIA_MEGAKERNEL_PARITY=1`) compares with
 SGLang's forward on the graph runners' warm-up steps.
 
 ## TP16 on Rubin
