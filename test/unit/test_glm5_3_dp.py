@@ -118,16 +118,34 @@ def test_the_toolchain_and_binding_are_checked(isa, monkeypatch):
 
 
 def test_a_slot_names_the_binding_members_this_sglang_lacks(monkeypatch):
-    """dp.RELAYOUT comes from SGLang's megakernel DP-attention binding; on an SGLang
-    without it the slots that read it decline, naming each."""
+    """dp.RELAYOUT / dp.KV_WRITE come from SGLang's megakernel DP-attention binding; on
+    an SGLang without them the slots that read them decline, naming each."""
     mod = ModuleType("sglang.srt.kernel_plugins.nvidia.binding")
     mod.MegakernelBinding = type("MegakernelBinding", (), {})
+    mod.DsaView = type("DsaView", (), {"kv_store_layout": property(lambda self: None)})
     monkeypatch.setitem(sys.modules, mod.__name__, mod)
     assert dp.binding_lacks(dp.RELAYOUT) == [
         "SGLang's megakernel binding has no MegakernelBinding.relayout_weights"
     ]
+    assert dp.binding_lacks(dp.KV_WRITE) == [
+        "SGLang's megakernel binding has no WriteView"
+    ]
     mod.MegakernelBinding.relayout_weights = lambda self, specs: []
-    assert dp.binding_lacks(dp.RELAYOUT) == []
+    mod.WriteView = type("WriteView", (), {})
+    assert dp.binding_lacks(dp.RELAYOUT + dp.KV_WRITE) == []
+
+
+def test_a_slot_is_listed_only_when_the_slot_list_names_it(monkeypatch):
+    from sgl_nvidia_mega.glm5_3 import runtime
+
+    slot = "dp.attn_tp_uk_qpack"
+    monkeypatch.setattr(runtime, "SLOTS", frozenset({slot}))
+    monkeypatch.delenv(runtime.SLOTS_ENV, raising=False)
+    # the shipped default lists nothing
+    assert not runtime.listed(slot)
+    monkeypatch.setenv(runtime.SLOTS_ENV, slot)
+    assert runtime.listed(slot)
+    assert not runtime.listed("dp.push_a2a")
 
 
 @pytest.mark.parametrize(
@@ -540,7 +558,7 @@ def test_the_stock_step_runs_sglang_modules_in_the_decoder_order(
     )
     built = executor.DpVerify(lm, {4: executor.DpProviders()}, widths=(4,))
     fb = _batch()
-    out = built.run_stock(None, _ids(4), torch.zeros(4), fb)
+    out = built.run_stock(SimpleNamespace(view=None), _ids(4), torch.zeros(4), fb)
     assert out == "out"
 
     def layer(i, h, prev, topk, mlp):

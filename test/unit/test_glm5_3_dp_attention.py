@@ -1,0 +1,176 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+"""The DP-attention step's attention group at attention TP > 1 (glm5_3.dp.attention):
+the o_proj after the attention steps, the hand-back to SGLang's module, and where the
+uk_qpack kernel takes the steps' place."""
+
+import sys
+from types import ModuleType, SimpleNamespace
+
+import pytest
+import torch
+
+from sgl_nvidia_mega.glm5_3.attention.step import AttentionStep
+from sgl_nvidia_mega.glm5_3.dp import attention
+from sgl_nvidia_mega.glm5_3.dp.executor import LayerContext
+
+
+class _Ctx:
+    def __init__(self, log, name):
+        self.log, self.name = log, name
+
+    def __enter__(self):
+        self.log.append(f"enter {self.name}")
+
+    def __exit__(self, *a):
+        self.log.append(f"exit {self.name}")
+
+
+def _layer(log):
+    attn = SimpleNamespace(
+        maybe_use_decode_attn_tp=lambda fb: _Ctx(log, "decode_attn_tp"),
+        o_proj=lambda x: (log.append(f"o_proj({x})") or f"o({x})", None),
+    )
+    return SimpleNamespace(self_attn=attn)
+
+
+X = torch.zeros(8, 2)
+
+
+def _step(rows=8):
+    fb = SimpleNamespace(input_ids=torch.zeros(rows), forward_mode="verify")
+    return LayerContext(
+        forward_batch=fb, positions="pos", zero_allocator="za", view="view"
+    )
+
+
+class Steps(AttentionStep):
+    def __init__(self, log):
+        self.log = log
+
+    def forward(self, layer, x, prev, step):
+        self.log.append(f"steps({tuple(x.shape)}, {prev}, {step.view})")
+        return "uv", "topk"
+
+
+@pytest.fixture
+def reasons(monkeypatch):
+    from sgl_nvidia_mega.glm5_3.attention import step as step_mod
+
+    got = {"why": []}
+    monkeypatch.setattr(
+        step_mod, "attention_step_reasons", lambda model, fb, view: got["why"]
+    )
+    mod = ModuleType("sglang.srt.runtime_context")
+    mod.get_parallel = lambda: SimpleNamespace(tp_rank=0)
+    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    return got
+
+
+def test_the_attention_steps_then_the_o_proj(reasons):
+    log = []
+    group = attention.TpAttention("model", Steps(log))
+    assert not group.is_stock
+    out, topk = group.forward(_layer(log), X, "prev", _step())
+    assert (out, topk) == ("o(uv)", "topk")
+    assert log == [
+        "steps((8, 2), prev, view)",
+        "enter decode_attn_tp",
+        "o_proj(uv)",
+        "exit decode_attn_tp",
+    ]
+    assert attention.TpAttention("model").is_stock
+
+
+def test_a_width_sglang_leaves_runs_sglangs_attention(reasons, monkeypatch):
+    from sgl_nvidia_mega.glm5_3.dp import executor
+
+    log = []
+    reasons["why"] = ["layer 3: not absorbed MLA"]
+    monkeypatch.setattr(
+        executor.DpAttention,
+        "forward",
+        lambda self, layer, x, prev, step: log.append("sglang") or ("s", None),
+    )
+    group = attention.TpAttention("model", Steps(log))
+    assert group.forward(_layer(log), X, None, _step(8)) == ("s", None)
+    reasons["why"] = []  # decided once per width
+    assert group.forward(_layer(log), X, None, _step(8)) == ("s", None)
+    assert group.forward(_layer(log), X, None, _step(16))[0] == "o(uv)"
+
+
+def test_uk_qpack_replaces_the_absorb_and_rope_only_where_it_serves(monkeypatch):
+    from sgl_nvidia_mega.glm5_3.dp import uk_qpack
+
+    served = []
+
+    class Uk:
+        rows = (8,)
+
+        def served(self, view, layer_ids, mode):
+            served.append((view, layer_ids, mode))
+            return True
+
+        def __call__(self, **kw):
+            return ("uk", kw["q_nope"], kw["kv_rows"], kw["loc"])
+
+    monkeypatch.setattr(uk_qpack, "write_target", lambda view, i: ("kv", "loc"))
+    steps = attention.G2Steps(uk=Uk(), layer_ids=(0, 1))
+    attn = SimpleNamespace(
+        attn_mqa=SimpleNamespace(layer_id=1),
+        rotary_emb=SimpleNamespace(cos_sin_cache="cs"),
+        w_kc="wkc",
+    )
+    sc = SimpleNamespace(
+        view="v", forward_batch=SimpleNamespace(forward_mode="m", positions="p")
+    )
+    q = torch.zeros(8, 2, 3)
+    assert steps.q_absorb(attn, q, sc) is q  # pre-absorb: uk_qpack absorbs
+    out = steps.rope_cache(attn, q, torch.zeros(8, 2, 1), None, None, sc)
+    assert out == ("uk", q, "kv", "loc")
+    assert served == [("v", (0, 1), "m")]  # decided once for the width
+    # an unbuilt width takes the stock steps
+    monkeypatch.setattr(AttentionStep, "q_absorb", lambda self, a, qn, s: "stock")
+    assert steps.q_absorb(attn, torch.zeros(4, 2, 3), sc) == "stock"
+
+
+@pytest.mark.parametrize(
+    "heads, listed, applied", [(16, False, True), (32, False, False), (32, True, True)]
+)
+def test_uk_qpack_ships_at_16_heads_per_rank_and_above_runs_only_when_listed(
+    monkeypatch, caplog, heads, listed, applied
+):
+    from sgl_nvidia_mega.glm5_3 import dp, runtime
+    from sgl_nvidia_mega.glm5_3.dp import uk_qpack
+
+    monkeypatch.setattr(uk_qpack, "setup_reasons", lambda **kw: [])
+    monkeypatch.setattr(
+        uk_qpack,
+        "build",
+        lambda **kw: SimpleNamespace(summary=lambda: "uk", rows=tuple(kw["rows"])),
+    )
+    monkeypatch.setattr(dp, "binding_lacks", lambda members: [])
+    monkeypatch.setattr(runtime, "listed", lambda slot: listed)
+    attn = SimpleNamespace(
+        w_kc=torch.zeros(1),
+        rotary_emb=SimpleNamespace(cos_sin_cache="cs", is_neox_style=False),
+        num_local_heads=heads,
+        attn_mqa=SimpleNamespace(layer_id=3),
+    )
+    model = SimpleNamespace(
+        model=SimpleNamespace(
+            layers=[SimpleNamespace(self_attn=attn)], start_layer=0, end_layer=1
+        )
+    )
+    with caplog.at_level("INFO", logger=attention.logger.name):
+        group = attention.build_attention(
+            model, {"dp.attn_tp_uk_qpack"}, [6, 12], rank0=True
+        )
+    if applied:
+        assert group is not None and group.steps.uk is not None
+    else:
+        assert group is None
+        assert (
+            "dp.attn_tp_uk_qpack not applied: 32 attention heads per rank"
+            in caplog.text
+        )

@@ -31,9 +31,12 @@ SGLANG_READS = {
     "srt/model_executor/cuda_graph_config.py": ("decode", "bs", "max_bs"),
     "srt/kernel_plugins/nvidia/binding.py": (
         "device_isa",
-        # binding_lacks: RELAYOUT
+        # binding_lacks: RELAYOUT and KV_WRITE
         "MegakernelBinding",
         "relayout_weights",
+        "WriteView",
+        "DsaView",
+        "kv_store_layout",
     ),
     # BuildContext
     "kernels/plugin_kernels/nvidia/spec.py": (
@@ -232,9 +235,10 @@ def captured_widths(widths, tokens_per_request: int) -> tuple:
 
 
 # SGLang's megakernel binding members that DP slots read beyond the DSA view: the
-# build's weight relayout (dp.tp1_proj). On an SGLang without them, those slots decline
-# (logged).
+# build's weight relayout (dp.tp1_proj), and the forward's KV write slots and KV row
+# layout (dp.uk_qpack). On an SGLang without them, those slots decline (logged).
 RELAYOUT = ("MegakernelBinding.relayout_weights",)
+KV_WRITE = ("WriteView", "DsaView.kv_store_layout")
 
 
 def binding_lacks(members) -> list[str]:
@@ -369,10 +373,17 @@ def build_target(model, hf_config, ctx):
     hops, collectives = build_hops(get_parallel(), SLOTS, widths)
     if collectives is not None and rank0:
         logger.info("NVIDIA megakernel: GLM-5.3 %s", collectives)
-    providers = {
-        w: DpProviders(hops=hops) if mlp is None else DpProviders(hops=hops, mlp=mlp)
-        for w in widths
-    }
+    attention = None
+    if getattr(hops, "owns_residual", False):
+        from sgl_nvidia_mega.glm5_3.dp.attention import build_attention
+
+        attention = build_attention(model, SLOTS, widths, rank0=rank0)
+    groups = {"hops": hops}
+    if mlp is not None:
+        groups["mlp"] = mlp
+    if attention is not None:
+        groups["attention"] = attention
+    providers = {w: DpProviders(**groups) for w in widths}
     built = DpVerify(model, providers, widths=widths)
     if rank0:
         logger.info("NVIDIA megakernel: GLM-5.3 %s", built.summary())

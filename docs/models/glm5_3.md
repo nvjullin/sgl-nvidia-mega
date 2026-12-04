@@ -99,23 +99,26 @@ The slots (`runtime.DP_SLOTS`, all shipped):
 | `dp.router_tiny_gemm`, `dp.router_mask_padded_rows` | MoE layers, target and draft | The router GEMM on the tiny-GEMM kernel, and the router masking the graph's padded rows in its own launch |
 | `dp.tp1_proj_tgv` | attention TP 1 | The attention's o_proj and q_b BF16 GEMMs on SGLang's CuTe DSL TGV kernel at decode rows (SGLang's per-shape routing, so the draft's GEMMs of those shapes take it too) |
 | `dp.attn_tp_push`, `dp.attn_tp_fused_rs_norm` | attention TP > 1 | The attention-TP all-gathers and reduce-scatters as push kernels over the group's symmetric workspace, and the MLP input's reduce-scatter, residual add and RMSNorm in one kernel |
+| `dp.attn_tp_uk_qpack` | attention TP > 1, at most 16 attention heads a rank (above, only when listed in `SGLANG_NVIDIA_MEGAKERNEL_SLOTS`) | The W_UK absorb, RoPE, FP8 query and KV write in one kernel |
 
 Each kernel serves the row counts it was built for and hands the others to its group's
 stock body, and each slot logs at startup what it serves or why not.
 `dp.shared_gate_up_silu` reproduces FlashInfer's warp split-K GEMM and replays its
 tactic pick, both validated on FlashInfer 0.7.4 and 0.7.6; with another FlashInfer the
 slot declines and the shared expert runs SGLang's GEMM and activation. `dp.tp1_proj_tgv`
-moves weights at build through SGLang's `MegakernelBinding.relayout_weights`; on an
-SGLang without it the slot declines. Numerics: the push all-to-all's combine sums each
-row's expert outputs in fp32 in rank order, where FlashInfer's combine sums them in
-top-k order; the router GEMM on the tiny-GEMM kernel changes the router logits in the
-last bits, and the padded-row mask is bit for bit SGLang's; the attention-TP push
-collectives are bit for bit SGLang's, and the fused reduce-scatter + norm may differ
-from SGLang's normed output in the last bit (its residual is bitwise); the TGV
-projections change the arithmetic. With `SGLANG_NVIDIA_MEGAKERNEL_SLOTS=draft` (no DP
-slot) every step runs the stock bodies, which the test-only parity switch
-(`SGLANG_NVIDIA_MEGAKERNEL_PARITY=1`) compares with SGLang's forward on the graph
-runners' warm-up steps.
+moves weights at build through SGLang's `MegakernelBinding.relayout_weights`, and
+`dp.attn_tp_uk_qpack` writes the KV rows where SGLang's `ForwardView.write` and
+`DsaView.kv_store_layout` place them; on an SGLang without these binding members those
+slots decline, naming each. Numerics: the push all-to-all's combine sums each row's
+expert outputs in fp32 in rank order, where FlashInfer's combine sums them in top-k
+order; the router GEMM on the tiny-GEMM kernel changes the router logits in the last
+bits, and the padded-row mask is bit for bit SGLang's; the attention-TP push collectives
+are bit for bit SGLang's, and the fused reduce-scatter + norm may differ from SGLang's
+normed output in the last bit (its residual is bitwise); uk_qpack's tcgen05 path is bit
+for bit SGLang's, and its Triton path and the TGV projections change the arithmetic.
+With `SGLANG_NVIDIA_MEGAKERNEL_SLOTS=draft` (no DP slot) every step runs the stock
+bodies, which the test-only parity switch (`SGLANG_NVIDIA_MEGAKERNEL_PARITY=1`) compares
+with SGLang's forward on the graph runners' warm-up steps.
 
 ## TP16 on Rubin
 
