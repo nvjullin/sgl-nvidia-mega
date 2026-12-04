@@ -102,9 +102,10 @@ The slots (`runtime.DP_SLOTS` ship; `runtime.DP_OPT_IN_SLOTS` run only when list
 | `dp.attn_tp_push`, `dp.attn_tp_fused_rs_norm` | attention TP > 1 | The attention-TP all-gathers and reduce-scatters as push kernels over the group's symmetric workspace, and the MLP input's reduce-scatter, residual add and RMSNorm in one kernel |
 | `dp.attn_tp_qkv_a_gather`, `dp.attn_tp_qkv_a_push`, `dp.attn_tp_input_norm_early` (opt-in) | attention TP > 1 | Each rank projects its slice of the rows with `[fused_qkv_a \| indexer wk + gate]` (one weight storage per layer, laid out at build) and gathers the projection, the GEMM pushing its rows into the gather with the q_a / kv_a norms in the receive; the layer's input add + RMSNorm lets that GEMM launch at its start |
 | `dp.attn_tp_oproj_push` | attention TP > 1 | The o_proj GEMM pushing its rows into the fused reduce-scatter, where SGLang's own o_proj GEMM runs TGV |
-| `dp.attn_tp_uk_qpack`, `dp.attn_tp_kmla` | attention TP > 1 (uk_qpack: at most 16 attention heads a rank, above that only when listed in `SGLANG_NVIDIA_MEGAKERNEL_SLOTS`) | The W_UK absorb, RoPE, FP8 query and KV write in one kernel, and the sparse MLA over 8 or 4 KV splits |
+| `dp.attn_tp_uk_qpack`, `dp.attn_tp_kmla` | attention TP > 1, target and draft (uk_qpack: at most 16 attention heads a rank, above that only when listed in `SGLANG_NVIDIA_MEGAKERNEL_SLOTS`) | The W_UK absorb, RoPE, FP8 query and KV write in one kernel, and the sparse MLA over 8 or 4 KV splits |
 | `dp.attn_tp_indexer_split` (opt-in) | attention TP > 1 | The indexer's top-k on each rank's share of the verify rows, gathered |
-| `dp.attn_tp_topk_discard` | attention TP > 1 | The top-k build dropping the indexer's scores from L2 after their last read |
+| `dp.attn_tp_topk_discard` | attention TP > 1, target and draft | The top-k build dropping the indexer's scores from L2 after their last read |
+| `dp.draft_top1_vocab_shards` | NextN draft decode | Each rank reduces its LM-head vocabulary shard to top-1 keys, which are exchanged over TP instead of all-gathering the logits; the token reaches the EAGLE worker through the draft's `draft_step_fold` entry |
 
 Each kernel serves the row counts it was built for and hands the others to its group's
 stock body, and each slot logs at startup what it serves or why not.
@@ -120,12 +121,12 @@ FlashInfer's combine sums them in top-k order; the router GEMM on the tiny-GEMM 
 changes the router logits in the last bits, and the padded-row mask is bit for bit
 SGLang's; the attention-TP push collectives are bit for bit SGLang's, and the fused
 reduce-scatter + norm may differ from SGLang's normed output in the last bit (its
-residual is bitwise); uk_qpack's tcgen05 path and the early-trigger norm are bit for bit
-SGLang's, and uk_qpack's Triton path, kmla, the merged qkv_a projection and the TGV
-projections change the arithmetic. With `SGLANG_NVIDIA_MEGAKERNEL_SLOTS=draft` (no DP
-slot) every step runs the stock bodies, which the test-only parity switch
-(`SGLANG_NVIDIA_MEGAKERNEL_PARITY=1`) compares with SGLang's forward on the graph
-runners' warm-up steps.
+residual is bitwise); uk_qpack's tcgen05 path, the early-trigger norm and the draft
+top-1 are bit for bit SGLang's, and uk_qpack's Triton path, kmla, the merged qkv_a
+projection and the TGV projections change the arithmetic. With
+`SGLANG_NVIDIA_MEGAKERNEL_SLOTS=draft` (no DP slot) every step runs the stock bodies,
+which the test-only parity switch (`SGLANG_NVIDIA_MEGAKERNEL_PARITY=1`) compares with
+SGLang's forward on the graph runners' warm-up steps.
 
 ## TP16 on Rubin
 
