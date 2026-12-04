@@ -22,7 +22,12 @@ logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "srt/runtime_context.py": ("get_parallel", "tp_rank", "get_exec"),
+    "srt/runtime_context.py": (
+        "get_parallel",
+        "tp_rank",
+        '"attn_tp_size"',
+        "get_exec",
+    ),
     "srt/model_executor/cuda_graph_config.py": ("decode", "bs", "max_bs"),
     "srt/kernel_plugins/nvidia/binding.py": (
         "device_isa",
@@ -200,6 +205,14 @@ def model_reasons(model) -> list[str]:
     reasons = []
     if SLOTS & set(DP_SLOTS):
         reasons += moe.layer_reasons(model)
+    if "dp.shared_gate_up_silu" in SLOTS:
+        from sgl_nvidia_mega.glm5_3.dp import shared_mlp
+
+        # a declined slot (build_target logs why) runs no layer, so it refuses none
+        if shared_mlp.declined() is None:
+            reasons += [
+                f"slot dp.shared_gate_up_silu: {r}" for r in shared_mlp.refusals(model)
+            ]
     from sgl_nvidia_mega.glm5_3.dp import router
 
     if router.SLOT in SLOTS:
@@ -301,6 +314,22 @@ def build_target(model, hf_config, ctx):
     moe_rows = sorted(
         ({w // attn_tp for w in widths} | {-(-w // attn_tp) for w in widths}) - {0}
     )
+    shared = None
+    if "dp.shared_gate_up_silu" in SLOTS:
+        from sgl_nvidia_mega.glm5_3.dp import shared_mlp
+
+        declined = shared_mlp.declined()
+        if declined is not None:
+            if rank0:
+                logger.warning(
+                    "NVIDIA megakernel: GLM-5.3 dp.shared_gate_up_silu declined, the "
+                    "shared expert runs SGLang's GEMM and activation: %s",
+                    declined,
+                )
+        else:
+            shared = shared_mlp.build(model, moe_rows)
+            if rank0:
+                logger.info("NVIDIA megakernel: GLM-5.3 %s", shared.summary())
     mask_padded_rows = "dp.router_mask_padded_rows" in SLOTS
     if mask_padded_rows:
         from sgl_nvidia_mega.glm5_3.dp import router
@@ -310,7 +339,12 @@ def build_target(model, hf_config, ctx):
             logger.info("NVIDIA megakernel: GLM-5.3 %s", done)
     # at attention TP > 1 the step holds the residual (dp.hops.TpHops)
     hops = hops_for(get_parallel())
-    if transport is not None or router_rows is not None or mask_padded_rows:
+    if (
+        transport is not None
+        or router_rows is not None
+        or shared is not None
+        or mask_padded_rows
+    ):
         fused_tail = transport is not None and "dp.push_fused_tail" in SLOTS
         fused_recv = fused_tail and "dp.push_fused_recv" in SLOTS
         if fused_tail:
@@ -327,6 +361,7 @@ def build_target(model, hf_config, ctx):
             fused_tail=fused_tail,
             shared_add=fused_tail and "dp.push_fused_shared_add" in SLOTS,
             fused_recv=fused_recv,
+            shared_mlp=shared,
             mask_padded_rows=mask_padded_rows,
         )
         providers = {w: DpProviders(hops=hops, mlp=mlp) for w in widths}
