@@ -195,6 +195,7 @@ def _parallel(monkeypatch, *, attn_dp_enabled, tp_rank=0, attn_tp_size=1):
     mod.get_exec = lambda: SimpleNamespace(
         graph=SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
     )
+    mod.get_spec = lambda: SimpleNamespace(speculative_num_draft_tokens=6)
     monkeypatch.setitem(sys.modules, mod.__name__, mod)
 
 
@@ -638,6 +639,15 @@ def test_the_parity_switch_covers_the_draft_warm_up(monkeypatch, capture):
     assert step.mode == "draft_decode"
     monkeypatch.setattr(parity, "run_draft", lambda *a: "parity")
     assert built.forward(step, None, _ids(4), None, fb) == "parity"
+
+
+def test_the_draft_router_takes_the_tiny_gemm_with_the_slot(monkeypatch):
+    from sgl_nvidia_mega.glm5_3.dp import executor, moe
+
+    assert type(_draft(monkeypatch).providers.mlp) is executor.DpMlp
+    group = _draft(monkeypatch, {"dp.router_tiny_gemm"}).providers.mlp
+    assert isinstance(group, moe.PushMoe) and group.transport is None
+    assert group.router_rows == moe.ROUTER_TINY_GEMM_MAX_ROWS
 
 
 def test_the_draft_step_runs_the_nextn_forward_in_order(monkeypatch, capture):

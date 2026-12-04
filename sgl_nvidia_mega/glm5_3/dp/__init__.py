@@ -109,6 +109,8 @@ SERVER_ARGS = {
     "enable_single_batch_overlap": frozenset(_OFF),
 }
 ENV = {"SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO": False}
+# the slots that put the NextN draft's MoE layer on dp.moe.PushMoe (dp.draft)
+DRAFT_MOE_SLOTS = frozenset({"dp.router_tiny_gemm", "dp.router_mask_padded_rows"})
 
 
 def attention_tp_size(cfg) -> int:
@@ -160,7 +162,15 @@ def config_reasons(cfg, hf_config) -> list[str]:
 def model_reasons(model) -> list[str]:
     """This rank's reasons the loaded target or draft cannot run, at load."""
     if type(model).__name__ == "GlmMoeDsaForCausalLMNextN":
-        return []
+        from sgl_nvidia_mega.glm5_3.dp import draft, router
+        from sgl_nvidia_mega.glm5_3.runtime import SLOTS
+
+        reasons = []
+        if SLOTS & DRAFT_MOE_SLOTS:
+            reasons += draft.layer_reasons(model)
+        if router.SLOT in SLOTS:
+            reasons += [f"slot {router.SLOT}: {r}" for r in router.refusals(model)]
+        return [f"glm5_3/dp: {r}" for r in reasons]
     inner = getattr(model, "model", None)
     if type(inner).__name__ != "DeepseekV2Model":
         return [
@@ -172,9 +182,14 @@ def model_reasons(model) -> list[str]:
     from sgl_nvidia_mega.glm5_3.dp import moe
     from sgl_nvidia_mega.glm5_3.runtime import DP_SLOTS, SLOTS
 
+    reasons = []
     if SLOTS & set(DP_SLOTS):
-        return [f"glm5_3/dp: {r}" for r in moe.layer_reasons(model)]
-    return []
+        reasons += moe.layer_reasons(model)
+    from sgl_nvidia_mega.glm5_3.dp import router
+
+    if router.SLOT in SLOTS:
+        reasons += [f"slot {router.SLOT}: {r}" for r in router.refusals(model)]
+    return [f"glm5_3/dp: {r}" for r in reasons]
 
 
 def captured_widths(widths, tokens_per_request: int) -> tuple:
@@ -226,10 +241,28 @@ def build_target(model, hf_config, ctx):
             max_tokens=moe.PUSH_MAX_ROWS,
         )
         transport.build()
+    router_rows = (
+        moe.ROUTER_TINY_GEMM_MAX_ROWS if "dp.router_tiny_gemm" in SLOTS else None
+    )
+    # the MoE input's rows: a width's rows over the attention TP ranks (rounded either
+    # way, as the boundary pads)
+    attn_tp = get_parallel().attn_tp_size
+    moe_rows = sorted(
+        ({w // attn_tp for w in widths} | {-(-w // attn_tp) for w in widths}) - {0}
+    )
+    mask_padded_rows = "dp.router_mask_padded_rows" in SLOTS
+    if mask_padded_rows:
+        from sgl_nvidia_mega.glm5_3.dp import router
+
+        done = router.build(model, moe_rows)
+        if get_parallel().tp_rank == 0:
+            logger.info("NVIDIA megakernel: GLM-5.3 %s", done)
     # at attention TP > 1 the step holds the residual (dp.hops.TpHops)
     hops = hops_for(get_parallel())
-    if transport is not None:
-        mlp = moe.PushMoe(transport)
+    if transport is not None or router_rows is not None or mask_padded_rows:
+        mlp = moe.PushMoe(
+            transport, router_rows=router_rows, mask_padded_rows=mask_padded_rows
+        )
         providers = {w: DpProviders(hops=hops, mlp=mlp) for w in widths}
     else:
         providers = {w: DpProviders(hops=hops) for w in widths}
