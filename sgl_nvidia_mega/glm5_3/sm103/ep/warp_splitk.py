@@ -1,15 +1,16 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Adapted from flashinfer-ai/flashinfer v0.7.0 (commit 4d75a33f19aa),
-# flashinfer/gemm/kernels/dense_bf16_gemm_warp_splitk.py (Apache-2.0).
+# flashinfer/gemm/kernels/dense_bf16_gemm_warp_splitk.py (Apache-2.0); the stage
+# release, loader exit and PDL output-store ordering as in v0.7.6 (commit 8c21ca5e42d2).
 """BF16 warp split-K GEMM of a ``[gate; up]`` weight with a SiLU-mul epilogue:
 ``out = silu(a @ gate.T) * (a @ up.T)`` in one launch, at 1-32 rows.
 
 The GEMM (cp.async loads, four compute warps holding split-K partials, one warp summing
 them in a fixed order) is FlashInfer's warp split-K kernel. Each output's K order
 depends on the K tile only, so for one K tile the accumulators are bit-identical to
-FlashInfer 0.7.4's warp split-K runner at any token tile, ring depth, loader count or
-output tile. The epilogue rounds gate and up to BF16, as that GEMM stores them, and
+the warp split-K runner of FlashInfer 0.7.4 and 0.7.6 at any token tile, ring depth,
+loader count or output tile. The epilogue rounds gate and up to BF16, as that GEMM stores them, and
 computes the SiLU-mul as SGLang's fast-math ``silu_and_mul`` does: the output is
 bit-identical to the GEMM followed by ``silu_and_mul``.
 
@@ -146,6 +147,22 @@ def _cp_async_16_with_policy(dst, src, policy, *, loc=None, ip=None):
         ],
         "cp.async.cg.shared.global.L2::cache_hint [$0], [$1], 16, $2;",
         "r,l,l",
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _cp_async_wait_all(*, loc=None, ip=None):
+    """``cp.async.wait_all``: every cp.async this thread issued completes. A loader
+    thread runs it before it exits: the PTX ISA does not define a thread exiting with
+    copies in flight."""
+    llvm.inline_asm(
+        None,
+        [],
+        "cp.async.wait_all;",
+        "~{memory}",
         has_side_effects=True,
         is_align_stack=False,
         asm_dialect=llvm.AsmDialect.AD_ATT,
@@ -467,7 +484,10 @@ class CpAsyncWarpSplitKKernel:
             if lane_idx < self.stages:
                 cute.arch.mbarrier_init(bar_full + lane_idx, self.load_threads)
                 if const_expr(reuse_stages):
-                    cute.arch.mbarrier_init(bar_empty + lane_idx, _COMPUTE_WARPS)
+                    # every compute lane releases the stage it read (the K loop)
+                    cute.arch.mbarrier_init(
+                        bar_empty + lane_idx, _COMPUTE_WARPS * cute.arch.WARP_SIZE
+                    )
         cute.arch.mbarrier_init_fence()
         cute.arch.barrier()
 
@@ -496,6 +516,7 @@ class CpAsyncWarpSplitKKernel:
                 prims.cp_async_mbarrier_arrive((bar_full + stage).llvm_ptr, noinc=True)
                 if stage == self.stages - 1:
                     empty_phase = empty_phase ^ 1
+            _cp_async_wait_all()
         elif warp_idx < self.compute_warp_base:
             if const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
@@ -533,6 +554,8 @@ class CpAsyncWarpSplitKKernel:
             if const_expr(self.use_pdl):
                 # This grid-level hint is idempotent across B-loader warps.
                 cute.arch.griddepcontrol_launch_dependents()
+            # after the trigger, so the dependent launch is not held behind the copies
+            _cp_async_wait_all()
         else:
             mma_tid = tidx - self.compute_warp_base * cute.arch.WARP_SIZE
             compute_warp = warp_idx - self.compute_warp_base
@@ -630,8 +653,11 @@ class CpAsyncWarpSplitKKernel:
                                     )
                                 )
                 if const_expr(reuse_stages):
-                    with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive(bar_empty + stage)
+                    # Every lane arrives (count 4 x 32): an mbarrier orders only the
+                    # arriving thread's own accesses, so each lane's ldmatrix reads of
+                    # this stage must precede its own release for the loaders' next
+                    # cp.async into the stage to follow all of them.
+                    cute.arch.mbarrier_arrive(bar_empty + stage)
                 if stage == self.stages - 1:
                     full_phase = full_phase ^ 1
             for value in cutlass.range_constexpr(values_per_lane):
@@ -666,6 +692,12 @@ class CpAsyncWarpSplitKKernel:
                     )
                 final_acc[value] = total
 
+            if const_expr(self.use_pdl):
+                # Orders this warp's output stores after the prerequisite grids: only
+                # the B loaders waited, and their wait reaches this warp through
+                # asynchronous mbarrier arrives alone. The prerequisites completed
+                # before any tile arrived, so this returns at once.
+                cute.arch.griddepcontrol_wait()
             token_base = token_tile_idx * self.token_tile
             # With output_tile 32, lane l holds tile row l of every token
             # (value = token): gate feature 16t+l for l < 16, the matching up
