@@ -88,8 +88,8 @@ MAX_ROWS = 1024
 # TP sizes served (the push all-to-all serves EP 2-32; EP = TP)
 TP_SIZES = frozenset({4, 8, 16, 32})
 # The bound of every cross-GPU wait in the DP kernels (kWaitTimeoutNs in
-# sm103/ep/push_a2a.cuh, pinned by a unit test): past it the waiting rank traps. The
-# hops' bound (sm103/hop/constants.py TIMEOUT_NS).
+# sm103/ep/push_a2a.cuh and sm103/attn_tp/sp_push.cuh, pinned by a unit test): past it
+# the waiting rank traps. The hops' bound (sm103/hop/constants.py TIMEOUT_NS).
 WAIT_TIMEOUT_NS = 20_000_000_000
 
 _OFF = (None, False)
@@ -274,7 +274,7 @@ def build_target(model, hf_config, ctx):
 
     from sgl_nvidia_mega.glm5_3.dp import moe, tp1_proj
     from sgl_nvidia_mega.glm5_3.dp.executor import DpProviders, DpVerify
-    from sgl_nvidia_mega.glm5_3.dp.hops import hops_for
+    from sgl_nvidia_mega.glm5_3.dp.hops import build_hops
     from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
     rank0 = get_parallel().tp_rank == 0
@@ -337,8 +337,6 @@ def build_target(model, hf_config, ctx):
         done = router.build(model, moe_rows)
         if rank0:
             logger.info("NVIDIA megakernel: GLM-5.3 %s", done)
-    # at attention TP > 1 the step holds the residual (dp.hops.TpHops)
-    hops = hops_for(get_parallel())
     if (
         transport is not None
         or router_rows is not None
@@ -364,9 +362,17 @@ def build_target(model, hf_config, ctx):
             shared_mlp=shared,
             mask_padded_rows=mask_padded_rows,
         )
-        providers = {w: DpProviders(hops=hops, mlp=mlp) for w in widths}
     else:
-        providers = {w: DpProviders(hops=hops) for w in widths}
+        mlp = None
+    # at attention TP > 1 the step holds the residual (dp.hops.TpHops), on the
+    # attention-TP push collectives with dp.attn_tp_push
+    hops, collectives = build_hops(get_parallel(), SLOTS, widths)
+    if collectives is not None and rank0:
+        logger.info("NVIDIA megakernel: GLM-5.3 %s", collectives)
+    providers = {
+        w: DpProviders(hops=hops) if mlp is None else DpProviders(hops=hops, mlp=mlp)
+        for w in widths
+    }
     built = DpVerify(model, providers, widths=widths)
     if rank0:
         logger.info("NVIDIA megakernel: GLM-5.3 %s", built.summary())

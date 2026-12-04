@@ -134,6 +134,7 @@ def test_a_slot_names_the_binding_members_this_sglang_lacks(monkeypatch):
     "slots, why",
     [
         ({"dp.push_fused_tail"}, "slot 'dp.push_fused_tail' needs slot 'dp.push_a2a'"),
+        ({"dp.attn_tp_fused_rs_norm"}, "needs slot 'dp.attn_tp_push'"),
         ({"dp.typo"}, "unknown slot 'dp.typo'"),
     ],
 )
@@ -157,7 +158,7 @@ def test_the_dp_kernels_compile_the_admitted_wait_bound():
     from pathlib import Path
 
     root = Path(dp.__file__).resolve().parent.parent / "sm103"
-    for rel in ("ep/push_a2a.cuh",):
+    for rel in ("ep/push_a2a.cuh", "attn_tp/sp_push.cuh"):
         src = (root / rel).read_text()
         assert f"kWaitTimeoutNs = {dp.WAIT_TIMEOUT_NS}ull;" in src, rel
         # every receive loop declares a WaitClock and ticks it
