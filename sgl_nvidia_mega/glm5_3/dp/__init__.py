@@ -413,9 +413,18 @@ def build_target(model, hf_config, ctx):
     if "dp.shared_gate_up_silu" in SLOTS:
         from sgl_nvidia_mega.glm5_3.dp import shared_mlp
 
-        shared = shared_mlp.build(model, moe_rows)
-        if rank0:
-            logger.info("NVIDIA megakernel: GLM-5.3 %s", shared.summary())
+        declined = shared_mlp.declined()
+        if declined is not None:
+            if rank0:
+                logger.warning(
+                    "NVIDIA megakernel: GLM-5.3 dp.shared_gate_up_silu declined, the "
+                    "shared expert runs SGLang's GEMM and activation: %s",
+                    declined,
+                )
+        else:
+            shared = shared_mlp.build(model, moe_rows)
+            if rank0:
+                logger.info("NVIDIA megakernel: GLM-5.3 %s", shared.summary())
     mask_padded_rows = "dp.router_mask_padded_rows" in SLOTS
     if mask_padded_rows:
         from sgl_nvidia_mega.glm5_3.dp import router

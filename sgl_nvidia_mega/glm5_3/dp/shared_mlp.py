@@ -92,9 +92,18 @@ SGLANG_MIRRORS = {
     "srt/layers/activation.py:SiluAndMul.forward_cuda": "6e7a35a12d39720a",
 }
 
-# FlashInfer versions whose bf16_gemm_sm100 picks as low_m_warp_splitk_tactic replays
-# and whose warp split-K GEMM the fused kernel reproduces
-VALIDATED_FLASHINFER = ("0.7.4",)
+# FlashInfer version -> how its bf16_gemm_sm100 looks up a pdl=True pick, which
+# low_m_warp_splitk_tactic replays: the tuning op (from 0.7.5 a pdl=True call tunes
+# under "bf16_gemm_pdl" unless "bf16_gemm" is a skipped op), and the arguments
+# _cute_dsl_bf16_runners passes the functools.cache'd warp split-K runner factory (the
+# replay must pass the same ones to get the same runner)
+PICK_LOOKUP = {
+    "0.7.4": ("bf16_gemm", (False,)),
+    "0.7.6": ("bf16_gemm_pdl", ()),
+}
+# FlashInfer versions whose picks the replay reproduces and whose warp split-K GEMM the
+# fused kernel reproduces; on another one the slot declines
+VALIDATED_FLASHINFER = tuple(PICK_LOOKUP)
 # PDL as SGLang's low-M mm_bf16 call launches the GEMM (pdl=True)
 PDL = True
 
@@ -107,6 +116,18 @@ def _flashinfer_version() -> str:
     return str(getattr(flashinfer, "__version__", "")).split("+")[0]
 
 
+def declined() -> Optional[str]:
+    """Why the slot runs SGLang's shared expert on this install (the same on every
+    rank), or None."""
+    version = _flashinfer_version()
+    if version not in PICK_LOOKUP:
+        return (
+            f"FlashInfer {version or '<unknown>'}: the warp split-K pick and kernel "
+            f"are validated on {', '.join(VALIDATED_FLASHINFER)}"
+        )
+    return None
+
+
 def refusal(moe) -> Optional[str]:
     """Why this MoE layer's shared expert cannot run the fused gate_up, or None."""
     from sglang.srt.layers.activation import SiluAndMul
@@ -117,12 +138,6 @@ def refusal(moe) -> Optional[str]:
         return (
             "SGLang's BF16 GEMM runs no autotuned low-M mm_bf16 here (the BF16 GEMM "
             "backend is not cutedsl, the GPU is SM107, or FlashInfer autotune is off)"
-        )
-    version = _flashinfer_version()
-    if version not in VALIDATED_FLASHINFER:
-        return (
-            f"FlashInfer {version or '<unknown>'}: the warp split-K pick and kernel "
-            f"are validated on {', '.join(VALIDATED_FLASHINFER)}"
         )
     mlp = moe.shared_experts
     if mlp is None or moe.num_fused_shared_experts:
@@ -268,17 +283,22 @@ def low_m_warp_splitk_tactic(
     workspace = gemm_base._get_stream_cache_buf(
         "mm_bf16_workspace", gemm_base.DEFAULT_WORKSPACE_SIZE, a.device
     )
+    op, runner_args = PICK_LOOKUP[_flashinfer_version()]
+    if "bf16_gemm" in _flashinfer_autotuner._effective_skip_ops:
+        op = "bf16_gemm"
     inputs = [a, b, None, True, out, workspace]
     runners = gemm_base._cute_dsl_bf16_runners(inputs)
     runner, tactic = _flashinfer_autotuner.choose_one(
-        "bf16_gemm", runners, gemm_base._BF16_GEMM_SM100_TUNING_CONFIG, inputs
+        op, runners, gemm_base._BF16_GEMM_SM100_TUNING_CONFIG, inputs
     )
     if isinstance(runner, gemm_base._CuteDSLBf16Runner) and not (
         runner.supports_inputs(inputs) and runner.is_tactic_compatible(inputs, tactic)
     ):
         runner, tactic = runners[0], -1
     major, minor = torch.cuda.get_device_capability(a.device)
-    warp = gemm_base._cute_dsl_warp_splitk_bf16_gemm_runner(major * 10 + minor, False)
+    warp = gemm_base._cute_dsl_warp_splitk_bf16_gemm_runner(
+        major * 10 + minor, *runner_args
+    )
     if runner is not warp:
         return None
     if tactic == -1:

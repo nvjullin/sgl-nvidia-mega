@@ -738,6 +738,7 @@ def test_the_build_compiles_the_shared_gate_up_at_the_moe_input_rows(
 
     built = []
     monkeypatch.attn_tp = attn_tp
+    monkeypatch.setattr(shared_mlp, "declined", lambda: None)
     monkeypatch.setattr(
         shared_mlp,
         "build",
@@ -753,6 +754,29 @@ def test_the_build_compiles_the_shared_gate_up_at_the_moe_input_rows(
     group = out.providers[6].mlp
     assert isinstance(group, moe.PushMoe) and group.shared_mlp is not None
     assert group.transport is None and group.router_rows is None
+
+
+def test_an_unvalidated_flashinfer_declines_the_shared_gate_up_and_says_why(
+    log, monkeypatch, caplog
+):
+    from sgl_nvidia_mega.glm5_3 import dp, runtime
+    from sgl_nvidia_mega.glm5_3.dp import shared_mlp
+
+    built = []
+    monkeypatch.attn_tp = 1
+    monkeypatch.setattr(shared_mlp, "declined", lambda: "FlashInfer 9.9: not validated")
+    monkeypatch.setattr(shared_mlp, "build", lambda model, r: built.append(r))
+    monkeypatch.setattr(runtime, "SLOTS", frozenset({"dp.shared_gate_up_silu"}))
+    with caplog.at_level("WARNING", logger=dp.logger.name):
+        out = dp.build_target(
+            SimpleNamespace(config=None),
+            None,
+            SimpleNamespace(widths=(6,), binding=None, tokens_per_request=6),
+        )
+    # the megakernel still builds; only the shared expert keeps SGLang's path
+    assert built == [] and not out.providers[6].serves()
+    assert "dp.shared_gate_up_silu declined" in caplog.text
+    assert "FlashInfer 9.9: not validated" in caplog.text
 
 
 @pytest.mark.parametrize("attn_tp, rows", [(1, [6, 12, 18]), (4, [1, 2, 3, 4, 5])])
