@@ -76,6 +76,12 @@ DP_SLOTS = (
     "dp.push_a2a",
     # the push dispatch quantizes the MoE input itself (dp.moe)
     "dp.push_fused_quant",
+    # the CuTe DSL MoE's finalize and the push combine as one kernel (dp.push_tail),
+    # which also adds the shared experts' output, and the dispatch writing the expert
+    # body's routing
+    "dp.push_fused_tail",
+    "dp.push_fused_shared_add",
+    "dp.push_fused_recv",
     "dp.router_tiny_gemm",
     # the router masks the CUDA graph's padded rows in its own launch (dp.router)
     "dp.router_mask_padded_rows",
@@ -100,6 +106,9 @@ SLOT_NEEDS = (
     ("draft_rowselect", "draft"),
     ("ll.attention.kv_norm_fold", "ll.attention"),
     ("dp.push_fused_quant", "dp.push_a2a"),
+    ("dp.push_fused_tail", "dp.push_a2a"),
+    ("dp.push_fused_shared_add", "dp.push_fused_tail"),
+    ("dp.push_fused_recv", "dp.push_fused_tail"),
 )
 
 

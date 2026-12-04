@@ -94,7 +94,7 @@ The slots (`runtime.DP_SLOTS`, all shipped):
 
 | Slot | Where | Kernel |
 | --- | --- | --- |
-| `dp.push_a2a`, `dp.push_fused_quant` | MoE layers | The expert-parallel NVFP4 dispatch and the combine as push kernels into a symmetric inbox on the EP group, the dispatch quantizing the MoE input |
+| `dp.push_a2a`, `dp.push_fused_quant`, `dp.push_fused_recv`, `dp.push_fused_tail`, `dp.push_fused_shared_add` | MoE layers | The expert-parallel NVFP4 dispatch and the combine as push kernels into a symmetric inbox on the EP group, the dispatch quantizing the MoE input and writing the expert body's routing, and the CuTe DSL MoE's finalize, the combine and the shared experts' add in one kernel |
 | `dp.router_tiny_gemm`, `dp.router_mask_padded_rows` | MoE layers, target and draft | The router GEMM on the tiny-GEMM kernel, and the router masking the graph's padded rows in its own launch |
 | `dp.tp1_proj_tgv` | attention TP 1 | The attention's o_proj and q_b BF16 GEMMs on SGLang's CuTe DSL TGV kernel at decode rows (SGLang's per-shape routing, so the draft's GEMMs of those shapes take it too) |
 
