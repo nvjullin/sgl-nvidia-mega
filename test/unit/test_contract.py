@@ -21,9 +21,10 @@ file may be absent, but all declared names must match when it is installed.
 The feature's tests must cover rejection when its extension is unavailable.
 The checks are static (AST and tokens): no package module is
 imported. Run them against every supported SGLang and nightly against main. The
-GLM-5.3 package reads SGLang's megakernel DSA binding view, and its draft spec
-SGLang's draft capture check marker, and the Kimi K3.1 DFlash runtime SGLang's DFlash
-binding; against an SGLang without them, those reads and pins are skipped, naming each.
+GLM-5.3 package reads SGLang's megakernel DSA binding view, its draft spec
+SGLang's draft capture check marker and its draft step SGLang's draft argmax exchange,
+and the Kimi K3.1 DFlash runtime SGLang's DFlash binding; against an SGLang without
+them, those reads and pins are skipped, naming each.
 The MiniMax-M3.1 package needs SGLang support newer than the oldest supported SGLang;
 against an SGLang without it its reads and pins are skipped, naming each file.
 """
@@ -151,6 +152,9 @@ def test_sglang_provides_what_the_plugin_reads(path):
         if files == _files(DRAFT_CHECK) and not _has_draft_check():
             skipped = [n for n in names if n in DRAFT_CHECK_NAMES]
             reason = NO_DRAFT_CHECK
+        if pattern in DRAFT_ARGMAX_READS and not _has_draft_argmax():
+            skipped = [n for n in names if n in DRAFT_ARGMAX_READS[pattern]]
+            reason = NO_DRAFT_ARGMAX
         if skipped:
             unchecked.append(f"{reason}: {_id(path)} reads {sorted(skipped)}")
             names = [n for n in names if n not in skipped]
@@ -238,6 +242,25 @@ DRAFT_CHECK, DRAFT_CHECK_NAMES = (
     ("EAGLE_DRAFT_CAPTURE_CHECK",),
 )
 NO_DRAFT_CHECK = "this SGLang's EAGLE draft graph runners run no draft capture check"
+# SGLang's draft argmax exchange (SGLANG_SPEC_DRAFT_ARGMAX_EXCHANGE) and draft top-1
+# sink (SGLANG_SPEC_DRAFT_TOPK1_SINK), sgl-project/sglang#53566: the GLM-5.3 draft step
+# writes them only when the draft LM-head processor has the marker, so an SGLang
+# without it skips these reads, naming each.
+DRAFT_ARGMAX = "srt/layers/logits_processor.py"
+DRAFT_ARGMAX_READS = {
+    DRAFT_ARGMAX: ("_draft_argmax_requested", "next_token_argmax_partials"),
+    "srt/runtime_context.py": ('"draft_topk1_sink"',),
+    "kernels/ops/speculative/topk1.py": (
+        "DraftTopk1Sink",
+        "topk_p",
+        "topk_index",
+        "positions",
+        "draft_tokens",
+        "column",
+        "filled",
+    ),
+}
+NO_DRAFT_ARGMAX = "this SGLang has no draft argmax exchange (_draft_argmax_requested)"
 
 
 # The Kimi K3.1 megakernel reads SGLang's K3.1 host bindings (sgl-project/sglang#48414);
@@ -268,6 +291,11 @@ def _has_m31_host() -> bool:
 
 def _has_draft_check() -> bool:
     return DRAFT_CHECK_NAMES[0] in _provided(_files(DRAFT_CHECK)[0])
+
+
+def _has_draft_argmax() -> bool:
+    marker = DRAFT_ARGMAX_READS[DRAFT_ARGMAX][0]
+    return marker in frozenset().union(*map(_provided, _files(DRAFT_ARGMAX)))
 
 
 def _has_dsa_view() -> bool:
