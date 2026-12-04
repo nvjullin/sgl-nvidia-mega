@@ -549,10 +549,15 @@ def test_the_group_decides_per_mode_rows_and_variant(sglang_state, monkeypatch):
 @pytest.fixture
 def kernels(monkeypatch, sglang_state):
     """uk_qpack / kmla / the top-k discard build, recorded."""
+    from sgl_nvidia_mega.glm5_3 import dp
     from sgl_nvidia_mega.glm5_3.dp import kmla, uk_qpack
     from sgl_nvidia_mega.glm5_3.sm103.attention import topk_v2_discard
 
-    rec = SimpleNamespace(uk_why=[], kmla_why=[], calls=[])
+    rec = SimpleNamespace(uk_why=[], kmla_why=[], calls=[], lacks=set())
+    # the installed SGLang's binding, as the test sets it (default: complete)
+    monkeypatch.setattr(
+        dp, "binding_lacks", lambda members: [m for m in members if m in rec.lacks]
+    )
     monkeypatch.setattr(uk_qpack, "setup_reasons", lambda **kw: rec.uk_why)
     monkeypatch.setattr(
         uk_qpack,
@@ -636,6 +641,19 @@ def test_the_build_serves_the_draft_rows(kernels):
         build(_nextn(), {"dp.push_a2a"}, decode_rows=[4], extend_rows=[16], rank0=True)
         is None
     )
+
+
+def test_uk_qpack_declines_on_an_sglang_without_the_kv_write_binding(kernels, caplog):
+    from sgl_nvidia_mega.glm5_3.dp import KV_WRITE
+
+    kernels.lacks = set(KV_WRITE)
+    slots = {"dp.attn_tp_uk_qpack", "dp.attn_tp_kmla"}
+    with caplog.at_level("INFO", logger=draft_attention.logger.name):
+        group = draft_attention.build_draft_attention(
+            _nextn(), slots, decode_rows=[4], extend_rows=[16], rank0=True
+        )
+    assert group.steps.uk is None and group.steps.kmla is not None
+    assert "draft dp.attn_tp_uk_qpack not applied: WriteView" in caplog.text
 
 
 def test_the_stock_copy_runs_the_draft_attention_at_attention_tp(monkeypatch):

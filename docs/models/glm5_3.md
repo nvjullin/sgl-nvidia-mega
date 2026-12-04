@@ -110,7 +110,11 @@ Each kernel serves the row counts it was built for and hands the others to its g
 stock body, and each slot logs at startup what it serves or why not.
 `dp.shared_gate_up_silu` reproduces FlashInfer's warp split-K GEMM and replays its
 tactic pick, both validated on FlashInfer 0.7.4 and 0.7.6; with another FlashInfer the
-slot declines and the shared expert runs SGLang's GEMM and activation. Numerics: the
+slot declines and the shared expert runs SGLang's GEMM and activation. `dp.tp1_proj_tgv`
+and `dp.attn_tp_qkv_a_gather` move weights at build through SGLang's
+`MegakernelBinding.relayout_weights`, and `dp.attn_tp_uk_qpack` writes the KV rows
+where SGLang's `ForwardView.write` and `DsaView.kv_store_layout` place them; on an
+SGLang without these binding members those slots decline, naming each. Numerics: the
 push collectives, the router, uk_qpack's tcgen05 path, the early-trigger norm and the
 draft top-1 are bit for bit SGLang's; the fused reduce-scatter + norm may differ from
 SGLang's normed output in the last bit (its residual is bitwise); uk_qpack's Triton

@@ -108,6 +108,24 @@ def test_the_toolchain_and_binding_are_checked(isa, monkeypatch):
     ]
 
 
+def test_a_slot_names_the_binding_members_this_sglang_lacks(monkeypatch):
+    """dp.RELAYOUT / dp.KV_WRITE come from SGLang's megakernel DP-attention binding; on
+    an SGLang without them the slots that read them decline, naming each."""
+    mod = ModuleType("sglang.srt.kernel_plugins.nvidia.binding")
+    mod.MegakernelBinding = type("MegakernelBinding", (), {})
+    mod.DsaView = type("DsaView", (), {"kv_store_layout": property(lambda self: None)})
+    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    assert dp.binding_lacks(dp.RELAYOUT) == [
+        "SGLang's megakernel binding has no MegakernelBinding.relayout_weights"
+    ]
+    assert dp.binding_lacks(dp.KV_WRITE) == [
+        "SGLang's megakernel binding has no WriteView"
+    ]
+    mod.MegakernelBinding.relayout_weights = lambda self, specs: []
+    mod.WriteView = type("WriteView", (), {})
+    assert dp.binding_lacks(dp.RELAYOUT + dp.KV_WRITE) == []
+
+
 @pytest.mark.parametrize(
     "slots, why",
     [
@@ -206,8 +224,7 @@ def _build(monkeypatch, widths=(4, 8)):
 
     monkeypatch.setattr(runtime, "SLOTS", frozenset())
     _parallel(monkeypatch, attn_dp_enabled=True)
-    binding = SimpleNamespace(dp_view=lambda fb: "dp" if fb.dp else None)
-    ctx = SimpleNamespace(widths=widths, binding=binding, tokens_per_request=widths[0])
+    ctx = SimpleNamespace(widths=widths, binding=None, tokens_per_request=widths[0])
     return spec._build(SimpleNamespace(capture_aux_hidden_states=False), None, ctx)
 
 
@@ -238,8 +255,8 @@ class _Mode:
         return self.idle
 
 
-def _batch(verify=True, dp=True, tbo=False):
-    return SimpleNamespace(forward_mode=_Mode(verify), dp=dp, can_run_tbo=tbo)
+def _batch(verify=True, tbo=False):
+    return SimpleNamespace(forward_mode=_Mode(verify), can_run_tbo=tbo)
 
 
 @pytest.fixture
@@ -268,7 +285,6 @@ def _ids(rows):
     [
         (5, _batch(), None),  # not a built width
         (4, _batch(verify=False), None),  # not a target verify
-        (4, _batch(dp=False), None),  # no DP-attention facts
         (4, _batch(tbo=True), None),  # two-batch overlap
         (4, _batch(), "embeds"),  # input embeddings
     ],

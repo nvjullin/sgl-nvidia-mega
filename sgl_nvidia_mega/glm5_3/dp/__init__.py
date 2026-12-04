@@ -31,7 +31,15 @@ SGLANG_READS = {
         "get_exec",
     ),
     "srt/model_executor/cuda_graph_config.py": ("decode", "bs", "max_bs"),
-    "srt/kernel_plugins/nvidia/binding.py": ("device_isa",),
+    "srt/kernel_plugins/nvidia/binding.py": (
+        "device_isa",
+        # binding_lacks: RELAYOUT and KV_WRITE
+        "MegakernelBinding",
+        "relayout_weights",
+        "WriteView",
+        "DsaView",
+        "kv_store_layout",
+    ),
     # BuildContext
     "kernels/plugin_kernels/nvidia/spec.py": (
         "widths",
@@ -163,7 +171,8 @@ def config_reasons(cfg, hf_config) -> list[str]:
     from sgl_nvidia_mega.glm5_3.dp import tp1_proj
     from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
-    if "dp.tp1_proj_tgv" in SLOTS:
+    # a slot that declines on this SGLang (build_target logs why) refuses nothing
+    if "dp.tp1_proj_tgv" in SLOTS and not binding_lacks(RELAYOUT):
         reasons += tp1_proj.config_reasons(cfg)
     mode = getattr(cfg, "disaggregation_mode", None) or "null"
     if mode not in ("null", "decode"):
@@ -227,6 +236,30 @@ def captured_widths(widths, tokens_per_request: int) -> tuple:
     return tuple(w for w in widths if w in captured)
 
 
+# SGLang's megakernel binding members that DP slots read beyond the DSA view: the
+# build's weight relayout (dp.tp1_proj, dp.qkv_a), and the forward's KV write slots and
+# KV row layout (dp.uk_qpack). On an SGLang without them, those slots decline (logged).
+RELAYOUT = ("MegakernelBinding.relayout_weights",)
+KV_WRITE = ("WriteView", "DsaView.kv_store_layout")
+
+
+def binding_lacks(members) -> list[str]:
+    """Why this SGLang's megakernel binding cannot serve a slot that reads ``members``
+    (``Owner.member``, or a name of the binding module), empty when it can; the same on
+    every rank."""
+    import importlib
+
+    binding = importlib.import_module("sglang.srt.kernel_plugins.nvidia.binding")
+    missing = []
+    for member in members:
+        owner, _, name = member.rpartition(".")
+        if not hasattr(getattr(binding, owner, None) if owner else binding, name):
+            missing.append(member)
+    if missing:
+        return [f"SGLang's megakernel binding has no {', '.join(missing)}"]
+    return []
+
+
 def is_dp_attention(cfg=None) -> bool:
     """Whether the server runs DP attention: from the server arguments when given (at
     argument resolution), else from SGLang's parallel state (at load and build)."""
@@ -257,7 +290,11 @@ def _attention_tp(model, ctx, widths, rank0):
     world = parallel.attn_tp_size
     gather = qkv_a.GATHER_SLOT in SLOTS
     if gather:
-        why = qkv_a.setup_reasons(parallel, model.config) + qkv_a.layer_reasons(model)
+        why = (
+            qkv_a.setup_reasons(parallel, model.config)
+            + qkv_a.layer_reasons(model)
+            + binding_lacks(RELAYOUT)
+        )
         if why:
             gather = False
             if rank0:
@@ -380,7 +417,7 @@ def build_target(model, hf_config, ctx):
     widths = captured_widths(ctx.widths, ctx.tokens_per_request)
     if "dp.tp1_proj_tgv" in SLOTS:
         # every rank decides alike: attention TP and the BF16 backend are global
-        why = tp1_proj.build_reason()
+        why = tp1_proj.build_reason() or "; ".join(binding_lacks(RELAYOUT)) or None
         if why is None:
             done = tp1_proj.build(model, ctx.binding)
             if rank0:
@@ -470,7 +507,7 @@ def build_target(model, hf_config, ctx):
     if attention is not None:
         groups["attention"] = attention
     providers = {w: DpProviders(**groups) for w in widths}
-    built = DpVerify(model, providers, widths=widths, binding=ctx.binding)
+    built = DpVerify(model, providers, widths=widths)
     if rank0:
         logger.info("NVIDIA megakernel: GLM-5.3 %s", built.summary())
     return built

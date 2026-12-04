@@ -408,6 +408,7 @@ def build_attention(model, slots, widths, *, rank0: bool, qkv=None, collectives=
         return None
     from sglang.srt.runtime_context import get_parallel
 
+    from sgl_nvidia_mega.glm5_3.dp import KV_WRITE, binding_lacks
     from sgl_nvidia_mega.glm5_3.dp import kmla as kmla_mod
     from sgl_nvidia_mega.glm5_3.dp import uk_qpack
 
@@ -423,7 +424,7 @@ def build_attention(model, slots, widths, *, rank0: bool, qkv=None, collectives=
             w_kc=attn.w_kc,
             cos_sin_cache=attn.rotary_emb.cos_sin_cache,
             is_neox=attn.rotary_emb.is_neox_style,
-        )
+        ) + binding_lacks(KV_WRITE)
         if why:
             _log(rank0, "dp.attn_tp_uk_qpack not applied: %s", "; ".join(why))
         else:

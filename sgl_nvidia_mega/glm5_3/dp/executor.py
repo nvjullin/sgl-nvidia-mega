@@ -58,7 +58,6 @@ SGLANG_READS = {
         "plan",
         "forward",
     ),
-    "srt/kernel_plugins/nvidia/binding.py": ("dp_view",),
     "srt/model_executor/forward_batch_info.py": ("forward_mode", "can_run_tbo"),
     "srt/model_executor/forward_mode.py|srt/model_executor/forward_batch_info.py": (
         "is_target_verify",
@@ -336,13 +335,11 @@ class DpVerify:
     graph_variants = None
     speculative_runtime_hooks = None
 
-    def __init__(self, lm, providers: dict, *, widths, binding=None) -> None:
+    def __init__(self, lm, providers: dict, *, widths) -> None:
         self.lm = lm
         # width -> DpProviders
         self.providers = providers
         self.widths = tuple(sorted(widths))
-        # SGLang's MegakernelBinding (BuildContext.binding)
-        self.binding = binding
 
     def summary(self) -> str:
         served = [w for w in self.widths if self.providers[w].serves()]
@@ -382,8 +379,6 @@ class DpVerify:
             and pp_proxy_tensors is None
             and not getattr(forward_batch, "can_run_tbo", False)
             and not getattr(self.lm, "capture_aux_hidden_states", False)
-            and self.binding is not None
-            and self.binding.dp_view(forward_batch) is not None
         )
 
     def forward(

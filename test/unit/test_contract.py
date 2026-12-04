@@ -158,6 +158,13 @@ def test_sglang_provides_what_the_plugin_reads(path):
         if skipped:
             unchecked.append(f"{reason}: {_id(path)} reads {sorted(skipped)}")
             names = [n for n in names if n not in skipped]
+        if pattern in DP_BINDING_FILES and not _has_dp_binding():
+            skipped = [n for n in names if n.split("(", 1)[0] in DP_BINDING_NAMES]
+            if skipped:
+                unchecked.append(
+                    f"{NO_DP_BINDING}: {_id(path)} reads {sorted(skipped)}"
+                )
+                names = [n for n in names if n not in skipped]
         missing += [
             f"{pattern}: {n}"
             for n in names
@@ -261,6 +268,31 @@ DRAFT_ARGMAX_READS = {
     ),
 }
 NO_DRAFT_ARGMAX = "this SGLang has no draft argmax exchange (_draft_argmax_requested)"
+# SGLang's megakernel DP-attention binding: the build's weight relayout
+# (MegakernelBinding.relayout_weights, spec.WeightRelayout), the forward's KV write
+# slots (ForwardView.write) and the KV row layout (DsaView.kv_store_layout). The
+# GLM-5.3 DP-attention slots that read them decline on an SGLang without them
+# (glm5_3.dp.binding_lacks), so their reads are skipped here, naming each.
+DP_BINDING_FILES = (BINDING, "kernels/plugin_kernels/nvidia/spec.py")
+DP_BINDING_NAMES = frozenset(
+    {
+        "relayout_weights",
+        "WeightRelayout",
+        "params",
+        "row_pad",
+        "WriteView",
+        "write",
+        "out_cache_loc",
+        "physical",
+        "kv_store_layout",
+        "raw_fp8",
+        "row_bytes",
+        "nope_width",
+        "rope_width",
+        "rope_offset",
+    }
+)
+NO_DP_BINDING = "this SGLang has no megakernel DP-attention binding (relayout_weights)"
 
 
 # The Kimi K3.1 megakernel reads SGLang's K3.1 host bindings (sgl-project/sglang#48414);
@@ -296,6 +328,10 @@ def _has_draft_check() -> bool:
 def _has_draft_argmax() -> bool:
     marker = DRAFT_ARGMAX_READS[DRAFT_ARGMAX][0]
     return marker in frozenset().union(*map(_provided, _files(DRAFT_ARGMAX)))
+
+
+def _has_dp_binding() -> bool:
+    return "relayout_weights" in _provided(_files(BINDING)[0])
 
 
 def _has_dsa_view() -> bool:
@@ -382,8 +418,6 @@ def test_every_binding_callable_the_plugin_reads_is_tolerated():
         "request_window",
         "write_slots",
         "forward_view",
-        # the running forward's DP-attention facts, for plan()
-        "dp_view",
         "engram_history",
         "engram_host_table",
         # the DSA backend's view: its layout and state, and the pool's MLA facts
@@ -406,6 +440,7 @@ def test_every_binding_callable_the_plugin_reads_is_tolerated():
         "index_page_size",
         # the running forward's KV write slots (WriteView) and the pool row's byte
         # layout (DsaView.kv_store_layout: KvStoreLayoutView), both plain data
+        "WriteView",
         "write",
         "out_cache_loc",
         "physical",
@@ -422,8 +457,6 @@ def test_every_binding_callable_the_plugin_reads_is_tolerated():
         "scale_offset",
         "scale_ue8m0",
         "raw_fp8",
-        "local_num_q_heads",
-        "num_q_heads",
         # the Kimi K3.1 binding's hybrid pool, DSA indexer and cache views
         "hybrid",
         "indexer",
