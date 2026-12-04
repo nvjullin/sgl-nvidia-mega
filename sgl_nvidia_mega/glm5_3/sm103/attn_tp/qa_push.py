@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Derived from Xin Li's GLM-5.3 qkv_a all-gather push kernel.
 # Adapted from flashinfer-ai/flashinfer v0.7.4 (commit 77039051b0be),
-# flashinfer/gemm/kernels/dense_bf16_gemm_warp_splitk.py (Apache-2.0).
+# flashinfer/gemm/kernels/dense_bf16_gemm_warp_splitk.py (Apache-2.0); the stage
+# release, loader exit and PDL store ordering as in v0.7.6 (commit 8c21ca5e42d2).
 """BF16 warp split-K GEMM whose epilogue multicast-stores its rows into the
 attention-TP all-gather push slots.
 
@@ -28,9 +29,9 @@ the plain loader is here). Changes:
   and multicast-stores it pack by pack; there is no local output store.
 
 Numerics: changes the arithmetic on purpose against the stock path (SGLang's BF16 GEMM
-dispatch, then the all-gather). The pushed values are bit for bit those of FlashInfer
-0.7.4's warp split-K GEMM (``run_warp_splitk_dense``) at the tactic ``push_tactic``
-names, a tactic SGLang's dispatch need not pick at these rows.
+dispatch, then the all-gather). The pushed values are bit for bit those of the warp
+split-K GEMM of FlashInfer 0.7.4 and 0.7.6 (``run_warp_splitk_dense``) at the tactic
+``push_tactic`` names, a tactic SGLang's dispatch need not pick at these rows.
 
 ``build`` compiles the kernel (M dynamic, one per (N, K, tactic)) for the row counts it
 serves; ``gemm_all_gather_push`` launches a built one and raises for rows that were not
@@ -66,6 +67,7 @@ from sgl_nvidia_mega.glm5_3.sm103.ep.warp_splitk import (
     _a_fragment_offset,
     _b_pair_offset,
     _cp_async_16_with_policy,
+    _cp_async_wait_all,
     _l2_policy_evict_first,
     _ldmatrix_x4,
     _make_smem_layout,
@@ -375,7 +377,10 @@ class _AllGatherPushWarpSplitKKernel:
             if lane_idx < self.stages:
                 cute.arch.mbarrier_init(bar_full + lane_idx, self.load_threads)
                 if const_expr(reuse_stages):
-                    cute.arch.mbarrier_init(bar_empty + lane_idx, _COMPUTE_WARPS)
+                    # every compute lane releases the stage it read (the K loop)
+                    cute.arch.mbarrier_init(
+                        bar_empty + lane_idx, _COMPUTE_WARPS * cute.arch.WARP_SIZE
+                    )
         cute.arch.mbarrier_init_fence()
         cute.arch.barrier()
 
@@ -402,6 +407,7 @@ class _AllGatherPushWarpSplitKKernel:
                 prims.cp_async_mbarrier_arrive((bar_full + stage).llvm_ptr, noinc=True)
                 if stage == self.stages - 1:
                     empty_phase = empty_phase ^ 1
+            _cp_async_wait_all()
         elif warp_idx < self.compute_warp_base:
             if const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_wait()
@@ -440,6 +446,8 @@ class _AllGatherPushWarpSplitKKernel:
                     empty_phase = empty_phase ^ 1
             if const_expr(self.use_pdl):
                 cute.arch.griddepcontrol_launch_dependents()
+            # after the trigger, so the dependent launch is not held behind the copies
+            _cp_async_wait_all()
         else:
             mma_tid = tidx - self.compute_warp_base * cute.arch.WARP_SIZE
             compute_warp = warp_idx - self.compute_warp_base
@@ -530,8 +538,11 @@ class _AllGatherPushWarpSplitKKernel:
                                     )
                                 )
                 if const_expr(reuse_stages):
-                    with cute.arch.elect_one():
-                        cute.arch.mbarrier_arrive(bar_empty + stage)
+                    # Every lane arrives (count 4 x 32): an mbarrier orders only the
+                    # arriving thread's own accesses, so each lane's ldmatrix reads of
+                    # this stage must precede its own release for the loaders' next
+                    # cp.async into the stage to follow all of them.
+                    cute.arch.mbarrier_arrive(bar_empty + stage)
                 if stage == self.stages - 1:
                     full_phase = full_phase ^ 1
             for value in cutlass.range_constexpr(values_per_lane):
@@ -573,6 +584,11 @@ class _AllGatherPushWarpSplitKKernel:
             tile_packs = self.output_tile // 8
             n_packs = self.token_tile * tile_packs
             _bar_sync(2, phase_bar_count)
+            if const_expr(self.use_pdl):
+                # Orders this warp's pushes after the prerequisite grids directly, as
+                # the plain warp split-K GEMM's stores; named barrier 2 already follows
+                # the B loaders' wait, so this returns at once.
+                cute.arch.griddepcontrol_wait()
             phase = phase_slot[0]
             staging = partials.iterator.toint()
             # every lane's partials reads are done before the staging overwrites them
