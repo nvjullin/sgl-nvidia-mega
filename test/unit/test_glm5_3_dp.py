@@ -117,6 +117,19 @@ def test_the_toolchain_and_binding_are_checked(isa, monkeypatch):
     ]
 
 
+def test_a_slot_names_the_binding_members_this_sglang_lacks(monkeypatch):
+    """dp.RELAYOUT comes from SGLang's megakernel DP-attention binding; on an SGLang
+    without it the slots that read it decline, naming each."""
+    mod = ModuleType("sglang.srt.kernel_plugins.nvidia.binding")
+    mod.MegakernelBinding = type("MegakernelBinding", (), {})
+    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    assert dp.binding_lacks(dp.RELAYOUT) == [
+        "SGLang's megakernel binding has no MegakernelBinding.relayout_weights"
+    ]
+    mod.MegakernelBinding.relayout_weights = lambda self, specs: []
+    assert dp.binding_lacks(dp.RELAYOUT) == []
+
+
 @pytest.mark.parametrize(
     "slots, why",
     [

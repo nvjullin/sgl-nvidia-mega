@@ -96,13 +96,16 @@ The slots (`runtime.DP_SLOTS`, all shipped):
 | --- | --- | --- |
 | `dp.push_a2a` | MoE layers | The expert-parallel NVFP4 dispatch and the combine as push kernels into a symmetric inbox on the EP group |
 | `dp.router_tiny_gemm`, `dp.router_mask_padded_rows` | MoE layers, target and draft | The router GEMM on the tiny-GEMM kernel, and the router masking the graph's padded rows in its own launch |
+| `dp.tp1_proj_tgv` | attention TP 1 | The attention's o_proj and q_b BF16 GEMMs on SGLang's CuTe DSL TGV kernel at decode rows (SGLang's per-shape routing, so the draft's GEMMs of those shapes take it too) |
 
 Each kernel serves the row counts it was built for and hands the others to its group's
-stock body, and each slot logs at startup what it serves or why not. Numerics: the
-push all-to-all's combine sums each row's expert outputs in fp32 in rank order, where
-FlashInfer's combine sums them in top-k order; the router GEMM on the tiny-GEMM kernel
-changes the router logits in the last bits, and the padded-row mask is bit for bit
-SGLang's. With
+stock body, and each slot logs at startup what it serves or why not.
+`dp.tp1_proj_tgv` moves weights at build through SGLang's
+`MegakernelBinding.relayout_weights`; on an SGLang without it the slot declines.
+Numerics: the push all-to-all's combine sums each row's expert outputs in fp32 in rank
+order, where FlashInfer's combine sums them in top-k order; the router GEMM on the
+tiny-GEMM kernel changes the router logits in the last bits, and the padded-row mask is
+bit for bit SGLang's; the TGV projections change the arithmetic. With
 `SGLANG_NVIDIA_MEGAKERNEL_SLOTS=draft` (no DP slot) every step runs the stock bodies,
 which the test-only parity switch (`SGLANG_NVIDIA_MEGAKERNEL_PARITY=1`) compares with
 SGLang's forward on the graph runners' warm-up steps.

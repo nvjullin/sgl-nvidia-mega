@@ -154,6 +154,13 @@ def test_sglang_provides_what_the_plugin_reads(path):
         if skipped:
             unchecked.append(f"{reason}: {_id(path)} reads {sorted(skipped)}")
             names = [n for n in names if n not in skipped]
+        if any(files == _files(f) for f in DP_BINDING_FILES) and not _has_dp_binding():
+            skipped = [n for n in names if n.split("(", 1)[0] in DP_BINDING_NAMES]
+            if skipped:
+                unchecked.append(
+                    f"{NO_DP_BINDING}: {_id(path)} reads {sorted(skipped)}"
+                )
+                names = [n for n in names if n not in skipped]
         missing += [
             f"{pattern}: {n}"
             for n in names
@@ -238,6 +245,23 @@ DRAFT_CHECK, DRAFT_CHECK_NAMES = (
     ("EAGLE_DRAFT_CAPTURE_CHECK",),
 )
 NO_DRAFT_CHECK = "this SGLang's EAGLE draft graph runners run no draft capture check"
+# SGLang's megakernel DP-attention binding: the build's weight relayout
+# (MegakernelBinding.relayout_weights, spec.WeightRelayout). The GLM-5.3 DP-attention
+# slots that read it decline on an SGLang without it (glm5_3.dp.binding_lacks), so
+# their reads are skipped here, naming each.
+DP_BINDING_FILES = (
+    BINDING,
+    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py",
+)
+DP_BINDING_NAMES = frozenset(
+    {
+        "relayout_weights",
+        "WeightRelayout",
+        "params",
+        "row_pad",
+    }
+)
+NO_DP_BINDING = "this SGLang has no megakernel DP-attention binding (relayout_weights)"
 
 
 # The Kimi K3.1 megakernel reads SGLang's K3.1 host bindings (sgl-project/sglang#48414);
@@ -264,6 +288,10 @@ NO_M31_HOST = "this SGLang predates the MiniMax-M3.1 support the megakernel is b
 def _has_m31_host() -> bool:
     pattern, name = M31_HOST
     return name in frozenset().union(*map(_provided, _files(pattern)))
+
+
+def _has_dp_binding() -> bool:
+    return "relayout_weights" in _provided(_files(BINDING)[0])
 
 
 def _has_draft_check() -> bool:
@@ -379,9 +407,10 @@ def test_every_binding_callable_the_plugin_reads_is_tolerated():
         "indexer",
         "caches",
     }
-    # Startup agreement is a host preparation API, not a borrowed runtime-view
-    # callable to replace with data. Keep its exact signature covered separately.
-    preparation = {"megakernel_agree"}
+    # Startup agreement and the build's weight relayout are host preparation APIs,
+    # not borrowed runtime-view callables to replace with data. Keep the agreement's
+    # exact signature covered separately.
+    preparation = {"megakernel_agree", "relayout_weights"}
     for path in READERS:
         names = {
             n.split("(", 1)[0]
