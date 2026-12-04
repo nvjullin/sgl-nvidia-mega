@@ -42,11 +42,17 @@ def _cfg(tp, dp_size, ep=None, **over):
 
 @pytest.fixture
 def isa(monkeypatch):
-    """SGLang's device_isa, set per test (GB300 by default)."""
+    """SGLang's device_isa, set per test (GB300 by default); the toolchain and binding
+    checks pass (their own tests are spec's), and the shipped slot list."""
+    from sgl_nvidia_mega.glm5_3 import runtime
+
     mod = ModuleType("sglang.srt.kernel_plugins.nvidia.binding")
     mod.device_isa = lambda: isa.value
     isa.value = "sm_103"
     monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    monkeypatch.setattr(spec, "toolchain_reasons", lambda: [])
+    monkeypatch.setattr(spec, "binding_reasons", lambda: [])
+    monkeypatch.setattr(runtime, "SLOTS", frozenset(runtime.SHIPPED_SLOTS))
     return isa
 
 
@@ -86,6 +92,34 @@ def test_each_refusal_is_named(isa, cfg, why):
     reasons = dp.config_reasons(cfg, None)
     assert any(why in r for r in reasons), reasons
     assert all(r.startswith("glm5_3/dp: ") for r in reasons)
+
+
+def test_the_toolchain_and_binding_are_checked(isa, monkeypatch):
+    monkeypatch.setattr(spec, "toolchain_reasons", lambda: ["needs CuTe DSL"])
+    monkeypatch.setattr(spec, "binding_reasons", lambda: ["binding lacks X"])
+    assert dp.config_reasons(_cfg(8, 8), None) == [
+        "glm5_3/dp: needs CuTe DSL",
+        "glm5_3/dp: binding lacks X",
+    ]
+
+
+@pytest.mark.parametrize(
+    "slots, why",
+    [
+        ({"dp.typo"}, "unknown slot 'dp.typo'"),
+    ],
+)
+def test_the_slot_list_is_checked_under_dp_attention(isa, monkeypatch, slots, why):
+    from sgl_nvidia_mega.glm5_3 import runtime
+
+    monkeypatch.setattr(runtime, "SLOTS", frozenset(slots))
+    for reasons in (
+        dp.config_reasons(_cfg(8, 4), None),
+        spec._config_disable_reasons(_cfg(8, 4), None),
+    ):
+        assert any(why in r and r.startswith(runtime.SLOTS_ENV) for r in reasons), (
+            reasons
+        )
 
 
 def test_only_gb300_is_served(isa):

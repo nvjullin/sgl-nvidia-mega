@@ -108,7 +108,12 @@ def config_reasons(cfg, hf_config) -> list[str]:
     """Every reason the DP-attention setup cannot be served, at argument resolution."""
     from sglang.srt.kernel_plugins.nvidia.binding import device_isa
 
-    from sgl_nvidia_mega.glm5_3.spec import pinned_reasons
+    from sgl_nvidia_mega.glm5_3 import runtime
+    from sgl_nvidia_mega.glm5_3.spec import (
+        binding_reasons,
+        pinned_reasons,
+        toolchain_reasons,
+    )
 
     reasons = []
     isa = device_isa()
@@ -124,13 +129,15 @@ def config_reasons(cfg, hf_config) -> list[str]:
     if ep != tp:
         reasons.append(f"EP size {ep}: the MoE spans the TP group (EP = TP = {tp})")
     reasons += pinned_reasons(cfg, SERVER_ARGS, ENV)
+    reasons += toolchain_reasons() + binding_reasons()
     mode = getattr(cfg, "disaggregation_mode", None) or "null"
     if mode not in ("null", "decode"):
         reasons.append(
             f"PD disaggregation ({mode} role): served in the decode role only; launch "
             f"the {mode} role without --enable-nvidia-megakernel"
         )
-    return [f"glm5_3/dp: {r}" for r in reasons]
+    # the slot names and their needs (runtime.SLOT_NEEDS), prefixed with SLOTS_ENV
+    return [f"glm5_3/dp: {r}" for r in reasons] + runtime.slot_reasons()
 
 
 def model_reasons(model) -> list[str]:
