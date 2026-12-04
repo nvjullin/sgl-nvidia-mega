@@ -156,6 +156,15 @@ def test_the_early_input_norm_runs_only_when_listed(monkeypatch):
     assert runtime.slot_reasons() == []
 
 
+def test_the_indexer_split_runs_only_when_listed(monkeypatch):
+    from sgl_nvidia_mega.glm5_3 import runtime
+
+    slot = "dp.attn_tp_indexer_split"
+    assert slot not in runtime.SHIPPED_SLOTS and slot in runtime.OPT_IN_SLOTS
+    monkeypatch.setattr(runtime, "SLOTS", frozenset({slot}))
+    assert runtime.slot_reasons() == []
+
+
 def test_a_slot_is_listed_only_when_the_slot_list_names_it(monkeypatch):
     from sgl_nvidia_mega.glm5_3 import runtime
 

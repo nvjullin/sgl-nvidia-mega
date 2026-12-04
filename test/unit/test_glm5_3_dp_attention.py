@@ -223,6 +223,75 @@ def test_uk_qpack_ships_at_16_heads_per_rank_and_above_runs_only_when_listed(
         )
 
 
+def _indexer_step(view_split):
+    md = SimpleNamespace(name="md")
+    dsa = SimpleNamespace(indexer_metadata=lambda layer_id, fb: md)
+    return SimpleNamespace(
+        forward_batch="fb", view=SimpleNamespace(dsa=dsa), split_view=view_split
+    ), md
+
+
+@pytest.fixture
+def capture(monkeypatch):
+    mod = ModuleType("sglang.srt.state_capturer.indexer_topk")
+    mod.maybe_capture_indexer_topk = lambda layer_id, t: ("captured", t)
+    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+
+
+def test_the_split_takes_the_indexer_top_k(capture, monkeypatch):
+    calls = []
+    indexer = SimpleNamespace(
+        _get_topk_paged=lambda fb, lid, q, w, md: calls.append(("local", md)) or "t"
+    )
+    attn = SimpleNamespace(layer_id=5, indexer=indexer)
+    index_q = SimpleNamespace(q_fp8="q", weights="w")
+
+    class Split:
+        def topk(self, view, ix, fb, lid, q, w, md, *, local_topk):
+            calls.append(("split", view, md))
+            return local_topk(fb, lid, q, w, "local_md")
+
+    steps = attention.G2Steps(split=Split())
+    step, md = _indexer_step("sv")
+    assert steps.indexer(attn, index_q, None, step) == ("captured", "t")
+    assert calls == [("split", "sv", md), ("local", "local_md")]
+    # no split view (an unserved width), or a skip-top-k layer (no index_q): stock
+    monkeypatch.setattr(AttentionStep, "indexer", lambda self, *a: "stock")
+    step, md = _indexer_step(None)
+    assert steps.indexer(attn, index_q, None, step) == "stock"
+    assert steps.indexer(attn, None, "prev", _indexer_step("sv")[0]) == "stock"
+
+
+def test_the_split_plans_at_the_step_start_and_joins_at_its_end():
+    calls = []
+
+    class Split:
+        def serves(self, rows):
+            return rows == 8
+
+        def plan(self, rows, metadata, dsa):
+            calls.append(("plan", rows, metadata, dsa))
+            return "sv"
+
+        def wait(self, view):
+            calls.append(("wait", view))
+
+    group = attention.TpAttention("model", split=Split())
+    assert not group.is_stock
+    step = _step(8)
+    step.view = SimpleNamespace(metadata="meta", dsa="dsa")
+    group.begin(step)
+    assert step.split_view == "sv"
+    group.end(step)
+    assert step.split_view is None
+    assert calls == [("plan", 8, "meta", "dsa"), ("wait", "sv")]
+    calls.clear()
+    other = _step(6)
+    group.begin(other)  # an unserved width: no plan
+    group.end(other)
+    assert calls == [("wait", None)]
+
+
 @pytest.mark.parametrize(
     "case, want",
     [
