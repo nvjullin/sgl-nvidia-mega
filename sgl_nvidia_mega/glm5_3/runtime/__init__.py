@@ -104,6 +104,13 @@ SHIPPED_SLOTS += DP_SLOTS
 # FlashInfer's small-batch routing kernel and loses on stock FlashInfer 0.7.2 (+1.2%
 # decode step at 5 rows, TP4 EAGLE 4/1/5).
 OPT_IN_SLOTS = ("ll.moe.alt_stream_priority",)
+# The DP-attention step's opt-in slots, at attention TP > 1: the qkv_a projection of the
+# layer's slice of the rows gathered after the GEMM with the indexer's key / gate
+# (dp.qkv_a; its weights move into one storage per layer at build) and the GEMM pushing
+# its rows into the gather. Measured faster across nodes only, with the acceptance
+# length still to be checked, so they run only when listed in SLOTS_ENV.
+DP_OPT_IN_SLOTS = ("dp.attn_tp_qkv_a_gather", "dp.attn_tp_qkv_a_push")
+OPT_IN_SLOTS += DP_OPT_IN_SLOTS
 # the draft's slots, which build with the draft spec
 DRAFT_SLOTS = frozenset({"draft", "draft_rowselect"})
 # A test and bisect override, not a setting: the slots to run in place of
@@ -121,6 +128,8 @@ SLOT_NEEDS = (
     ("dp.push_fused_shared_add", "dp.push_fused_tail"),
     ("dp.push_fused_recv", "dp.push_fused_tail"),
     ("dp.attn_tp_fused_rs_norm", "dp.attn_tp_push"),
+    ("dp.attn_tp_qkv_a_push", "dp.attn_tp_qkv_a_gather"),
+    ("dp.attn_tp_qkv_a_push", "dp.attn_tp_push"),
 )
 
 

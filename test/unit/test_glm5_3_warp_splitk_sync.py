@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Synchronization of the copy of FlashInfer's cp.async warp split-K GEMM in
-sm103/ep/warp_splitk.py (the fused shared gate_up + SiLU-mul), checked in its generated
-PTX.
+"""Synchronization of the two copies of FlashInfer's cp.async warp split-K GEMM:
+sm103/ep/warp_splitk.py (the fused shared gate_up + SiLU-mul) and sm103/attn_tp/qa_push.py
+(the qkv_a GEMM that pushes into the all-gather slots), checked in their generated PTX.
 
 These are memory-model orderings: the kernels return the same results with or without
-them, so a replay test cannot tell them apart. The test compiles the kernel on the host
+them, so a replay test cannot tell them apart. The test compiles each kernel on the host
 for sm_103a (no GPU needed) and reads the PTX. It skips without nvidia-cutlass-dsl.
 """
 
@@ -65,7 +65,32 @@ def gate_up_ptx(tmp_path_factory):
     return ptx, kernel.load_threads, "st.global"
 
 
-@pytest.fixture(params=["gate_up"])
+@pytest.fixture(scope="module")
+def qa_push_ptx(tmp_path_factory):
+    """The qkv_a push kernel as qa_push builds it (dynamic M, PDL)."""
+    cutlass, cute, _, _, make_fake_tensor = _cute()
+    from sgl_nvidia_mega.glm5_3.sm103.attn_tp.qa_push import (
+        WarpSplitKTactic,
+        _AllGatherPushWarpSplitKKernel,
+    )
+
+    n = 2784
+    tactic = WarpSplitKTactic(32, 8, 256, 11, 2)
+    bf16 = cutlass.BFloat16
+    args = (
+        make_fake_tensor(bf16, (n, _K), (_K, 1), assumed_align=32),
+        make_fake_tensor(bf16, (cute.sym_int32(), _K), (_K, 1), assumed_align=32),
+        cutlass.Int64(0),
+        cutlass.Int64(0),
+        cutlass.Int64(0),
+        cutlass.Int64(0),
+    )
+    kernel = _AllGatherPushWarpSplitKKernel(tactic, True)
+    ptx = _compile_ptx(kernel, args, tmp_path_factory, "qa_push")
+    return ptx, kernel.load_threads, "multimem.st"
+
+
+@pytest.fixture(params=["gate_up", "qa_push"])
 def built(request):
     return request.getfixturevalue(f"{request.param}_ptx")
 

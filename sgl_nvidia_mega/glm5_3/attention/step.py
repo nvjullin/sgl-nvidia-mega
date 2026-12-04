@@ -237,6 +237,11 @@ class StepContext:
     # A deferred input norm (slot dnorm): (layer id, block sums [rows, 8] fp32); read
     # and cleared by that layer's attention.
     dnorm: Any = None
+    # DP attention at attention TP > 1: the attention input is this rank's slice of the
+    # rows (the projection is gathered after the qkv_a GEMM), and the q_a / kv_a norm
+    # outputs when the gather already wrote them (per layer, set by qkv_a)
+    input_on_slices: bool = False
+    pre_normed: Any = None
 
 
 @dataclass
