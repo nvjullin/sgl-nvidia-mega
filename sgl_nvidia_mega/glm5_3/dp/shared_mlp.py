@@ -79,7 +79,11 @@ SGLANG_MIRRORS = {
     "srt/models/deepseek_v2.py:DeepseekV2MoE._forward_shared_experts": (
         "40898dc45a54d40e"
     ),
-    "srt/models/deepseek_v2.py:DeepseekV2MLP.forward": "030f55184eefacf8",
+    "srt/models/deepseek_v2.py:DeepseekV2MLP.forward": (
+        "030f55184eefacf8",
+        # SGLang main: a SAIL-only fused FP8 down projection
+        "f78fae9bf615f5cc",
+    ),
     # the gate_up call: forward runs apply, which on CUDA runs the BF16 dispatch, whose
     # first branch is the low-M autotuned mm_bf16 (the tactic lookup copies its take)
     "srt/layers/linear.py:ColumnParallelLinear.forward": "7538aefbf1cabf51",

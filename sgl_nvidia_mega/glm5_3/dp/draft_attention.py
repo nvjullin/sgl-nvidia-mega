@@ -156,16 +156,39 @@ SGLANG_MIRRORS = {
     # no live-row narrowing of a DRAFT_EXTEND_V2 batch before the backend
     "srt/layers/attention/graph_utils.py:padded_extend_real_tokens": "cab3d0542cb3031b",
     # the lengths and route each draft mode hands the TRT-LLM sparse MLA (draft_seq_lens)
-    "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend.forward_decode": "57de1662b8b623f2",
-    "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend.forward_extend": "7560c15d7ae0fea5",
+    "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend.forward_decode": (
+        "57de1662b8b623f2",
+        # SGLang main: a ROCm-only asm_q8 argument; the TRT-LLM route is unchanged
+        "43117a356fe7395e",
+    ),
+    "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend.forward_extend": (
+        "7560c15d7ae0fea5",
+        # SGLang main: a ROCm-only asm_q8 argument and the decode-context-parallel
+        # gathered prefill (DCP is handed back); the TRT-LLM route is unchanged
+        "fe2d89455c7135fe",
+    ),
     # is_prefill (draft extend) changes only the in-place attention output (same
     # values) and allows the eager row plan, which draft_step_reasons hands back
-    "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend._forward_trtllm": "daf33ae84bd4b6d1",
+    "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend._forward_trtllm": (
+        "daf33ae84bd4b6d1",
+        # SGLang main, without the eager DP-padded row plan and the in-place output
+        # above: the captured draft steps take the same branches
+        "55b7e463512ba3cd",
+    ),
     "srt/layers/attention/dsa_backend.py:_plan_live_rows": "558f39087260e381",
     # DECODE and DRAFT_EXTEND_V2 take the fused projection and _get_topk_paged, as verify
-    "srt/layers/attention/dsa/dsa_indexer.py:Indexer.forward_cuda": "c66ceb7c2d877a5f",
+    "srt/layers/attention/dsa/dsa_indexer.py:Indexer.forward_cuda": (
+        "c66ceb7c2d877a5f",
+        # SGLang main: the eager-idle test and the fused head-gate scale gain non-CUDA
+        # forms; on CUDA the same branches
+        "4c7b80c1cccbcb50",
+    ),
     # DECODE skips the logits only in a dense capture variant (draft_step_reasons)
-    "srt/layers/attention/dsa/dsa_indexer.py:Indexer._should_skip_logits_computation": "6aa364a226461612",
+    "srt/layers/attention/dsa/dsa_indexer.py:Indexer._should_skip_logits_computation": (
+        "6aa364a226461612",
+        # SGLang main renames a local
+        "19151bfc187e1642",
+    ),
 }
 
 # The step modes (Step.mode) the draft's attention serves

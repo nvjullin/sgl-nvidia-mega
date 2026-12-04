@@ -133,11 +133,32 @@ SGLANG_MIRRORS = {
     # biased_grouped_topk_gpu's ungrouped sigmoid branch and _post_process_topk_ids'
     # CUDA branch without shared slots or a remap table
     "srt/layers/moe/topk.py:TopK.forward_cuda": "4c8227d5045b0b26",
-    "srt/layers/moe/topk.py:select_experts": "9eeb5197ca4fb254",
-    "srt/layers/moe/topk.py:biased_grouped_topk_gpu": "837aa6d29e1747cb",
-    "srt/layers/moe/topk.py:_post_process_topk_ids": "c9554e36bd6a44d0",
+    "srt/layers/moe/topk.py:select_experts": (
+        "9eeb5197ca4fb254",
+        # SGLang main: the padding rows of a MAX_LEN DP gather (dp_real_rows) route to
+        # no expert; only a non-speculative decode with a TP MoE gather has them, so
+        # here they are None and the branches are the same
+        "86570fb76544b272",
+    ),
+    "srt/layers/moe/topk.py:biased_grouped_topk_gpu": (
+        "837aa6d29e1747cb",
+        # SGLang main: the DP-gather padding rows (None here, see select_experts)
+        "852cb33a23f34246",
+    ),
+    "srt/layers/moe/topk.py:_post_process_topk_ids": (
+        "c9554e36bd6a44d0",
+        # SGLang main: the DP-gather padding rows (None here), SAIL's int64 ids and the
+        # LP solver moved into a helper (remap tables are refused); the CUDA branch
+        # without them is the same
+        "4eeb68f0390d48fa",
+    ),
     # the separate mask the copy skips, the identity without it
-    "srt/layers/moe/topk.py:_biased_grouped_topk_postprocess": "4c1c8a26dbfd16c3",
+    "srt/layers/moe/topk.py:_biased_grouped_topk_postprocess": (
+        "4c1c8a26dbfd16c3",
+        # SGLang main: compiled unless batch-invariant (deterministic inference is
+        # refused), and SAIL's int64 cast
+        "37ddacdff0816151",
+    ),
     # refusal: the remap table resolve_routing_inputs gives the layer
     "srt/layers/moe/topk.py:resolve_routing_inputs": "a202d46371bd22fe",
     # a BYPASSED top-k is materialized as to_standard does, which the FlashInfer
@@ -152,10 +173,16 @@ SGLANG_MIRRORS = {
     "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE.forward": "8f8872b5ee64da79",
     "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE.forward_impl": "0842f421bde04eed",
     "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE._dispatch_with_pre_quant": (
-        "dcdefc28cf643081"
+        "dcdefc28cf643081",
+        # SGLang main: a ROCm MXFP8 gathered scale
+        "066065864dbe2a0b",
     ),
     # the count picks the same kernel and changes only the padded rows
-    "kernels/ops/moe/moe_fused_gate.py:moe_fused_gate": "fed44b18f1bede68",
+    "kernels/ops/moe/moe_fused_gate.py:moe_fused_gate": (
+        "fed44b18f1bede68",
+        # SGLang main: the DP-gather padding rows (None here, see select_experts)
+        "203df12ce84b6cba",
+    ),
     # a TopK call runs forward_cuda unless a backend is forced or torch.compile pinned
     # another forward (route then hands the call back)
     "kernels/fused_op.py:BaseFusedOp.forward": "96ca2953bfe4c858",
