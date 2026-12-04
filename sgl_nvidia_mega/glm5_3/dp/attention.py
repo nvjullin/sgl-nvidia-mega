@@ -19,7 +19,14 @@ from __future__ import annotations
 import logging
 from typing import Optional, Sequence
 
-from sgl_nvidia_mega.glm5_3.attention.step import AttentionStep, StepContext
+import torch
+
+from sgl_nvidia_mega.glm5_3.attention.step import (
+    AttentionStep,
+    StepContext,
+    pad_topk_indices,
+    pad_trtllm_sparse_page_table,
+)
 from sgl_nvidia_mega.glm5_3.dp.executor import LayerContext
 
 logger = logging.getLogger(__name__)
@@ -35,19 +42,37 @@ SGLANG_READS = {
         "w_kc",
         "rotary_emb",
         "num_local_heads",
+        "kv_lora_rank",
+        "qk_rope_head_dim",
+        "indexer",
         "model",
         "layers",
         "start_layer",
         "end_layer",
     ),
-    "srt/layers/radix_attention.py": ("layer_id",),
+    "srt/layers/radix_attention.py": (
+        "layer_id",
+        "tp_q_head_num",
+        "head_dim",
+        "scaling",
+        "k_scale_float",
+    ),
     "srt/layers/rotary_embedding/base.py": ("cos_sin_cache", "is_neox_style"),
+    "srt/kernel_plugins/nvidia/binding.py": (
+        "dsa",
+        "kv_pool",
+        "get_key_buffer",
+        "metadata",
+        "physical_page_size",
+        "kv_cache_dim",
+    ),
     "srt/model_executor/forward_batch_info.py": (
         "forward_mode",
         "positions",
         "input_ids",
     ),
-    "srt/runtime_context.py": ("get_parallel", "tp_rank"),
+    "srt/runtime_context.py": ("get_parallel", "tp_rank", '"attn_dcp_size"'),
+    "srt/layers/attention/dsa/dsa_indexer.py": ("index_topk",),
 }
 
 # The SGLang function bodies this module copies, by the digest of their code
@@ -127,13 +152,17 @@ class G2Steps(AttentionStep):
 
     - ``uk``: uk_qpack (``dp.uk_qpack.UkQpack``; slot ``dp.attn_tp_uk_qpack``) in
       place of ``q_absorb`` + ``rope_cache``: the W_UK absorb, RoPE, FP8 query and the
-      KV-cache write in one kernel, bit for bit the steps it replaces.
+      KV-cache write in one kernel, bit for bit the steps it replaces;
+    - ``kmla``: kmla (``dp.kmla.KmlaSparseMLA``; slot ``dp.attn_tp_kmla``) in place of
+      the TRT-LLM sparse MLA (changes the arithmetic: softmax over 8 or 4 KV splits).
     """
 
-    def __init__(self, *, uk=None, layer_ids: Sequence[int] = ()) -> None:
+    def __init__(self, *, uk=None, kmla=None, layer_ids: Sequence[int] = ()) -> None:
         self.uk = uk
+        self.kmla = kmla
         self.layer_ids = tuple(layer_ids)
         self._uk_rows: dict = {}
+        self._kmla_checked = False
 
     def _uk_serves(self, step: StepContext, rows: int) -> bool:
         if self.uk is None:
@@ -169,16 +198,49 @@ class G2Steps(AttentionStep):
             loc=loc,
         )
 
+    def sparse_mla(self, attn, q_fp8, topk_indices, step: StepContext):
+        rows = q_fp8.shape[0]
+        if self.kmla is None or not self.kmla.serves(rows):
+            return super().sparse_mla(attn, q_fp8, topk_indices, step)
+        view = step.view
+        dsa = view.dsa
+        if not self._kmla_checked:
+            # the backend's layout, fixed for the server's life (raises: the DP spec's
+            # pinned arguments admit no other)
+            self.kmla.check_view(dsa)
+            self._kmla_checked = True
+        layer = attn.attn_mqa
+        # the operands of the TRT-LLM call it replaces (AttentionStep.sparse_mla)
+        k_cache = view.kv_pool.get_key_buffer(layer.layer_id)
+        kv_cache = k_cache.view(-1, dsa.physical_page_size, dsa.kv_cache_dim)
+        q_all = q_fp8.view(-1, layer.tp_q_head_num, layer.head_dim)
+        if topk_indices is not None:
+            topk_indices = pad_topk_indices(topk_indices, rows)
+        page_table_1, _ = pad_trtllm_sparse_page_table(topk_indices)
+        k_scale = (
+            layer.k_scale_float
+            if getattr(layer, "k_scale_float", None) is not None
+            else 1.0
+        )
+        seq_lens = self.sparse_mla_seq_lens(view.metadata, step, rows)
+        out = self.kmla.forward(
+            q_all, kv_cache, page_table_1, seq_lens, 1.0 * k_scale * layer.scaling
+        )
+        return out.view(-1, attn.num_local_heads, attn.kv_lora_rank)
+
 
 def build_attention(model, slots, widths, *, rank0: bool):
     """The ``attention`` group of a target verify step served by ``hops.TpHops``:
     ``TpAttention`` on ``G2Steps`` with the kernels of the requested slots that the
     setup takes (each built before the KV cache is sized; one that cannot serve is
     logged, not applied), or None (SGLang's attention module) with none of them."""
-    if "dp.attn_tp_uk_qpack" not in slots:
+    if not {"dp.attn_tp_uk_qpack", "dp.attn_tp_kmla"} & set(slots):
         return None
+    from sglang.srt.runtime_context import get_parallel
+
     from sgl_nvidia_mega.glm5_3 import runtime
     from sgl_nvidia_mega.glm5_3.dp import KV_WRITE, binding_lacks, uk_qpack
+    from sgl_nvidia_mega.glm5_3.dp import kmla as kmla_mod
 
     mm = model.model
     layers = [mm.layers[i] for i in range(mm.start_layer, mm.end_layer)]
@@ -186,7 +248,7 @@ def build_attention(model, slots, widths, *, rank0: bool):
     layer_ids = [layer.self_attn.attn_mqa.layer_id for layer in layers]
     # the attention runs on a DP group's rows (the step's width)
     rows = sorted(set(widths))
-    uk = None
+    uk = kmla = None
     if "dp.attn_tp_uk_qpack" in slots:
         why = uk_qpack.setup_reasons(
             w_kc=attn.w_kc,
@@ -208,9 +270,29 @@ def build_attention(model, slots, widths, *, rank0: bool):
                 rows=rows,
             )
             _log(rank0, "dp.attn_tp_uk_qpack: %s", uk.summary())
-    if uk is None:
+    if "dp.attn_tp_kmla" in slots:
+        device = attn.w_kc.device
+        why = kmla_mod.setup_reasons(
+            capability=torch.cuda.get_device_capability(device),
+            heads=attn.num_local_heads,
+            top_k=attn.indexer.index_topk if attn.indexer is not None else 0,
+            kv_lora_rank=attn.kv_lora_rank,
+            qk_rope_head_dim=attn.qk_rope_head_dim,
+            dcp_size=get_parallel().attn_dcp_size,
+            modes=("target_verify",),
+            k_scales={
+                i: getattr(layer.self_attn.attn_mqa, "k_scale_float", None)
+                for i, layer in zip(layer_ids, layers)
+            },
+        )
+        if why:
+            _log(rank0, "dp.attn_tp_kmla not applied: %s", "; ".join(why))
+        else:
+            kmla = kmla_mod.build(device=device, heads=attn.num_local_heads, rows=rows)
+            _log(rank0, "dp.attn_tp_kmla: %s", kmla.summary())
+    if uk is None and kmla is None:
         return None
-    return TpAttention(model, G2Steps(uk=uk, layer_ids=layer_ids))
+    return TpAttention(model, G2Steps(uk=uk, kmla=kmla, layer_ids=layer_ids))
 
 
 def _log(rank0: bool, msg: str, *args) -> None:

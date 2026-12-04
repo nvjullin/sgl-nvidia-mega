@@ -94,8 +94,9 @@ DP_SLOTS = (
     "dp.attn_tp_push",
     "dp.attn_tp_fused_rs_norm",
     # at attention TP > 1 (dp.attention.TpAttention): uk_qpack (W_UK absorb, RoPE, FP8
-    # query and KV write in one kernel)
+    # query and KV write in one kernel) and kmla (sparse MLA over 8 or 4 KV splits)
     "dp.attn_tp_uk_qpack",
+    "dp.attn_tp_kmla",
 )
 SHIPPED_SLOTS += DP_SLOTS
 # Slots that run only when listed in SLOTS_ENV. ll.moe.alt_stream_priority: the TP4
