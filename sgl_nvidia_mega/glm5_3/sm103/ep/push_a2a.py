@@ -4,7 +4,7 @@
 
 Decode-sized batches only: every rank sends a header for each of ``rows_per_src`` rows (the per-call row
 capacity, equal on every rank) to every rank, and the routed rows to the ranks holding their experts.
-Coverage: CUDA SM90+, EP world 2-32, top-8, BF16 combine, NVFP4 (E2M1 + linear E4M3 scales) dispatch,
+Coverage: GB300 (SM103), EP world 2-32, top-8, BF16 combine, NVFP4 (E2M1 + linear E4M3 scales) dispatch,
 hidden a multiple of 256. Protocol and invariants: ``push_a2a.cuh`` next to this file.
 
 The caller owns the inboxes: one symmetric allocation per rank holding the dispatch inbox

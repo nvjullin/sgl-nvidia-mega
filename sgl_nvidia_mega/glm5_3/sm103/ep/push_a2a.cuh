@@ -1318,49 +1318,6 @@ struct MoeA2APushKernel {
     return p;
   }
 
-  /// BF16: x [n, H] bf16 -> x_out [W*M, H] bf16; the rest as `dispatch`.
-  static void dispatch_bf16(
-      TensorView x,
-      TensorView ids,
-      TensorView weights,
-      TensorView x_out,
-      TensorView ids_out,
-      TensorView weights_out,
-      TensorView peers,
-      TensorView counter,
-      int64_t rank,
-      int64_t rows_per_src,
-      int64_t m_cap,
-      int64_t experts_per_rank,
-      int64_t num_blocks) {
-    using namespace host;
-    auto n = SymbolicSize{"num_tokens"};
-    auto rows = SymbolicSize{"world_rows"};
-    auto device = SymbolicDevice{};
-    device.set_options<kDLGPU>();
-    TensorMatcher({n, kHidden}).with_dtype<bf16_t>().with_device(device).verify(x);
-    TensorMatcher({rows, kHidden}).with_dtype<bf16_t>().with_device(device).verify(x_out);
-    launch_dispatch<false>(
-        n,
-        rows,
-        device,
-        x,
-        nullptr,
-        ids,
-        weights,
-        x_out,
-        nullptr,
-        ids_out,
-        weights_out,
-        peers,
-        counter,
-        rank,
-        rows_per_src,
-        m_cap,
-        experts_per_rank,
-        num_blocks);
-  }
-
   template <bool kFp4, bool kQuantIn = false, bool kEarlyPayload = false, bool kRoute = false>
   static void launch_dispatch(
       host::SymbolicSize& n,
