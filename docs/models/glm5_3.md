@@ -87,8 +87,8 @@ unset); EAGLE (or NEXTN) with `--speculative-eagle-topk 1`; decode CUDA graphs; 
 none of deterministic inference, two-batch or single-batch overlap, the DP LM head,
 multi-layer EAGLE, adaptive speculation, redundant experts or an expert-distribution
 recorder. A setup it does not serve stops at startup, naming each reason. At attention
-TP > 1 SGLang itself needs `SGLANG_ENABLE_FLASHINFER_A2A_ATTN_TP=1` to admit the
-FlashInfer all-to-all.
+TP > 1 SGLang itself must admit the FlashInfer all-to-all with attention TP inside DP
+attention, which SGLang before that change refuses at startup.
 
 The slots (`runtime.DP_SLOTS`, all shipped):
 
