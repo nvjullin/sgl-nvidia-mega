@@ -7,12 +7,15 @@
 - the branch admits TP 4 to 32 in DP groups of any attention TP size, with EP = TP,
   the one-sided NVLink all-to-all and the CuTe DSL MoE runner, on GB300, in the
   decode role of a PD deployment or without PD, and names every refusal;
-- the TP branches refuse expert parallelism, which the spec now lists as a feature;
+- the TP branches refuse expert parallelism, which the spec lists as a feature for
+  the DP branch;
 - the built target (``dp.executor.DpVerify``) runs every captured verify width the
   copy reproduces (stock groups where no kernel family serves), runs the stock copy
   eagerly only for the graph runner's warm-up steps under the parity switch, and its
   stock step calls SGLang's modules in ``DeepseekV2DecoderLayer.forward``'s order;
-- the NextN draft covers no step under DP attention.
+- the NextN draft (``dp.draft.DpDraft``) covers every captured draft-decode and
+  draft-extend step except a KV-only extend, and runs SGLang's NextN forward in its
+  order.
 """
 
 import sys

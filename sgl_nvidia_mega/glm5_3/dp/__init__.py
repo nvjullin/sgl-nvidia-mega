@@ -66,7 +66,6 @@ ISA = "sm_103"
 # steps of a kernel run its stock body). DEP8 / DEP16 decode at 32 requests a rank and 6
 # tokens a request verifies 192 rows a step.
 MAX_ROWS = 1024
-# tp_size (= ep_size) -> the attention TP sizes served at it
 # TP sizes served (the push all-to-all serves EP 2-32; EP = TP)
 TP_SIZES = frozenset({4, 8, 16, 32})
 
