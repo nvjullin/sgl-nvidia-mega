@@ -13,6 +13,7 @@
   on every width only for the requested slots.
 """
 
+import logging
 import sys
 from contextlib import contextmanager
 from types import ModuleType, SimpleNamespace
@@ -684,24 +685,52 @@ def test_only_the_scale_in_topk_form_folds(log):
     assert folds == [None] and log[-1] == "scale_add(routed, shared_out, 2.5)"
 
 
+_TAIL_SLOTS = {
+    "dp.push_a2a",
+    "dp.push_fused_tail",
+    "dp.push_fused_shared_add",
+    "dp.push_fused_recv",
+}
+
+
 @pytest.mark.parametrize(
-    "slots, checks, flags",
+    "slots, reasons, checks, flags, declined",
     [
+        (_TAIL_SLOTS, {}, ["hookable", "route_hookable"], (True, True, True), None),
         (
-            {
-                "dp.push_a2a",
-                "dp.push_fused_tail",
-                "dp.push_fused_shared_add",
-                "dp.push_fused_recv",
-            },
-            ["hookable", "route_hookable"],
-            (True, True, True),
+            {"dp.push_a2a", "dp.push_fused_tail"},
+            {},
+            ["hookable"],
+            (True, False, False),
+            None,
         ),
-        ({"dp.push_a2a", "dp.push_fused_tail"}, ["hookable"], (True, False, False)),
-        ({"dp.push_fused_tail", "dp.push_fused_recv"}, [], (False, False, False)),
+        (
+            {"dp.push_fused_tail", "dp.push_fused_recv"},
+            {},
+            [],
+            (False, False, False),
+            None,
+        ),
+        # a FlashInfer without the hook points: the slots decline, logged
+        (
+            _TAIL_SLOTS,
+            {"hookable": "no finalize hook"},
+            ["hookable"],
+            (False, False, False),
+            "dp.push_fused_tail not applied: no finalize hook",
+        ),
+        (
+            _TAIL_SLOTS,
+            {"route_hookable": "no moe_sort hook"},
+            ["hookable", "route_hookable"],
+            (True, True, False),
+            "dp.push_fused_recv not applied: no moe_sort hook",
+        ),
     ],
 )
-def test_the_build_checks_the_tail_hooks(log, monkeypatch, slots, checks, flags):
+def test_the_build_checks_the_tail_hooks(
+    log, monkeypatch, caplog, slots, reasons, checks, flags, declined
+):
     from sgl_nvidia_mega.glm5_3 import dp, runtime
     from sgl_nvidia_mega.glm5_3.dp import push_tail
 
@@ -716,21 +745,28 @@ def test_the_build_checks_the_tail_hooks(log, monkeypatch, slots, checks, flags)
         monkeypatch, "sgl_nvidia_mega.glm5_3.dp.transport", PushA2ATransport=Transport
     )
     ran = []
-    monkeypatch.setattr(push_tail, "check_hookable", lambda: ran.append("hookable"))
-    monkeypatch.setattr(
-        push_tail, "check_route_hookable", lambda: ran.append("route_hookable")
-    )
+
+    def check(name):
+        return lambda: ran.append(name) or reasons.get(name)
+
+    monkeypatch.setattr(push_tail, "hook_reason", check("hookable"))
+    monkeypatch.setattr(push_tail, "route_hook_reason", check("route_hookable"))
     monkeypatch.setattr(runtime, "SLOTS", frozenset(slots))
     config = SimpleNamespace(
         hidden_size=6144, n_routed_experts=256, num_experts_per_tok=8
     )
-    built = dp.build_target(
-        SimpleNamespace(config=config),
-        None,
-        SimpleNamespace(widths=(6,), binding=None, tokens_per_request=6),
-    )
+    with caplog.at_level(logging.WARNING, logger=dp.__name__):
+        built = dp.build_target(
+            SimpleNamespace(config=config),
+            None,
+            SimpleNamespace(widths=(6,), binding=None, tokens_per_request=6),
+        )
     group = built.providers[6].mlp
     assert ran == checks
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert warnings == (
+        [] if declined is None else [f"NVIDIA megakernel: GLM-5.3 {declined}"]
+    )
     got = (
         (group.fused_tail, group.shared_add, group.fused_recv)
         if isinstance(group, moe.PushMoe)

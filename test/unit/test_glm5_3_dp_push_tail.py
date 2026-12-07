@@ -15,7 +15,7 @@ keyword through its module, moe_unpermute imported per call):
 - the routed dispatch's routing stands in for moe_sort only in the call it was written
   for; moe_sort calls record their tile per receive-row count;
 - the push dispatch is routed only at a learned tile;
-- the hookability checks refuse a FlashInfer without the hook points, naming why.
+- the hookability checks name what a FlashInfer without the hook points lacks.
 """
 
 import importlib
@@ -32,10 +32,10 @@ from sgl_nvidia_mega.glm5_3.dp.push_tail import (
     PushRoute,
     PushTail,
     SharedFold,
-    check_hookable,
-    check_route_hookable,
     fused_push_tail,
+    hook_reason,
     push_dispatch,
+    route_hook_reason,
 )
 
 _FINALIZE = """
@@ -585,8 +585,8 @@ def test_the_engaged_lines_are_logged_once_on_rank_0(fi, caplog):
 
 def test_a_flashinfer_with_the_hook_points_is_hookable(fi):
     fi()
-    check_hookable()
-    check_route_hookable()
+    assert hook_reason() is None
+    assert route_hook_reason() is None
 
 
 @pytest.mark.parametrize(
@@ -594,28 +594,26 @@ def test_a_flashinfer_with_the_hook_points_is_hookable(fi):
     [
         (
             dict(core=_CORE_BOUND_FINALIZE),
-            check_hookable,
+            hook_reason,
             "does not run 'from .blackwell.moe_finalize import moe_unpermute' per call",
         ),
         (
             dict(finalize=_FINALIZE_WIDER),
-            check_hookable,
+            hook_reason,
             "the push tail replaces one taking",
         ),
         (
             dict(core=_CORE_FOREIGN_SORT),
-            check_route_hookable,
+            route_hook_reason,
             "does not call its module's moe_sort",
         ),
     ],
 )
-def test_a_flashinfer_without_a_hook_point_is_refused(fi, files, check, reason):
+def test_a_flashinfer_without_a_hook_point_names_why(fi, files, check, reason):
     fi(**files)
-    with pytest.raises(RuntimeError, match=reason):
-        check()
+    assert reason in check()
 
 
-def test_a_missing_flashinfer_is_refused(fi, monkeypatch):
+def test_a_missing_flashinfer_names_why(fi, monkeypatch):
     monkeypatch.setitem(sys.modules, "flashinfer", None)
-    with pytest.raises(RuntimeError, match="does not import here"):
-        check_hookable()
+    assert "does not import here" in hook_reason()

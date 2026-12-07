@@ -3,10 +3,11 @@
 """Fused MoE tail of FlashInfer's CuTe DSL MoE on the push all-to-all.
 
 On the push transport the CuTe DSL MoE's deterministic finalize (``moe_unpermute``) writes every one of the
-``world * rows_per_src`` receive rows, most of them not routed here, and the push combine then sends the
-routed ones back. Inside ``fused_push_tail``, one kernel (``PushA2ATransport.finalize_combine``) finalizes
-only the routed rows, straight into their sources' combine inboxes, and receives this rank's rows: the push
-combine's output bit for bit, with one pass and one kernel fewer. The caller then skips its push combine.
+``world * rows_per_src`` receive rows to memory, routed here or not (the unrouted share grows with the EP
+size), and the push combine then reads them back and sends the routed ones to their sources. Inside
+``fused_push_tail``, one kernel (``PushA2ATransport.finalize_combine``) finalizes only the routed rows, straight
+into their sources' combine inboxes, and receives this rank's rows: the push combine's output bit for bit,
+with one pass over memory and one kernel fewer. The caller then skips its push combine.
 
 - Shared add: with a ``SharedFold``, the same kernel adds the shared experts' output in place, bit for bit
   what ``shared.add_(routed)`` computes. A shared output computed on another stream joins the MoE's stream
@@ -19,6 +20,19 @@ combine's output bit for bit, with one pass and one kernel fewer. The caller the
 
 FlashInfer AutoTuner trials (``AutoTuner.get().is_tuning_mode``) keep FlashInfer's own ``moe_sort`` and
 finalize: tuning runs the expert body many times after one dispatch, and only one combine may follow it.
+
+What the tail kernel assumes of its neighbours:
+
+- PDL: it reads the routing (row map, scales) before its PDL wait. That holds because it is launched right
+  after GEMM2, which triggers its dependents only after its own wait, when the routing that ``moe_sort`` or
+  the routed dispatch wrote before GEMM1 is complete.
+- Residency: it runs one CTA per SM, and each CTA's receive waits (under the transport's fail-stop
+  deadline) for rows that CTAs on the peer ranks send. So every CTA must become resident while the others
+  wait, which holds while the kernels that may share the SMs with it (GEMM2 draining under PDL, an unfolded
+  shared-expert stream) finish without waiting for it.
+
+A FlashInfer whose CuTe DSL MoE lacks the hook points (``hook_reason``, ``route_hook_reason``) does not take
+the tail: the build logs why and the push combine runs as its own kernel.
 """
 
 from __future__ import annotations
@@ -45,8 +59,8 @@ SGLANG_READS = {
     ),
 }
 
-# The FlashInfer internals this module hooks (check_hookable and check_route_hookable refuse a FlashInfer
-# without them): flashinfer.fused_moe.cute_dsl.fused_moe._moe_core_impl imports
+# The FlashInfer internals this module hooks (hook_reason and route_hook_reason name what a FlashInfer
+# lacks): flashinfer.fused_moe.cute_dsl.fused_moe._moe_core_impl imports
 # flashinfer.fused_moe.cute_dsl.blackwell.moe_finalize.moe_unpermute on every call and calls its module's
 # moe_sort by keyword; fused_push_tail replaces those two module attributes while its block runs.
 _CORE = "flashinfer.fused_moe.cute_dsl.fused_moe._moe_core_impl"
@@ -124,39 +138,39 @@ class TailResult:
     routed: bool = False
 
 
-def check_hookable() -> None:
-    """Raise RuntimeError naming the reason when this FlashInfer's CuTe DSL MoE does not look its
-    ``moe_unpermute`` up per call, with the parameters the tail takes."""
+def hook_reason() -> Optional[str]:
+    """Why this FlashInfer's CuTe DSL MoE cannot take the tail (it does not look its ``moe_unpermute`` up per
+    call, with the parameters the tail takes), or None."""
     try:
         from flashinfer.autotuner import AutoTuner  # noqa: F401
         from flashinfer.fused_moe.cute_dsl import fused_moe
         from flashinfer.fused_moe.cute_dsl.blackwell import moe_finalize
     except ImportError as e:
-        raise RuntimeError(
-            f"the push tail hooks FlashInfer's CuTe DSL MoE, which does not import here: {e}"
-        ) from e
+        return f"the push tail hooks FlashInfer's CuTe DSL MoE, which does not import here: {e}"
     source = inspect.getsource(fused_moe._moe_core_impl)
     if _FINALIZE_LOOKUP not in source or "moe_unpermute(" not in source:
-        raise RuntimeError(
+        return (
             f"{_CORE} does not run {_FINALIZE_LOOKUP!r} per call in this FlashInfer, so the push tail "
             "cannot replace its finalize"
         )
     params = tuple(inspect.signature(moe_finalize.moe_unpermute).parameters)
     if params != _FINALIZE_PARAMS:
-        raise RuntimeError(
+        return (
             f"this FlashInfer's moe_unpermute takes {params}; the push tail replaces one taking "
             f"{_FINALIZE_PARAMS}"
         )
+    return None
 
 
-def check_route_hookable() -> None:
-    """Raise RuntimeError naming the reason when this FlashInfer's CuTe DSL MoE does not call its module's
-    ``moe_sort`` per call (the routed dispatch then cannot stand in for it)."""
+def route_hook_reason() -> Optional[str]:
+    """Why the routed dispatch cannot stand in for this FlashInfer's ``moe_sort`` (its CuTe DSL MoE does not
+    call its module's ``moe_sort`` per call), or None."""
     if not _sort_hookable():
-        raise RuntimeError(
+        return (
             f"{_CORE} does not call its module's moe_sort in this FlashInfer, so the routed push dispatch "
             "cannot replace it"
         )
+    return None
 
 
 @functools.cache

@@ -344,7 +344,8 @@ class PushMoe:
         if experts.reduce_results and (
             experts.moe_tp_size > 1 or experts.moe_ep_size > 1
         ):
-            # a folded shared output must not be summed again (layer_reasons)
+            # a folded shared output must not be summed again (SGLang builds these
+            # experts with reduce_results off)
             assert fold is None or not fold.done
             final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
         return final_hidden_states

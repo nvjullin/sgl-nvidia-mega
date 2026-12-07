@@ -76,7 +76,9 @@ an aggregated server or of the decode role of a PD-disaggregated deployment: eac
 captured target verify step and each captured NextN draft-decode and draft-extend step
 runs as step groups (`dp/executor.py`: hops, attention, MLP) whose stock bodies copy
 SGLang's DP-attention forward bit for bit, with kernels in place of a group where a
-slot serves its width. Prefill, extend and eager steps run SGLang's path.
+slot serves its width. Prefill, extend and eager steps run SGLang's path, apart from
+the decode graph runner's warm-up runs before each capture, which run the step groups
+too (every rank runs them alike).
 
 It needs GB300 (SM103); TP 4, 8, 16 or 32 with `--ep-size` equal to the TP size and an
 attention DP size that divides it; `--kv-cache-dtype fp8_e4m3 --page-size 64
@@ -102,10 +104,15 @@ Each kernel serves the row counts it was built for and hands the others to its g
 stock body, and each slot logs at startup what it serves or why not.
 `dp.tp1_proj_tgv` moves weights at build through SGLang's
 `MegakernelBinding.relayout_weights`; on an SGLang without it the slot declines.
+The fused MoE tail (`dp.push_fused_tail` and the two slots that need it) hooks
+FlashInfer's CuTe DSL MoE internals (`moe_unpermute`, `moe_sort`); on a FlashInfer
+without them those slots decline, logged, and the push combine (or `moe_sort`) runs as
+its own kernel.
 Numerics: the push all-to-all's combine sums each row's expert outputs in fp32 in rank
-order, where FlashInfer's combine sums them in top-k order; the router GEMM on the
-tiny-GEMM kernel changes the router logits in the last bits, and the padded-row mask is
-bit for bit SGLang's; the TGV projections change the arithmetic. With
+order, where FlashInfer's combine sums them in top-k order; the fused MoE tail is bit
+for bit the finalize, push combine and shared-expert add it replaces; the router GEMM
+on the tiny-GEMM kernel changes the router logits in the last bits, and the padded-row
+mask is bit for bit SGLang's; the TGV projections change the arithmetic. With
 `SGLANG_NVIDIA_MEGAKERNEL_SLOTS=draft` (no DP slot) every step runs the stock bodies,
 which the test-only parity switch (`SGLANG_NVIDIA_MEGAKERNEL_PARITY=1`) compares with
 SGLang's forward on the graph runners' warm-up steps.
