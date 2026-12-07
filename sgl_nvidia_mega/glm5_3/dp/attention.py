@@ -142,7 +142,10 @@ class TpAttention:
         if qkv is None or qkv.collectives is None:
             return False
         weight = qkv.weights.get(layer.self_attn.layer_id)
-        if weight is None or x.dtype != torch.bfloat16 or not x.is_contiguous():
+        # the operands projection_all_gather_pushed takes
+        if weight is None or x.dim() != 2:
+            return False
+        if any(t.dtype != torch.bfloat16 or not t.is_contiguous() for t in (x, weight)):
             return False
         if not self._copied(int(step.forward_batch.input_ids.shape[0]), step):
             return False

@@ -233,6 +233,8 @@ def test_uk_qpack_ships_at_16_heads_per_rank_and_above_runs_only_when_listed(
         ("sglang_width", False),
         ("declined", False),
         ("fp32", False),
+        ("fp32_weight", False),
+        ("strided_weight", False),
     ],
 )
 def test_the_qkv_a_push_is_the_steps_first_launch_where_it_applies(reasons, case, want):
@@ -240,8 +242,13 @@ def test_the_qkv_a_push_is_the_steps_first_launch_where_it_applies(reasons, case
     collectives = SimpleNamespace(
         qkv_a_push_applies=lambda m, n, k: seen.append((m, n, k)) or case != "declined"
     )
+    weight = torch.zeros(5, 2, dtype=torch.bfloat16)
+    if case == "fp32_weight":
+        weight = weight.float()
+    elif case == "strided_weight":
+        weight = torch.zeros(2, 5, dtype=torch.bfloat16).t()
     qkv = SimpleNamespace(
-        weights={3: torch.zeros(5, 2)},
+        weights={3: weight},
         collectives=None if case == "no_collectives" else collectives,
     )
     steps = Steps([])
