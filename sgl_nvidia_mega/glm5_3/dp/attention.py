@@ -371,17 +371,40 @@ def build_attention(model, slots, widths, *, rank0: bool, qkv=None, collectives=
     return TpAttention(model, steps, oproj=push)
 
 
-def oproj_push_gemm(model, rows, world_size: int):
+def oproj_push_gemm(model, rows, world_size: int, *, rank0: bool):
     """The o_proj push GEMM (slot ``dp.attn_tp_oproj_push``) as ``dp.attn_tp.PushGemm``,
     compiled for the group row counts ``rows`` where SGLang's BF16 GEMM runs TGV
     (``oproj_push.build``; every target layer's o_proj has one shape), with the tactic
-    its build compiled (None declines the push before any launch)."""
+    its build compiled (None declines the push before any launch); None, logged, when
+    it serves none of them."""
     from sgl_nvidia_mega.glm5_3.dp.attn_tp import PushGemm
     from sgl_nvidia_mega.glm5_3.sm103.attn_tp import oproj_push
 
     mm = model.model
     weight = mm.layers[mm.start_layer].self_attn.o_proj.weight
-    oproj_push.build(weight, rows, world_size)
+    served = oproj_push.build(weight, rows, world_size)
+    n, k = weight.shape
+    if not served:
+        _log(
+            rank0,
+            "dp.attn_tp_oproj_push not applied: at none of the group row counts %s "
+            "does SGLang's BF16 GEMM run the [%d x %d] o_proj on a TGV tactic the push "
+            "runs, with the rows split over %d ranks",
+            sorted(set(rows)),
+            n,
+            k,
+            world_size,
+        )
+        return None
+    _log(
+        rank0,
+        "dp.attn_tp_oproj_push: the [%d x %d] o_proj pushes its rows from its GEMM "
+        "at group rows %s (TGV tactics %s); SGLang's o_proj runs at the others",
+        n,
+        k,
+        sorted(served),
+        sorted(set(served.values())),
+    )
     index = weight.device.index
 
     def tactic(m: int, n: int, k: int):

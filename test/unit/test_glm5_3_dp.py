@@ -168,6 +168,10 @@ def test_a_slot_is_listed_only_when_the_slot_list_names_it(monkeypatch):
             "slot 'dp.attn_tp_qkv_a_push' needs slot 'dp.attn_tp_qkv_a_gather'",
         ),
         ({"dp.attn_tp_fused_rs_norm"}, "needs slot 'dp.attn_tp_push'"),
+        (
+            {"dp.attn_tp_oproj_push", "dp.attn_tp_push"},
+            "slot 'dp.attn_tp_oproj_push' needs slot 'dp.attn_tp_fused_rs_norm'",
+        ),
         ({"dp.typo"}, "unknown slot 'dp.typo'"),
     ],
 )

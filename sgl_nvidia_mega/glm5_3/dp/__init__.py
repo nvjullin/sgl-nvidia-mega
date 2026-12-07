@@ -315,7 +315,7 @@ def _attention_tp(model, ctx, widths, rank0):
         )
     if pushes and "dp.attn_tp_oproj_push" in SLOTS:
         if "dp.attn_tp_fused_rs_norm" in SLOTS:
-            flags["oproj_push"] = oproj_push_gemm(model, widths, world)
+            flags["oproj_push"] = oproj_push_gemm(model, widths, world, rank0=rank0)
     slice_inputs = frozenset()
     if gather:
         mm = model.model

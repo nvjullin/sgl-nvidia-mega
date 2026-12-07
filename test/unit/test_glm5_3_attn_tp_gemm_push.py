@@ -545,8 +545,8 @@ def test_oproj_launch_passes_the_slot_layout(fake, monkeypatch):
 # ------------------------------------------- the GB300 production setup (SGLang's rules)
 
 # SGLang's TGV tactic pick and shape rule, and its BF16 split-K tables and low-M bound,
-# exactly as SGLang 45d2b18c87 defines them (ast.unparse digest under Python 3.12): the
-# production rows below are derived from these.
+# exactly as SGLang main 9e29fd260f defines them (ast.unparse digest under Python 3.12):
+# the production rows below are derived from these.
 _TGV_RULES = (
     "kernels/ops/gemm/cutedsl_bf16_gemm.py",
     (
