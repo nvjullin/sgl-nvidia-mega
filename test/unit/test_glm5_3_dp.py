@@ -98,6 +98,22 @@ def test_each_refusal_is_named(isa, cfg, why):
     assert all(r.startswith("glm5_3/dp: ") for r in reasons)
 
 
+def test_remote_instance_weight_transfer_is_admitted(isa):
+    """With SGLang's weight relayout present, dp.tp1_proj_tgv declines at build under
+    remote-instance weight transfer (tp1_proj.build_reason); admission refuses nothing."""
+    binding = sys.modules["sglang.srt.kernel_plugins.nvidia.binding"]
+    binding.MegakernelBinding = type(
+        "MegakernelBinding", (), {"relayout_weights": lambda self, specs: []}
+    )
+    cfg = _cfg(
+        4,
+        4,
+        load_format="remote_instance",
+        remote_instance_weight_loader_start_seed_via_transfer_engine=True,
+    )
+    assert dp.config_reasons(cfg, None) == []
+
+
 def test_the_waits_must_fit_sglangs_deadline(isa):
     # 30 s watchdog -> 15 s deadline, under the kernels' 20 s bound
     reasons = dp.config_reasons(_cfg(8, 8, watchdog_timeout=30.0), None)

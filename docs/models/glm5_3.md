@@ -96,7 +96,7 @@ The slots (`runtime.DP_SLOTS`, all shipped):
 | --- | --- | --- |
 | `dp.push_a2a` | MoE layers | The expert-parallel NVFP4 dispatch and the combine as push kernels into a symmetric inbox on the EP group |
 | `dp.router_tiny_gemm`, `dp.router_mask_padded_rows` | MoE layers, target and draft | The router GEMM on the tiny-GEMM kernel, and the router masking the graph's padded rows in its own launch |
-| `dp.tp1_proj_tgv` | attention TP 1 | The attention's o_proj and q_b BF16 GEMMs on SGLang's CuTe DSL TGV kernel at decode rows (SGLang's per-shape routing, so the draft's GEMMs of those shapes take it too) |
+| `dp.tp1_proj_tgv` | attention TP 1 with `--bf16-gemm-backend cutedsl` | The attention's o_proj and q_b BF16 GEMMs on SGLang's CuTe DSL TGV kernel at 32-128 rows a rank (SGLang's per-shape routing, so the draft's GEMMs of those shapes take it too), the o_proj weights stored with their rows padded by 128 elements |
 
 Each kernel serves the row counts it was built for and hands the others to its group's
 stock body, and each slot logs at startup what it serves or why not.

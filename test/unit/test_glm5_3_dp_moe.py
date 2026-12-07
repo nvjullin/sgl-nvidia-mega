@@ -439,43 +439,31 @@ def test_the_tgv_shapes_are_the_attention_tp1_projections():
     assert tp1_proj.tgv_shapes(_GLM) == {"o_proj": (6144, 16384), "q_b": (16384, 2048)}
 
 
+_TRANSFER = "remote_instance_weight_loader_start_seed_via_transfer_engine"
+
+
 @pytest.mark.parametrize(
-    "over, why",
+    "attn_tp, cutedsl, model, want",
     [
-        (
-            {"remote_instance_weight_loader_start_seed_via_transfer_engine": True},
-            "transfer-engine",
-        ),
-        ({"load_format": "remote_instance"}, "load_format remote_instance"),
-        (
-            {"speculative_draft_load_format": "remote_instance"},
-            "speculative_draft_load_format",
-        ),
+        (1, True, {}, None),
+        (4, True, {}, "attention TP"),
+        (1, False, {}, "BF16 GEMM backend"),
+        # remote-instance weight transfer: the slot declines, the server still starts
+        (1, True, {_TRANSFER: True}, "remote-instance weight transfer"),
+        (1, True, {"load_format": "remote_instance"}, "remote-instance"),
     ],
 )
-def test_remote_instance_weight_transfer_is_refused(over, why):
-    from sgl_nvidia_mega.glm5_3.dp import tp1_proj
-
-    assert tp1_proj.config_reasons(SimpleNamespace(load_format="auto")) == []
-    reasons = tp1_proj.config_reasons(
-        SimpleNamespace(**{"load_format": "auto", **over})
-    )
-    assert len(reasons) == 1 and why in reasons[0]
-
-
-@pytest.mark.parametrize(
-    "attn_tp, cutedsl, want",
-    [(1, True, None), (4, True, "attention TP"), (1, False, "BF16 GEMM backend")],
-)
 def test_the_slot_applies_at_attention_tp1_on_the_cutedsl_backend(
-    monkeypatch, attn_tp, cutedsl, want
+    monkeypatch, attn_tp, cutedsl, model, want
 ):
     from sgl_nvidia_mega.glm5_3.dp import tp1_proj
 
+    cfg = SimpleNamespace(**{"load_format": "auto", _TRANSFER: False, **model})
     _module(
         monkeypatch,
         "sglang.srt.runtime_context",
         get_parallel=lambda: SimpleNamespace(attn_tp_size=attn_tp),
+        get_model=lambda: cfg,
     )
     _module(
         monkeypatch,

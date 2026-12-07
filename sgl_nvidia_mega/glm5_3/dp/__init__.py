@@ -158,12 +158,6 @@ def config_reasons(cfg, hf_config) -> list[str]:
     reasons += deadline_reasons(
         cfg, WAIT_TIMEOUT_NS / 1e9, "the DP kernels' wait bound of"
     )
-    from sgl_nvidia_mega.glm5_3.dp import tp1_proj
-    from sgl_nvidia_mega.glm5_3.runtime import SLOTS
-
-    # a slot that declines on this SGLang (build_target logs why) refuses nothing
-    if "dp.tp1_proj_tgv" in SLOTS and not binding_lacks(RELAYOUT):
-        reasons += tp1_proj.config_reasons(cfg)
     mode = getattr(cfg, "disaggregation_mode", None) or "null"
     if mode not in ("null", "decode"):
         reasons.append(

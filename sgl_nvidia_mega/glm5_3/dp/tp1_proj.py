@@ -24,7 +24,7 @@ logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "srt/runtime_context.py": ("get_parallel", '"attn_tp_size"'),
+    "srt/runtime_context.py": ("get_parallel", '"attn_tp_size"', "get_model"),
     "srt/layers/quantization/unquant.py": ("get_bf16_gemm_backend", "is_cutedsl"),
     "kernels/ops/gemm/cutedsl_bf16_gemm.py": ("register_tgv_m_ranges",),
     "kernels/plugin_kernels/nvidia/spec.py": ("WeightRelayout", "params", "row_pad"),
@@ -41,7 +41,6 @@ SGLANG_READS = {
     ),
     "srt/arg_groups/fields/*.py": (
         "load_format",
-        "speculative_draft_load_format",
         "remote_instance_weight_loader_start_seed_via_transfer_engine",
     ),
 }
@@ -52,27 +51,6 @@ M_LO, M_HI = 32, 128
 # Extra elements per o_proj row: one 256 B line; GB300 GLM-5.3 o_proj [6144, 16384]
 # streams 1.6-1.9 us faster with it
 O_PROJ_ROW_PAD = 128
-
-
-def config_reasons(cfg) -> list[str]:
-    """The server arguments the o_proj relayout cannot run with: remote-instance weight
-    transfer publishes the parameters' addresses before the build moves them."""
-    reasons = []
-    if getattr(
-        cfg, "remote_instance_weight_loader_start_seed_via_transfer_engine", False
-    ):
-        reasons.append(
-            "slot dp.tp1_proj_tgv moves the o_proj weights at build; "
-            "--remote-instance-weight-loader-start-seed-via-transfer-engine publishes "
-            "their addresses first"
-        )
-    for arg in ("load_format", "speculative_draft_load_format"):
-        if getattr(cfg, arg, None) == "remote_instance":
-            reasons.append(
-                f"slot dp.tp1_proj_tgv moves the o_proj weights at build; {arg} "
-                "remote_instance publishes their addresses first"
-            )
-    return reasons
 
 
 def tgv_shapes(config) -> dict:
@@ -88,12 +66,23 @@ def tgv_shapes(config) -> dict:
 def build_reason() -> Optional[str]:
     """Why the slot does not apply on this setup, or None."""
     from sglang.srt.layers.quantization.unquant import get_bf16_gemm_backend
-    from sglang.srt.runtime_context import get_parallel
+    from sglang.srt.runtime_context import get_model, get_parallel
 
     if get_parallel().attn_tp_size != 1:
         return "attention TP is not 1"
     if not get_bf16_gemm_backend().is_cutedsl():
         return "the BF16 GEMM backend is not cutedsl"
+    # remote-instance weight transfer registers the target's parameter addresses at
+    # load, and SGLang's relayout_weights then refuses to move them (its target check)
+    cfg = get_model()
+    if (
+        cfg.remote_instance_weight_loader_start_seed_via_transfer_engine
+        or cfg.load_format == "remote_instance"
+    ):
+        return (
+            "remote-instance weight transfer registers the o_proj weights' addresses "
+            "before the build would move them"
+        )
     return None
 
 
