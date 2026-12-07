@@ -9,7 +9,7 @@
 
 ``PushMoe.forward`` runs a MoE layer as SGLang's ``DeepseekV2MoE.forward_deepep`` does
 on the FlashInfer all-to-all (decode rows, shared experts on the layer's side stream,
-no single-batch overlap), with two kernel slots:
+no single-batch overlap), with these kernel slots:
 
 - ``dp.router_tiny_gemm``: the router GEMM runs on the tiny GEMM up to
   ``ROUTER_TINY_GEMM_MAX_ROWS`` rows, where SGLang switches to cuBLAS earlier. The two
@@ -43,7 +43,12 @@ logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "srt/runtime_context.py": ("get_parallel", '"tp_group"', '"attn_tp_size"'),
+    "srt/runtime_context.py": (
+        "get_parallel",
+        '"tp_group"',
+        '"attn_tp_size"',
+        '"tp_rank"',
+    ),
     "srt/layers/dp_attention.py": (
         "get_dp_global_num_tokens",
         "is_allocation_symmetric",
@@ -170,6 +175,7 @@ class PushMoe:
         self.router_rows = router_rows
         # the push dispatch quantizes (dp.push_fused_quant)
         self.fused_quant = fused_quant and transport is not None
+        self._quant_logged: set = set()
         # the router masks the graph's padded rows in its own launch
         # (dp.router_mask_padded_rows: dp.router.route)
         self.mask_padded_rows = mask_padded_rows
@@ -309,13 +315,7 @@ class PushMoe:
         topk_ids = topk_output.topk_ids.to(torch.int32)
         topk_weights = topk_output.topk_weights
         global_scale = dispatcher.quant_config["input_global_scale"]
-        if (
-            self.fused_quant
-            and x.shape[0] > 0
-            and x.dtype == torch.bfloat16
-            and global_scale.dtype == torch.float32
-            and global_scale.numel() == 1
-        ):
+        if x.shape[0] > 0 and self._quantizes_in_dispatch(x, global_scale):
             # every rank's rows per source are equal, so all ranks take one kernel
             assert rows >= x.shape[0], (rows, x.shape[0])
             x, x_sf, ids_recv, weights_recv = self.transport.dispatch_quant(
@@ -353,6 +353,32 @@ class PushMoe:
             output_dtype,
         )
         return output, (ids_recv, topk_ids, rows)
+
+    def _quantizes_in_dispatch(self, x: torch.Tensor, global_scale) -> bool:
+        """Whether the push dispatch quantizes ``x`` (dp.push_fused_quant): BF16 rows
+        and one fp32 global scale, the same on every rank. Rank 0 logs each outcome
+        once."""
+        from sglang.srt.runtime_context import get_parallel
+
+        if not self.fused_quant:
+            return False
+        why = []
+        if x.dtype != torch.bfloat16:
+            why.append(f"the MoE input is {x.dtype}, not BF16")
+        if global_scale.dtype != torch.float32 or global_scale.numel() != 1:
+            why.append("the NVFP4 input global scale is not one fp32 value")
+        message = (
+            f"not applied: {'; '.join(why)}"
+            if why
+            else "engaged: the push dispatch quantizes the MoE input"
+        )
+        if message not in self._quant_logged:
+            self._quant_logged.add(message)
+            if get_parallel().tp_rank == 0:
+                logger.info(
+                    "NVIDIA megakernel: GLM-5.3 dp.push_fused_quant %s", message
+                )
+        return not why
 
     def _combine(self, combine_input, sent) -> torch.Tensor:
         """The push combine of the expert body's output (``FlashinferDispatcher.combine``
