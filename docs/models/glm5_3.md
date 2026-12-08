@@ -101,7 +101,7 @@ The slots (`runtime.DP_SLOTS`, all shipped):
 | `dp.router_tiny_gemm`, `dp.router_mask_padded_rows` | MoE layers, target and draft | The router GEMM on the tiny-GEMM kernel, and the router masking the graph's padded rows in its own launch |
 | `dp.tp1_proj_tgv` | attention TP 1 with `--bf16-gemm-backend cutedsl` | The attention's o_proj and q_b BF16 GEMMs on SGLang's CuTe DSL TGV kernel at 32-128 rows a rank (SGLang's per-shape routing, so the draft's GEMMs of those shapes take it too), the o_proj weights stored with their rows padded by 128 elements |
 | `dp.attn_tp_push`, `dp.attn_tp_fused_rs_norm` | attention TP > 1 | The attention-TP all-gathers and reduce-scatters as push kernels over the group's symmetric workspace, and the MLP input's reduce-scatter, residual add and RMSNorm in one kernel |
-| `dp.attn_tp_uk_qpack` | attention TP > 1, at most 16 attention heads a rank (above, only when listed in `SGLANG_NVIDIA_MEGAKERNEL_SLOTS`) | The W_UK absorb, RoPE, FP8 query and KV write in one kernel |
+| `dp.attn_tp_uk_qpack`, `dp.attn_tp_kmla` | attention TP > 1, at most 16 attention heads a rank (above that, each only when listed in `SGLANG_NVIDIA_MEGAKERNEL_SLOTS`) | The W_UK absorb, RoPE, FP8 query and KV write in one kernel, and the sparse MLA over 8 or 4 KV splits |
 
 Each kernel serves the row counts it was built for and hands the others to its group's
 stock body, and each slot logs at startup what it serves or why not.
@@ -126,8 +126,8 @@ reduce-scatter in the last bits (the push all-gathers are copies), and the fused
 reduce-scatter + add + RMSNorm writes the residual that reduce-scatter followed by
 SGLang's fused add would, while its normed output may differ from SGLang's RMSNorm in
 the last bits (the sum of squares is reduced in another order); uk_qpack's tcgen05
-path is bit for bit SGLang's, and its Triton path and the TGV projections change the
-arithmetic. With
+path is bit for bit SGLang's, and its Triton path, kmla and the TGV projections change
+the arithmetic. With
 `SGLANG_NVIDIA_MEGAKERNEL_SLOTS=draft` (no DP slot) every step runs the stock bodies,
 which the test-only parity switch (`SGLANG_NVIDIA_MEGAKERNEL_PARITY=1`) compares with
 SGLang's forward on the graph runners' warm-up steps.
