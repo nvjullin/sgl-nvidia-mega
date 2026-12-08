@@ -237,11 +237,20 @@ def build_draft(model, hf_config, ctx) -> DpDraft:
     from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 
     from sgl_nvidia_mega.glm5_3.dp import moe, router
-    from sgl_nvidia_mega.glm5_3.dp.hops import hops_for
+    from sgl_nvidia_mega.glm5_3.dp.hops import build_hops
     from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
     parallel = get_parallel()
-    providers = DpProviders(hops=hops_for(parallel))
+    # draft decode runs one row a request and draft extend a request's draft tokens, up
+    # to the decode graphs' batch size (off the width grid): every DP group row count up
+    # to the widest of them
+    max_bs = int(get_exec().graph.cuda_graph_config.decode.max_bs or 1)
+    tokens = int(get_spec().speculative_num_draft_tokens or 1)
+    group_rows = range(1, max_bs * tokens + 1)
+    hops, collectives = build_hops(parallel, SLOTS, group_rows)
+    if collectives is not None and parallel.tp_rank == 0:
+        logger.info("NVIDIA megakernel: GLM-5.3 draft %s", collectives)
+    providers = DpProviders(hops=hops)
     tiny = "dp.router_tiny_gemm" in SLOTS
     mask = router.SLOT in SLOTS
     if tiny and parallel.tp_rank == 0:
@@ -249,11 +258,7 @@ def build_draft(model, hf_config, ctx) -> DpDraft:
             "NVIDIA megakernel: GLM-5.3 draft %s", moe.router_tiny_gemm_summary()
         )
     if mask:
-        # draft decode runs one row a request and draft extend a request's draft tokens,
-        # up to the decode graphs' batch size (off the width grid); the MoE input is a
-        # DP group's rows over the attention TP ranks
-        max_bs = int(get_exec().graph.cuda_graph_config.decode.max_bs or 1)
-        tokens = int(get_spec().speculative_num_draft_tokens or 1)
+        # the MoE input: a DP group's rows over the attention TP ranks
         attn_tp = parallel.attn_tp_size
         rows = range(1, -(-(max_bs * tokens) // attn_tp) + 1)
         done = router.build(model, list(rows))
