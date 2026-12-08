@@ -9,8 +9,12 @@
 
 ``PushMoe.forward`` runs a MoE layer as SGLang's ``DeepseekV2MoE.forward_deepep`` does
 on the FlashInfer all-to-all (decode rows, shared experts on the layer's side stream,
-no single-batch overlap), with a kernel slot:
+no single-batch overlap), with two kernel slots:
 
+- ``dp.router_tiny_gemm``: the router GEMM runs on the tiny GEMM up to
+  ``ROUTER_TINY_GEMM_MAX_ROWS`` rows, where SGLang switches to cuBLAS earlier. The two
+  GEMMs sum the products in different orders: the router logits change in the last
+  bits (declared numerics change).
 - ``dp.push_a2a``: the dispatch and combine run on the push all-to-all
   (``sm103/ep``) when each source's rows fit its inbox; otherwise on SGLang's
   dispatcher. The receive rows, expert ids and weights the expert body reads are the
@@ -128,8 +132,18 @@ SGLANG_MIRRORS = {
     ),
 }
 
+# Rows up to which the tiny GEMM serves the router (GLM-5.3 on GB300: 256 experts x 6144)
+ROUTER_TINY_GEMM_MAX_ROWS = 160
 # Rows per source the push inbox holds; a call with more runs SGLang's dispatcher
 PUSH_MAX_ROWS = 128
+
+
+def router_tiny_gemm_summary() -> str:
+    """What ``dp.router_tiny_gemm`` serves, for the build's startup line."""
+    return (
+        "dp.router_tiny_gemm: the MoE router GEMM on the tiny GEMM up to "
+        f"{ROUTER_TINY_GEMM_MAX_ROWS} rows, cuBLAS above"
+    )
 
 
 def rows_per_source() -> int:
@@ -149,9 +163,18 @@ class PushMoe:
     built (``transport``: the push all-to-all, or None; ``router_rows``: the router's
     tiny-GEMM cutoff, or None for the layer's own)."""
 
-    def __init__(self, transport=None, *, router_rows: Optional[int] = None) -> None:
+    def __init__(
+        self,
+        transport=None,
+        *,
+        router_rows: Optional[int] = None,
+        mask_padded_rows: bool = False,
+    ) -> None:
         self.transport = transport
         self.router_rows = router_rows
+        # the router masks the graph's padded rows in its own launch
+        # (dp.router_mask_padded_rows: dp.router.route)
+        self.mask_padded_rows = mask_padded_rows
         self._dense = DpMlp()
 
     def forward(self, layer, x, buffer: Optional[torch.Tensor], step: LayerContext):
@@ -195,7 +218,12 @@ class PushMoe:
                     torch.cuda.current_stream().wait_event(shared_event)
             else:
                 shared_output = moe._forward_shared_experts(hidden_states)
-            topk_output = moe.topk(hidden_states, router_logits)
+            if self.mask_padded_rows:
+                from sgl_nvidia_mega.glm5_3.dp import router
+
+                topk_output = router.route(moe.topk, hidden_states, router_logits)
+            else:
+                topk_output = moe.topk(hidden_states, router_logits)
         else:
             topk_output = moe.topk.empty_topk_output(hidden_states.device)
 

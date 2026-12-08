@@ -340,12 +340,14 @@ def test_each_layer_refusal_is_named(log):
 @pytest.mark.parametrize(
     "slots, push, router",
     [
+        ({"dp.push_a2a", "dp.router_tiny_gemm"}, True, 160),
+        ({"dp.router_tiny_gemm"}, False, 160),
         ({"dp.push_a2a"}, True, None),
         (set(), False, None),
     ],
 )
 def test_the_build_makes_the_moe_group_of_the_requested_slots(
-    log, monkeypatch, slots, push, router
+    log, monkeypatch, caplog, slots, push, router
 ):
     from sgl_nvidia_mega.glm5_3 import dp, runtime
     from sgl_nvidia_mega.glm5_3.dp import executor
@@ -369,7 +371,9 @@ def test_the_build_makes_the_moe_group_of_the_requested_slots(
         hidden_size=6144, n_routed_experts=256, num_experts_per_tok=8
     )
     ctx = SimpleNamespace(widths=(4, 8), binding=None, tokens_per_request=4)
-    built = dp.build_target(SimpleNamespace(config=config), None, ctx)
+    with caplog.at_level("INFO", logger=dp.logger.name):
+        built = dp.build_target(SimpleNamespace(config=config), None, ctx)
+    assert (moe.router_tiny_gemm_summary() in caplog.text) == (router is not None)
     groups = {w: p.mlp for w, p in built.providers.items()}
     if push or router:
         assert all(isinstance(g, moe.PushMoe) for g in groups.values())
@@ -393,3 +397,27 @@ def test_the_build_makes_the_moe_group_of_the_requested_slots(
         ]
     else:
         assert made == []
+
+
+@pytest.mark.parametrize("attn_tp, rows", [(1, [6, 12, 18]), (4, [1, 2, 3, 4, 5])])
+def test_the_router_mask_builds_at_the_moe_input_rows_and_routes_the_moe(
+    log, monkeypatch, attn_tp, rows
+):
+    from sgl_nvidia_mega.glm5_3 import dp, runtime
+    from sgl_nvidia_mega.glm5_3.dp import router
+
+    built = []
+    monkeypatch.attn_tp = attn_tp
+    monkeypatch.setattr(router, "build", lambda model, r: built.append(r) or "b")
+    monkeypatch.setattr(runtime, "SLOTS", frozenset({router.SLOT}))
+    out = dp.build_target(
+        SimpleNamespace(config=None),
+        None,
+        SimpleNamespace(widths=(6, 12, 18), binding=None, tokens_per_request=6),
+    )
+    assert built == [rows]
+    group = out.providers[6].mlp
+    assert isinstance(group, moe.PushMoe) and group.mask_padded_rows
+    assert group.transport is None and group.router_rows is None
+    assert router.SLOT in runtime.DP_SLOTS
+    assert not moe.PushMoe().mask_padded_rows
