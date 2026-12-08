@@ -307,7 +307,10 @@ def build_target(model, hf_config, ctx):
     hops = hops_for(get_parallel())
     if transport is not None or router_rows is not None or mask_padded_rows:
         mlp = moe.PushMoe(
-            transport, router_rows=router_rows, mask_padded_rows=mask_padded_rows
+            transport,
+            router_rows=router_rows,
+            fused_quant="dp.push_fused_quant" in SLOTS,
+            mask_padded_rows=mask_padded_rows,
         )
         providers = {w: DpProviders(hops=hops, mlp=mlp) for w in widths}
     else:
