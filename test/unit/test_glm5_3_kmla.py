@@ -3,7 +3,9 @@
 """The kmla sparse MLA in place of the TRT-LLM sparse MLA (glm5_3/dp/kmla.py), on CPU
 with the kernel module and the cluster-occupancy query faked.
 
-- every setup and DSA backend kmla cannot serve is refused, each reason named;
+- every setup and DSA backend kmla cannot serve is refused, each reason named (SGLang's
+  TRT-LLM skip-softmax decode among them); above 16 query heads per rank it runs only
+  when SGLANG_NVIDIA_MEGAKERNEL_SLOTS lists it;
 - a row count takes the finest served split count whose clusters fit one wave, and is
   not served past the 4-split wave;
 - the build compiles each selected split variant once and sizes its workspace for the
@@ -12,7 +14,12 @@ with the kernel module and the cluster-occupancy query faked.
 - a call launches the kernel on the TRT-LLM call's operands (the query made
   contiguous, the cache as 576-byte rows, the softmax scale in log2 units) and raises
   for a row count the build did not serve or a head count it was not built for;
-- where CuTe DSL is installed, the kernel module's workspace size and operand checks.
+- where CuTe DSL is installed, the kernel module's workspace size and operand checks;
+- on an SM100-family GPU (skipped elsewhere), the kernel itself: within the FP8-P error
+  class of an FP32 reference at every head count and split count, inside one cluster
+  wave and past it, with full, partial, one-key and key-less rows (zeros); bitwise
+  repeatable and the same when replayed from a CUDA graph; and the build's served rows
+  on the device's own cluster wave, launching what the kernel computes directly.
 """
 
 import contextlib
@@ -90,11 +97,35 @@ def _setup(**kw):
 # admission -----------------------------------------------------------------------------
 
 
-def test_admits_the_served_setup_and_backend():
+def test_admits_the_served_setup_and_backend(monkeypatch):
+    from sgl_nvidia_mega.glm5_3 import runtime
+
     assert _setup() == []
-    assert _setup(heads=32) == [] and _setup(heads=64) == []
     assert _setup(capability=(10, 0)) == []
     assert kmla.view_reasons(_view()) == []
+    monkeypatch.setattr(runtime, "listed", lambda slot: slot == kmla.SLOT)
+    assert _setup(heads=32) == [] and _setup(heads=64) == []
+
+
+@pytest.mark.parametrize(
+    "heads, listed, refused",
+    [(16, False, False), (32, False, True), (64, False, True), (32, True, False)],
+)
+def test_ships_up_to_16_heads_per_rank_and_above_runs_only_when_listed(
+    monkeypatch, heads, listed, refused
+):
+    from sgl_nvidia_mega.glm5_3 import runtime
+
+    monkeypatch.setattr(runtime, "listed", lambda slot: listed and slot == kmla.SLOT)
+    reasons = _setup(heads=heads)
+    if refused:
+        assert reasons == [
+            f"{heads} query heads per rank (it ships at <= 16; list dp.attn_tp_kmla "
+            "in SGLANG_NVIDIA_MEGAKERNEL_SLOTS to run it)"
+        ]
+    else:
+        assert reasons == []
+    assert kmla.heads_reason(8, listed=False) is None
 
 
 @pytest.mark.parametrize(
@@ -115,6 +146,16 @@ def test_admits_the_served_setup_and_backend():
 def test_refuses_each_unserved_setup(kw, needle):
     reasons = _setup(**kw)
     assert len(reasons) == 1 and needle in reasons[0], reasons
+
+
+def test_refuses_the_trtllm_skip_softmax_decode(monkeypatch):
+    from sglang.srt.environ import envs
+
+    knob = envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR
+    monkeypatch.setattr(knob, "get", lambda: 0.5)
+    assert _setup() == ["TRTLLM-Gen skip-softmax decode is on"]
+    monkeypatch.setattr(knob, "get", lambda: None)
+    assert _setup() == []
 
 
 def test_names_every_setup_reason():
@@ -334,3 +375,137 @@ def test_kernel_launch_raises_without_a_compiled_variant(real_kernel):
         real_kernel.sparse_mla_decode(
             q, kv, idx, out, ws, sm_scale_log2=1.0, out_scale=1.0, splits=4
         )
+
+
+# the kernel on an SM100-family GPU ----------------------------------------------------
+
+SM100 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 10
+# cache slots the index rows pick from
+SLOTS = 40000
+# keys per index row, cycled over the rows: full, partial, one key, none, partial
+VALID = (2048, 1500, 1, 0, 777)
+SM_SCALE = 1.0 / math.sqrt(576)
+
+
+@pytest.fixture(scope="module")
+def gpu_kernel():
+    """The kernel module, on an SM100-family GPU with CuTe DSL installed."""
+    if not SM100:
+        pytest.skip("kmla runs on SM100-family GPUs")
+    pytest.importorskip("cutlass")
+    import importlib
+
+    mod = importlib.import_module(KERNEL)
+    assert hasattr(mod, "KmlaDecode"), "the kernel module is faked"
+    return mod
+
+
+def _gpu_operands(rows, heads, seed=0):
+    gen = torch.Generator().manual_seed(seed)
+    kv = torch.randn(SLOTS, 576, generator=gen).clamp(-448, 448).to(FP8).cuda()
+    q = torch.randn(rows, heads, 576, generator=gen).clamp(-448, 448).to(FP8).cuda()
+    idx = torch.full((rows, 2048), -1, dtype=torch.int32)
+    for r in range(rows):
+        v = VALID[r % len(VALID)]
+        # distinct slots in a shuffled order: the kernel must not assume sorted rows
+        idx[r, :v] = torch.randperm(SLOTS, generator=gen)[:v].to(torch.int32)
+    return q, kv, idx.cuda()
+
+
+def _fp32_reference(q, kv, idx):
+    out = torch.zeros(q.shape[0], q.shape[1], 512, device=q.device)
+    kvf = kv.float()
+    for r in range(q.shape[0]):
+        sel = idx[r][idx[r] >= 0].long()
+        if sel.numel():
+            k = kvf[sel]
+            p = torch.softmax(q[r].float() @ k.T * SM_SCALE, dim=-1)
+            out[r] = p @ k[:, :512]
+    return out
+
+
+def _launch(mod, q, kv, idx, splits):
+    rows, heads = q.shape[:2]
+    mod.compile_decode(q.device.index, heads, splits)
+    ws = torch.zeros(
+        mod.workspace_numel(rows, heads, splits), dtype=torch.float32, device=q.device
+    )
+    out = torch.full(
+        (rows, heads, 512), float("nan"), dtype=torch.bfloat16, device=q.device
+    )
+    mod.sparse_mla_decode(
+        q,
+        kv,
+        idx,
+        out,
+        ws,
+        sm_scale_log2=SM_SCALE * math.log2(math.e),
+        out_scale=1.0,
+        splits=splits,
+    )
+    return out, ws
+
+
+@pytest.mark.parametrize("heads", (16, 32, 64))
+@pytest.mark.parametrize("splits", (8, 4))
+# 16 and 37 rows run past one wave of clusters on GB300 (15 clusters of 8 CTAs, 36 of 4)
+@pytest.mark.parametrize("rows", (1, 7, 16, 37))
+def test_kernel_matches_an_fp32_reference(gpu_kernel, rows, splits, heads):
+    q, kv, idx = _gpu_operands(rows, heads)
+    out, _ = _launch(gpu_kernel, q, kv, idx, splits)
+    out = out.float()
+    assert torch.isfinite(out).all(), (rows, splits, heads)
+    keyless = (idx < 0).all(dim=1)
+    assert not out[keyless].any(), "a row without a key must be zeros"
+    ref = _fp32_reference(q, kv, idx)
+    live = ~keyless
+    err = (out[live] - ref[live]).norm(dim=-1) / ref[live].norm(dim=-1).clamp_min(1e-6)
+    # P in E4M3 (3 mantissa bits) over up to 2048 keys, and a BF16 output: the error
+    # class of the TRT-LLM sparse MLA, which holds P the same way
+    worst = err.max().item()
+    assert worst < 3e-2, f"rel L2 error {worst:.4f}"
+
+
+@pytest.mark.parametrize("splits", (8, 4))
+def test_kernel_is_repeatable_and_replays_from_a_cuda_graph(gpu_kernel, splits):
+    q, kv, idx = _gpu_operands(12, 32, seed=1)
+    first, ws = _launch(gpu_kernel, q, kv, idx, splits)
+    second, _ = _launch(gpu_kernel, q, kv, idx, splits)
+    assert torch.equal(first, second)
+    out = torch.empty_like(first)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gpu_kernel.sparse_mla_decode(
+            q,
+            kv,
+            idx,
+            out,
+            ws,
+            sm_scale_log2=SM_SCALE * math.log2(math.e),
+            out_scale=1.0,
+            splits=splits,
+        )
+    out.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out, first)
+
+
+def test_build_serves_the_device_cluster_wave(gpu_kernel):
+    device = torch.device("cuda", torch.cuda.current_device())
+    clusters = kmla.max_clusters(device)
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    # a cluster's CTAs share one GPC, so a wave holds at most SMs / splits clusters
+    assert 0 < clusters[8] * 8 <= sms and 0 < clusters[4] * 4 <= sms, (clusters, sms)
+    edge = clusters[4]
+    built = kmla.build(device=device, heads=16, rows=range(1, edge + 3))
+    assert built.rows == tuple(range(1, edge + 1))
+    assert built.unserved == (edge + 1, edge + 2)
+    assert [built.splits(r) for r in built.rows] == [
+        8 if r <= clusters[8] else 4 for r in built.rows
+    ]
+    for rows in (clusters[8], edge):
+        q, kv, idx = _gpu_operands(rows, 16, seed=2)
+        direct, _ = _launch(gpu_kernel, q, kv, idx, built.splits(rows))
+        out = built.forward(q, kv.view(-1, 1, 64, 576), idx, None, SM_SCALE)
+        assert torch.equal(out, direct), rows

@@ -94,7 +94,8 @@ DP_SLOTS = (
     "dp.attn_tp_push",
     "dp.attn_tp_fused_rs_norm",
     # at attention TP > 1 (dp.attention.TpAttention): uk_qpack (W_UK absorb, RoPE, FP8
-    # query and KV write in one kernel) and kmla (sparse MLA over 8 or 4 KV splits)
+    # query and KV write in one kernel) and kmla (sparse MLA over 8 or 4 KV splits),
+    # each at up to 16 attention heads a rank unless SLOTS_ENV lists it
     "dp.attn_tp_uk_qpack",
     "dp.attn_tp_kmla",
 )

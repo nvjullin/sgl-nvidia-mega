@@ -7,12 +7,14 @@ kmla (``sm103/attention/kmla_sparse_mla_decode.py``) reads what the TRT-LLM spar
 decode call reads: the FP8 query with unpadded heads, the raw FP8 MLA cache rows and
 the top-k page-table rows; only the attention kernel changes. It serves the decode,
 target-verify and draft-extend steps (``MODES``; prefill keeps TRT-LLM) at 16, 32 or
-64 query heads per rank and top-k 2048, on SM100-family GPUs.
+64 query heads per rank and top-k 2048, on SM100-family GPUs; it ships at up to 16
+heads per rank and runs above that only when SGLANG_NVIDIA_MEGAKERNEL_SLOTS lists it.
 
 Where it runs is decided at build, so a step never declines:
 
 - ``setup_reasons`` (at build: the GPU, the heads per rank, the top-k width, the
-  latent / RoPE widths, the DCP size, the step modes and the layers' KV scales) names
+  latent / RoPE widths, the DCP size, the step modes, the layers' KV scales, whether
+  the slot is listed above 16 heads, and SGLang's TRT-LLM skip-softmax decode) names
   every reason the setup cannot run kmla. ``view_reasons`` checks the DSA backend
   (SGLang's ``DsaView``: decode backend, raw FP8 cache rows, DCP, latent / RoPE),
   which exists only after the build; ``KmlaSparseMLA.check_view`` raises on a
@@ -54,6 +56,7 @@ SGLANG_READS = {
         "get_max_active_clusters(cluster_size)",
         "get_max_active_clusters(occupancy)",
     ),
+    "srt/environ.py": ("envs", "SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR"),
 }
 
 #: The step modes kmla serves: decode (a draft decode is a decode), target verify and
@@ -61,6 +64,12 @@ SGLANG_READS = {
 MODES = frozenset({"decode", "draft_decode", "target_verify", "draft_extend"})
 #: Query heads per rank the kernel supports.
 HEADS = (16, 32, 64)
+#: The slot (runtime.DP_SLOTS) these reasons decide, for the target and the draft.
+SLOT = "dp.attn_tp_kmla"
+#: Query heads per rank up to which the slot ships; above, it runs only when
+#: SGLANG_NVIDIA_MEGAKERNEL_SLOTS lists it. At 32 heads its 8-split rows ran slower than
+#: TRT-LLM's in the verify step and its 4-split rows level with them.
+SHIPPED_MAX_HEADS = 16
 #: The top-k width (keys per query row) the kernel reads.
 TOP_K = 2048
 KV_LORA_RANK = 512
@@ -94,8 +103,14 @@ def setup_reasons(
     indexer's top-k width; kv_lora_rank, qk_rope_head_dim: the model's latent and RoPE
     widths; dcp_size: the attention DCP size; modes: the step modes (``Step.mode``)
     the sparse MLA serves; k_scales: each served layer's KV scale
-    (``RadixAttention.k_scale_float``; None reads as 1.0). The DSA backend's own facts
-    are checked once it exists (``view_reasons``)."""
+    (``RadixAttention.k_scale_float``; None reads as 1.0). Also refused: more than
+    ``SHIPPED_MAX_HEADS`` heads unless the slot is listed (``heads_reason``), and
+    SGLang's TRT-LLM skip-softmax decode
+    (``SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR`` set), which kmla does not
+    implement. The DSA backend's own facts are checked once it exists
+    (``view_reasons``)."""
+    from sglang.srt.environ import envs
+
     reasons = []
     if capability[0] != 10:
         reasons.append(
@@ -103,6 +118,12 @@ def setup_reasons(
         )
     if heads not in HEADS:
         reasons.append(f"{heads} query heads per rank (supported: {HEADS})")
+    else:
+        from sgl_nvidia_mega.glm5_3 import runtime
+
+        why = heads_reason(heads, runtime.listed(SLOT))
+        if why is not None:
+            reasons.append(why)
     if top_k != TOP_K:
         reasons.append(f"top-k {top_k} (needs {TOP_K})")
     if (kv_lora_rank, qk_rope_head_dim) != (KV_LORA_RANK, QK_ROPE_HEAD_DIM):
@@ -120,7 +141,21 @@ def setup_reasons(
     )
     if scaled:
         reasons.append(f"layers {scaled} scale their KV (kmla reads unscaled rows)")
+    if envs.SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR.get() is not None:
+        reasons.append("TRTLLM-Gen skip-softmax decode is on")
     return reasons
+
+
+def heads_reason(heads: int, listed: bool) -> Optional[str]:
+    """Why kmla does not run at ``heads`` query heads per rank, or None: it ships up to
+    ``SHIPPED_MAX_HEADS``; above, it runs only when ``listed`` (the slot is named in
+    SGLANG_NVIDIA_MEGAKERNEL_SLOTS)."""
+    if heads <= SHIPPED_MAX_HEADS or listed:
+        return None
+    return (
+        f"{heads} query heads per rank (it ships at <= {SHIPPED_MAX_HEADS}; list {SLOT} "
+        "in SGLANG_NVIDIA_MEGAKERNEL_SLOTS to run it)"
+    )
 
 
 def view_reasons(dsa) -> list[str]:

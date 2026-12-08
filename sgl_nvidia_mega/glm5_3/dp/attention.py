@@ -239,8 +239,9 @@ def build_attention(model, slots, widths, *, rank0: bool):
     from sglang.srt.runtime_context import get_parallel
 
     from sgl_nvidia_mega.glm5_3 import runtime
-    from sgl_nvidia_mega.glm5_3.dp import KV_WRITE, binding_lacks, uk_qpack
+    from sgl_nvidia_mega.glm5_3.dp import KV_WRITE, binding_lacks
     from sgl_nvidia_mega.glm5_3.dp import kmla as kmla_mod
+    from sgl_nvidia_mega.glm5_3.dp import uk_qpack
 
     mm = model.model
     layers = [mm.layers[i] for i in range(mm.start_layer, mm.end_layer)]
