@@ -2,7 +2,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """The DP-attention step's attention group at attention TP > 1 (glm5_3.dp.attention):
 the o_proj after the attention steps, the hand-back to SGLang's module, and where the
-uk_qpack kernel takes the steps' place."""
+uk_qpack / kmla kernels take the steps' place."""
 
 import sys
 from types import ModuleType, SimpleNamespace
@@ -132,6 +132,43 @@ def test_uk_qpack_replaces_the_absorb_and_rope_only_where_it_serves(monkeypatch)
     # an unbuilt width takes the stock steps
     monkeypatch.setattr(AttentionStep, "q_absorb", lambda self, a, qn, s: "stock")
     assert steps.q_absorb(attn, torch.zeros(4, 2, 3), sc) == "stock"
+
+
+def test_kmla_replaces_the_sparse_mla_where_it_serves(monkeypatch):
+    calls = []
+
+    class Kmla:
+        def serves(self, rows):
+            return rows == 8
+
+        def check_view(self, dsa):
+            calls.append("check")
+
+        def forward(self, q, kv, pt, seq_lens, scale):
+            calls.append((tuple(q.shape), tuple(kv.shape), tuple(pt.shape), scale))
+            return torch.zeros(8, 2, 4)
+
+    monkeypatch.setattr(AttentionStep, "sparse_mla", lambda *a: "trtllm")
+    steps = attention.KernelSteps(kmla=Kmla())
+    dsa = SimpleNamespace(physical_page_size=2, kv_cache_dim=6)
+    view = SimpleNamespace(
+        dsa=dsa,
+        kv_pool=SimpleNamespace(get_key_buffer=lambda i: torch.zeros(4, 1, 6)),
+        metadata=SimpleNamespace(dsa_cache_seqlens_int32=None, cache_seqlens_int32=1),
+    )
+    sc = SimpleNamespace(view=view)
+    attn = SimpleNamespace(
+        attn_mqa=SimpleNamespace(
+            layer_id=0, tp_q_head_num=2, head_dim=6, scaling=0.5, k_scale_float=None
+        ),
+        num_local_heads=2,
+        kv_lora_rank=4,
+    )
+    topk = torch.zeros(8, 2048, dtype=torch.int32)
+    out = steps.sparse_mla(attn, torch.zeros(8, 12), topk, sc)
+    assert tuple(out.shape) == (8, 2, 4)
+    assert calls == ["check", ((8, 2, 6), (2, 2, 6), (8, 2048), 0.5)]
+    assert steps.sparse_mla(attn, torch.zeros(4, 12), topk[:4], sc) == "trtllm"
 
 
 @pytest.mark.parametrize(
