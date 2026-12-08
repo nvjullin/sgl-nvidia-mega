@@ -105,6 +105,7 @@ The slots (`runtime.DP_SLOTS` ship; `runtime.DP_OPT_IN_SLOTS` run only when list
 | `dp.attn_tp_qkv_a_gather`, `dp.attn_tp_qkv_a_push`, `dp.attn_tp_input_norm_early` (opt-in) | attention TP > 1 | Each rank projects its slice of the rows with `[fused_qkv_a \| indexer wk + gate]` (one weight storage per layer, laid out at build) and gathers the projection, the GEMM pushing its rows into the gather with the q_a / kv_a norms in the receive; the layer's input add + RMSNorm lets that GEMM launch at its start |
 | `dp.attn_tp_oproj_push` | attention TP > 1 | The o_proj GEMM pushing its rows into the fused reduce-scatter, where SGLang's own o_proj GEMM runs TGV |
 | `dp.attn_tp_uk_qpack`, `dp.attn_tp_kmla` | attention TP > 1, at most 16 attention heads a rank (above that, each only when listed in `SGLANG_NVIDIA_MEGAKERNEL_SLOTS`) | The W_UK absorb, RoPE, FP8 query and KV write in one kernel, and the sparse MLA over 8 or 4 KV splits |
+| `dp.attn_tp_indexer_split` (opt-in) | attention TP > 1 | The indexer's top-k on each rank's share of the verify rows, gathered |
 
 Each kernel serves the row counts it was built for and hands the others to its group's
 stock body, and each slot logs at startup what it serves or why not.
