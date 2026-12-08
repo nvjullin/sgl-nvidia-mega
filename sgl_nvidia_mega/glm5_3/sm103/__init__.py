@@ -4,7 +4,7 @@
 
 Kernels only: the plugin's glue decides where they run, owns every buffer and
 calls the family ``api`` modules; nothing here reads the environment or imports
-SGLang. ``cutlass_supported()`` is the version gate the plugin checks before
+SGLang, except SGLang's JIT loader for the CUDA C++ kernels (``ep``). ``cutlass_supported()`` is the version gate the plugin checks before
 engaging any kernel: on a cutlass-dsl version this package was not validated on,
 the plugin's spec refuses the flag on it.
 """
