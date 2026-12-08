@@ -88,6 +88,11 @@ DP_SLOTS = (
     # the router masks the CUDA graph's padded rows in its own launch (dp.router)
     "dp.router_mask_padded_rows",
     "dp.tp1_proj_tgv",
+    # at attention TP > 1 (dp.hops.TpHops): the attention-TP reduce-scatters and
+    # all-gathers on push kernels over the group's symmetric workspace (dp.attn_tp), and
+    # the MLP input's reduce-scatter, residual add and RMSNorm in one of them
+    "dp.attn_tp_push",
+    "dp.attn_tp_fused_rs_norm",
 )
 SHIPPED_SLOTS += DP_SLOTS
 # Slots that run only when listed in SLOTS_ENV. ll.moe.alt_stream_priority: the TP4
@@ -111,6 +116,7 @@ SLOT_NEEDS = (
     ("dp.push_fused_tail", "dp.push_a2a"),
     ("dp.push_fused_shared_add", "dp.push_fused_tail"),
     ("dp.push_fused_recv", "dp.push_fused_tail"),
+    ("dp.attn_tp_fused_rs_norm", "dp.attn_tp_push"),
 )
 
 
