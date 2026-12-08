@@ -115,7 +115,7 @@ def test_uk_qpack_replaces_the_absorb_and_rope_only_where_it_serves(monkeypatch)
             return ("uk", kw["q_nope"], kw["kv_rows"], kw["loc"])
 
     monkeypatch.setattr(uk_qpack, "write_target", lambda view, i: ("kv", "loc"))
-    steps = attention.G2Steps(uk=Uk(), layer_ids=(0, 1))
+    steps = attention.KernelSteps(uk=Uk(), layer_ids=(0, 1))
     attn = SimpleNamespace(
         attn_mqa=SimpleNamespace(layer_id=1),
         rotary_emb=SimpleNamespace(cos_sin_cache="cs"),

@@ -301,12 +301,12 @@ def _has_m31_host() -> bool:
     return name in frozenset().union(*map(_provided, _files(pattern)))
 
 
-def _has_draft_check() -> bool:
-    return DRAFT_CHECK_NAMES[0] in _provided(_files(DRAFT_CHECK)[0])
-
-
 def _has_dp_binding() -> bool:
     return "relayout_weights" in _provided(_files(BINDING)[0])
+
+
+def _has_draft_check() -> bool:
+    return DRAFT_CHECK_NAMES[0] in _provided(_files(DRAFT_CHECK)[0])
 
 
 def _has_dsa_view() -> bool:

@@ -9,9 +9,9 @@
 ``TpAttention`` runs a layer's attention as ``DeepseekV2AttentionMLA.forward`` does on
 the absorbed-MLA verify path: the attention steps of ``attention.step.AttentionStep``
 (the stock copy of ``forward_absorb_prepare`` / ``forward_absorb_core`` and the DSA
-backend's TRT-LLM sparse MLA; the G2 kernels replace steps there), then the output
-projection of ``_finish_absorb_output``: ``o_proj`` on SGLang's BF16 GEMM. With every
-step stock it is SGLang's attention bit for bit.
+backend's TRT-LLM sparse MLA; the attention slots' kernels replace steps there), then
+the output projection of ``_finish_absorb_output``: ``o_proj`` on SGLang's BF16 GEMM.
+With every step stock it is SGLang's attention bit for bit.
 """
 
 from __future__ import annotations
@@ -62,7 +62,7 @@ SGLANG_MIRRORS = {
 class TpAttention:
     """One verify width's attention group at attention TP > 1 (see the module
     docstring). ``steps``: the attention steps (``AttentionStep`` or a subclass whose
-    overrides run G2 kernels)."""
+    overrides run the attention slots' kernels)."""
 
     def __init__(self, model, steps: Optional[AttentionStep] = None) -> None:
         self.model = model
@@ -120,14 +120,15 @@ class TpAttention:
         return output, topk_indices
 
 
-class G2Steps(AttentionStep):
-    """``AttentionStep`` with the G2 kernels in place of its steps where they serve a
-    width (decided once per row count, at its first capture, from facts every rank of
-    the group shares):
+class KernelSteps(AttentionStep):
+    """``AttentionStep`` with the attention slots' kernels in place of its steps where
+    they serve a width (decided once per row count, at its first capture, from facts
+    every rank of the group shares):
 
     - ``uk``: uk_qpack (``dp.uk_qpack.UkQpack``; slot ``dp.attn_tp_uk_qpack``) in
       place of ``q_absorb`` + ``rope_cache``: the W_UK absorb, RoPE, FP8 query and the
-      KV-cache write in one kernel, bit for bit the steps it replaces.
+      KV-cache write in one kernel (its tcgen05 kernel bit for bit the steps it
+      replaces, its Triton kernel with changed arithmetic: ``dp.uk_qpack``).
     """
 
     def __init__(self, *, uk=None, layer_ids: Sequence[int] = ()) -> None:
@@ -172,7 +173,7 @@ class G2Steps(AttentionStep):
 
 def build_attention(model, slots, widths, *, rank0: bool):
     """The ``attention`` group of a target verify step served by ``hops.TpHops``:
-    ``TpAttention`` on ``G2Steps`` with the kernels of the requested slots that the
+    ``TpAttention`` on ``KernelSteps`` with the kernels of the requested slots that the
     setup takes (each built before the KV cache is sized; one that cannot serve is
     logged, not applied), or None (SGLang's attention module) with none of them."""
     if "dp.attn_tp_uk_qpack" not in slots:
@@ -210,7 +211,7 @@ def build_attention(model, slots, widths, *, rank0: bool):
             _log(rank0, "dp.attn_tp_uk_qpack: %s", uk.summary())
     if uk is None:
         return None
-    return TpAttention(model, G2Steps(uk=uk, layer_ids=layer_ids))
+    return TpAttention(model, KernelSteps(uk=uk, layer_ids=layer_ids))
 
 
 def _log(rank0: bool, msg: str, *args) -> None:
