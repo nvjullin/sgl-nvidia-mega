@@ -88,7 +88,7 @@ def _layer(log, i):
     return SimpleNamespace(
         input_layernorm=Norm(2.0, log, f"in{i}"),
         post_attention_layernorm=Norm(3.0, log, f"post{i}"),
-        self_attn=SimpleNamespace(prepare_qkv_latent=f"qkv{i}"),
+        self_attn=SimpleNamespace(prepare_qkv_latent=f"qkv{i}", layer_id=i),
     )
 
 
@@ -202,7 +202,7 @@ def test_the_push_slots_build_one_shared_collectives_object(monkeypatch):
     made, built = [], []
 
     class Push:
-        def __init__(self, group, *, fused_rs_norm):
+        def __init__(self, group, *, fused_rs_norm, **flags):
             made.append((group, fused_rs_norm))
 
         def build(self, rows):
@@ -215,9 +215,9 @@ def test_the_push_slots_build_one_shared_collectives_object(monkeypatch):
     monkeypatch.setattr(hops, "_PUSH", {})
     par = SimpleNamespace(attn_tp_size=4, moe_dense_tp_size=1, attn_tp_group="g")
     both = {"dp.attn_tp_push", "dp.attn_tp_fused_rs_norm"}
-    target, summary = hops.build_hops(par, both, (8, 16))
+    target, push = hops.build_hops(par, both, (8, 16))
     draft, _ = hops.build_hops(par, both, range(1, 4))
-    assert summary == "push"
+    assert push.summary() == "push"
     assert made == [("g", True)]  # one object (one workspace request) per process
     assert built == [[8, 16], [1, 2, 3]]  # each build adds its rows
     assert target.collectives is draft.collectives and target.fused_rs_norm
@@ -227,3 +227,19 @@ def test_the_push_slots_build_one_shared_collectives_object(monkeypatch):
     one = SimpleNamespace(attn_tp_size=1, moe_dense_tp_size=1, attn_tp_group="g")
     assert type(hops.build_hops(one, both, (8,))[0]) is DpHops
     assert len(made) == 1
+
+
+def test_a_layer_that_gathers_its_projection_keeps_its_input_on_the_slice(fake):
+    R, H = 4, 3
+    fake.rows = R
+    h = hops.TpHops(slice_inputs=frozenset({1}))
+    assert not h.is_stock
+    step = _step()
+    x = h.start(torch.ones(R, H), step)
+    assert step.gather_input == h.gather
+    x = h.pre_attention(_layer(fake.log, 0), x, step)
+    assert x.shape[0] == R and not step.input_on_slices  # first layer: its own rows
+    x = h.post_attention(_layer(fake.log, 0), torch.ones(R, H), step)
+    x = h.pre_attention(_layer(fake.log, 1), torch.ones(R // T, H), step)
+    assert x.shape[0] == R // T and step.input_on_slices  # no gather
+    assert "ag(2->4)" not in fake.log
