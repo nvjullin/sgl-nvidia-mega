@@ -195,6 +195,13 @@ class _Transport:
         )
         return "x_recv", "sf_recv", "ids_recv", "w_recv"
 
+    def dispatch_quant(self, x, scale, ids, weights, rows, *, early):
+        self.log.append(
+            f"push.dispatch_quant({tuple(x.shape)}, {x.dtype}, {tuple(scale.shape)}, {ids.dtype}, "
+            f"{weights.dtype}, {rows}, early={early})"
+        )
+        return "x_recv", "sf_recv", "ids_recv", "w_recv"
+
     def combine(self, hidden, ids_recv, topk_ids, rows):
         self.log.append(f"push.combine({ids_recv}, {topk_ids.dtype}, {rows})")
         return torch.ones(hidden.shape[0], 8)
@@ -236,6 +243,35 @@ def test_the_push_serves_the_experts_in_forward_impl_order(log):
         "push.combine(ids_recv, torch.int32, 30)",
     ]
     assert out.shape == (5, 8)
+
+
+def test_the_fused_quant_dispatch_quantizes_the_bf16_rows_itself(log, caplog):
+    group = moe.PushMoe(_Transport(log, cap=128), fused_quant=True)
+    with caplog.at_level("INFO", logger=moe.logger.name):
+        out = group._experts(
+            _experts(log), torch.zeros(5, 32, dtype=torch.bfloat16), _topk(5)
+        )
+    assert log == [
+        "push.dispatch_quant((5, 32), torch.bfloat16, (1,), torch.int32, torch.float32, 30, early=False)",
+        "run_moe_core(dispatch_output, ('w_recv', 'ids_recv', 'logits'))",
+        "symm(disabled=False)",
+        "push.combine(ids_recv, torch.int32, 30)",
+    ]
+    assert out.shape == (5, 8)
+    # an fp32 input keeps the separate quantize; rank 0 logs each outcome once
+    log.clear()
+    with caplog.at_level("INFO", logger=moe.logger.name):
+        group._experts(_experts(log), torch.zeros(5, 32), _topk(5))
+        group._experts(
+            _experts(log), torch.zeros(5, 32, dtype=torch.bfloat16), _topk(5)
+        )
+    assert log[0].startswith("fp4_quantize")
+    assert [r.getMessage() for r in caplog.records] == [
+        "NVIDIA megakernel: GLM-5.3 dp.push_fused_quant engaged: the push dispatch quantizes the MoE input",
+        "NVIDIA megakernel: GLM-5.3 dp.push_fused_quant not applied: the MoE input is torch.float32, not BF16",
+    ]
+    # without the transport the flag is off
+    assert not moe.PushMoe(None, fused_quant=True).fused_quant
 
 
 def test_more_rows_than_the_inbox_holds_run_sglangs_experts(log):
@@ -341,6 +377,7 @@ def test_each_layer_refusal_is_named(log):
     "slots, push, router",
     [
         ({"dp.push_a2a", "dp.router_tiny_gemm"}, True, 160),
+        ({"dp.push_a2a", "dp.push_fused_quant"}, True, None),
         ({"dp.router_tiny_gemm"}, False, 160),
         ({"dp.push_a2a"}, True, None),
         (set(), False, None),
@@ -380,6 +417,7 @@ def test_the_build_makes_the_moe_group_of_the_requested_slots(
         assert len({id(g) for g in groups.values()}) == 1
         assert groups[4].router_rows == router
         assert (groups[4].transport is not None) == push
+        assert groups[4].fused_quant == ("dp.push_fused_quant" in slots)
     else:
         assert all(type(g) is executor.DpMlp for g in groups.values())
     if push:
