@@ -276,6 +276,39 @@ def test_the_split_and_the_discard_take_the_indexer_top_k(capture, monkeypatch):
     assert steps.indexer(attn, None, "prev", step) == "stock"
 
 
+@pytest.mark.parametrize("backend, applied", [("sgl-kernel", True), ("torch", False)])
+def test_the_discard_builds_where_sglangs_top_k_runs_v2(
+    monkeypatch, caplog, backend, applied
+):
+    from sglang.srt import runtime_context
+
+    from sgl_nvidia_mega.glm5_3.sm103.attention import topk_v2_discard
+
+    built = []
+    monkeypatch.setattr(topk_v2_discard, "build", lambda: built.append(1))
+    monkeypatch.setattr(
+        runtime_context,
+        "get_exec",
+        lambda: SimpleNamespace(kernel=SimpleNamespace(dsa_topk_backend=backend)),
+    )
+    attn = SimpleNamespace(attn_mqa=SimpleNamespace(layer_id=3))
+    model = SimpleNamespace(
+        model=SimpleNamespace(
+            layers=[SimpleNamespace(self_attn=attn)], start_layer=0, end_layer=1
+        )
+    )
+    with caplog.at_level("INFO", logger=attention.logger.name):
+        group = attention.build_attention(
+            model, {"dp.attn_tp_topk_discard"}, [6, 12], rank0=True
+        )
+    if applied:
+        assert group is not None and group.steps.discard and built == [1]
+        assert "dp.attn_tp_topk_discard: the indexer top-k" in caplog.text
+    else:
+        assert group is None and built == []
+        assert "dp.attn_tp_topk_discard not applied: the DSA top-k" in caplog.text
+
+
 def test_the_split_plans_at_the_step_start_and_joins_at_its_end():
     calls = []
 

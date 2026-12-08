@@ -15,7 +15,7 @@ fused transform, a PAGED transform, one page-table row per score row, top-k at m
 2048), it launches this package's copy of that kernel (``topk_v2_discard.cuh``), built
 with ``SGL_TOPK_V2_DISCARD_SCORES``; every other route is SGLang's own call, unchanged
 (``takes_discard`` decides from flags, the metadata's backend and shapes alone, alike on
-every rank).
+every rank). ``setup_reasons`` names why a server's top-k never takes that route.
 
 Build: ``build`` compiles the one module (SGLang's JIT loader and cache) with the flags
 SGLang's ``_jit_topk_v2_module`` builds the stock kernel with in this process (top-k
@@ -208,6 +208,20 @@ def topk_transform_paged_v2_discard(
     _module.topk_transform_paged(
         scores, seq_lens, page_tables, out_page_indices, page_size, metadata, None
     )
+
+
+def setup_reasons(topk_backend) -> list[str]:
+    """Why a server's indexer top-k never takes SGLang's top-k v2 paged route, so the
+    discard build would never launch (empty if it can take it). ``topk_backend``: the
+    model runner's DSATopKBackend."""
+    from sglang.srt.environ import envs
+
+    if envs.SGLANG_DSA_FUSE_TOPK.get() and topk_backend.should_use_topk_v2():
+        return []
+    return [
+        "the DSA top-k is not SGLang's fused top-k v2 (the sgl-kernel backend with "
+        "SGLANG_OPT_USE_TOPK_V2 and SGLANG_DSA_FUSE_TOPK)"
+    ]
 
 
 def takes_discard(metadata, logits: torch.Tensor, topk: int) -> bool:

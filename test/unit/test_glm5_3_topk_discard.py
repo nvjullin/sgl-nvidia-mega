@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """The DSA top-k v2 that discards dead scores from L2 (glm5_3/sm103/attention/
-topk_v2_discard.py), on CPU.
+topk_v2_discard.py).
 
-SGLang's JIT loader, occupancy probe and device arch are faked: nothing compiles or
-touches a GPU.
+On CPU, SGLang's JIT loader, occupancy probe and device arch are faked: nothing compiles
+or touches a GPU.
 
 - ``topk_v2_discard.cuh`` is the installed SGLang's ``topk_v2.cuh`` plus the discard
   (the difference is pinned), keeps the source's attribution, and includes exactly the
@@ -14,7 +14,12 @@ touches a GPU.
   it compiles once, refuses capture, and a launch before it raises;
 - ``topk_transform`` takes the discard build exactly where SGLang's
   ``DSATopKBackend.topk_transform`` routes to the top-k v2 paged kernel (checked against
-  SGLang's own routing), passing the same arguments, and is SGLang's own call elsewhere.
+  SGLang's own routing), passing the same arguments, and is SGLang's own call elsewhere;
+  ``setup_reasons`` names a server whose top-k never takes that route.
+
+On a CUDA GPU (skipped elsewhere), the built kernel selects the slots SGLang's top-k v2
+selects on each dispatch path, and changes no byte of the scores outside each row's
+whole lines in ``[0, seq_len)``.
 """
 
 import difflib
@@ -40,7 +45,7 @@ INCLUDE = SGLANG / "kernels/jit/include"
 # sha256[:16] of the -/+ lines (no hunk headers) of the unified diff from SGLang's
 # topk_v2.cuh to topk_v2_discard.cuh's body: the discard alone. When it changes, read
 # SGLang's change to topk_v2.cuh, port it to the copy, then pin the new digest.
-DISCARD_DIFF = "e43fd4f3298c4346"
+DISCARD_DIFF = "09f76a55a1b64fd9"
 
 
 def _discard_diff() -> list:
@@ -203,6 +208,36 @@ def test_build_refuses_capture_and_launch_needs_build(discard, monkeypatch):
     assert discard.loads == []
 
 
+@pytest.mark.parametrize(
+    "backend, env, served",
+    [
+        ("SGL_KERNEL", None, True),
+        ("FLASHINFER", None, False),
+        ("TORCH", None, False),
+        ("SGL_KERNEL", "SGLANG_OPT_USE_TOPK_V2", False),
+        ("SGL_KERNEL", "SGLANG_DSA_FUSE_TOPK", False),
+    ],
+)
+def test_setup_reasons_name_a_server_whose_top_k_never_runs_v2(
+    discard, backend, env, served
+):
+    from contextlib import ExitStack
+
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+
+    with ExitStack() as stack:
+        if env is not None:
+            stack.enter_context(getattr(envs, env).override(False))
+        why = discard.mod.setup_reasons(getattr(DSATopKBackend, backend))
+    assert (why == []) is served
+    if not served:
+        assert why == [
+            "the DSA top-k is not SGLang's fused top-k v2 (the sgl-kernel backend "
+            "with SGLANG_OPT_USE_TOPK_V2 and SGLANG_DSA_FUSE_TOPK)"
+        ]
+
+
 def _routes(monkeypatch):
     """SGLang's DSATopKBackend.topk_transform with each route recorded."""
     from sglang.srt.layers.attention.dsa import dsa_topk_backend
@@ -355,3 +390,69 @@ def test_the_discard_takes_exactly_sglangs_v2_paged_route(discard, monkeypatch, 
         assert page_table is attn.real_page_table and plan is attn.topk_v2_plan
         assert page_size == 64 and raw is None
         assert dest is out and out.shape == (6, topk) and out.dtype == torch.int32
+
+
+# (rows, longest row) per dispatch path of the paged transform, which the score stride
+# picks: register (levels 0 and 1), streaming (level 2: up to the cluster floor, 24576 on
+# Blackwell at <= 15 rows), and where the device has clusters the fused small-batch
+# cluster kernel and the persistent cluster pool + main kernel. Rows' lengths vary below
+# the longest, odd ones included, so some rows are trivial and lines are shared.
+GPU_SHAPES = [(8, 4096), (8, 16000), (8, 24000), (4, 131072), (64, 196608)]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+@pytest.mark.parametrize("rows, longest", GPU_SHAPES)
+@torch.inference_mode()
+def test_on_gpu_the_discard_selects_sglangs_slots_and_drops_only_its_rows_lines(
+    rows, longest
+):
+    from sglang.kernels.ops.attention.dsv4.topk import (
+        plan_topk_v2,
+        topk_transform_paged_v2,
+    )
+
+    from sgl_nvidia_mega.glm5_3.sm103.attention import topk_v2_discard
+
+    topk_v2_discard.build()
+    k, page_size, line = 2048, 64, 128 // 4
+    gen = torch.Generator().manual_seed(rows * 1000003 + longest)
+    lengths = torch.randint(0, longest + 1, (rows,), generator=gen)
+    lengths[0], lengths[-1] = longest, k + 1  # the longest row; one just over top-k
+    width = (longest + 3) // 4 * 4 + 8  # a stride past the longest row
+    # distinct scores per row (a permutation), exact in fp32
+    scores = torch.stack(
+        [torch.randperm(width, generator=gen).float() for _ in range(rows)]
+    ).cuda()
+    seq_lens = lengths.to(torch.int32).cuda()
+    pages = (width + page_size - 1) // page_size
+    page_table = torch.stack(
+        [torch.randperm(pages, generator=gen) for _ in range(rows)]
+    ).to(device="cuda", dtype=torch.int32)
+    plan = plan_topk_v2(seq_lens)
+    torch.cuda.synchronize()
+    before = scores.cpu()
+    stock = torch.full((rows, k), -1, dtype=torch.int32, device="cuda")
+    topk_transform_paged_v2(scores, seq_lens, page_table, stock, page_size, plan)
+    out = torch.full_like(stock, -1)
+    topk_v2_discard.topk_transform_paged_v2_discard(
+        scores, seq_lens, page_table, out, page_size, plan
+    )
+    torch.cuda.synchronize()
+    after = scores.cpu()
+    for row, (got, want) in enumerate(zip(out.cpu().tolist(), stock.cpu().tolist())):
+        assert sorted(got) == sorted(want), f"row {row} of length {int(lengths[row])}"
+    # Only whole 128-B lines inside a row's [0, seq_len) may change; the cluster paths
+    # (stock too) fill the row's last partial 16-B vector past seq_len with NaN.
+    base = scores.data_ptr() // 4
+    for row in range(rows):
+        n = int(lengths[row])
+        start = base + row * width
+        first = -(-start // line) * line - start
+        last = (start + n) // line * line - start
+        keep = torch.ones(width, dtype=torch.bool)
+        if last > first:
+            keep[first:last] = False
+        keep[n : (n + 3) // 4 * 4] = False
+        assert torch.equal(
+            after[row][keep].view(torch.int32), before[row][keep].view(torch.int32)
+        ), f"row {row} of length {n}: bytes outside its whole score lines changed"

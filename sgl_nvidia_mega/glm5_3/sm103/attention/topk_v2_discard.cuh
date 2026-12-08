@@ -790,7 +790,7 @@ CLUSTER_TOPK_KERNEL void topk_small_batch_cluster_kernel(const __grid_constant__
     device::PDLTriggerSecondary<kPDL>();
     if constexpr (kOwnTransform && kDiscardScores<kMode>) {
       // Every rank reads its own interleaved chunks of the row: once all ranks arrive (each thread after
-      // its last load, with release order), each rank drops one contiguous eighth of the row's lines.
+      // its last load, with release order), each rank drops one contiguous 1/kClusterSize of the row's lines.
       // The transform overlaps the barrier.
       auto read_done = cluster.barrier_arrive();
       __syncthreads();

@@ -86,8 +86,10 @@ SGLANG_READS = {
         "tp_rank",
         '"attn_dcp_size"',
         "get_spec",
+        "get_exec",
     ),
-    "srt/arg_groups/fields/*.py": ("speculative_num_draft_tokens",),
+    "srt/arg_groups/fields/*.py": ("speculative_num_draft_tokens", "dsa_topk_backend"),
+    "srt/layers/attention/dsa/dsa_topk_backend.py": ("DSATopKBackend",),
     "srt/state_capturer/indexer_topk.py": ("maybe_capture_indexer_topk",),
     "srt/layers/attention/dsa/dsa_indexer.py": (
         "index_topk",
@@ -487,14 +489,26 @@ def build_attention(model, slots, widths, *, rank0: bool, qkv=None, collectives=
                 # the top-k all-gather's output rows, padded past the step's widths
                 collectives.build(split.gathered_rows())
             _log(rank0, "dp.attn_tp_indexer_split: %s", split.summary())
-    discard = "dp.attn_tp_topk_discard" in want
-    if discard:
+    discard = False
+    if "dp.attn_tp_topk_discard" in want:
+        from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
+        from sglang.srt.runtime_context import get_exec
+
         from sgl_nvidia_mega.glm5_3.sm103.attention import topk_v2_discard
 
-        topk_v2_discard.build()
-        _log(
-            rank0, "dp.attn_tp_topk_discard: the indexer top-k drops its scores from L2"
+        why = topk_v2_discard.setup_reasons(
+            DSATopKBackend(get_exec().kernel.dsa_topk_backend)
         )
+        if why:
+            _log(rank0, "dp.attn_tp_topk_discard not applied: %s", "; ".join(why))
+        else:
+            topk_v2_discard.build()
+            discard = True
+            _log(
+                rank0,
+                "dp.attn_tp_topk_discard: the indexer top-k on SGLang's top-k v2 "
+                "paged route drops its scores from L2",
+            )
     push = None
     if oproj:
 
