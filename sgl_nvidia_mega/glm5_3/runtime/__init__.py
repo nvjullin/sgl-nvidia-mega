@@ -93,6 +93,9 @@ DP_SLOTS = (
     # the MLP input's reduce-scatter, residual add and RMSNorm in one of them
     "dp.attn_tp_push",
     "dp.attn_tp_fused_rs_norm",
+    # at attention TP > 1 (dp.attention.TpAttention): uk_qpack (W_UK absorb, RoPE, FP8
+    # query and KV write in one kernel)
+    "dp.attn_tp_uk_qpack",
 )
 SHIPPED_SLOTS += DP_SLOTS
 # Slots that run only when listed in SLOTS_ENV. ll.moe.alt_stream_priority: the TP4
@@ -130,6 +133,12 @@ def _requested_slots() -> frozenset:
 
 
 SLOTS = _requested_slots()
+
+
+def listed(slot: str) -> bool:
+    """Whether SLOTS_ENV names ``slot``: a slot's opt-in forms run only then."""
+    return os.environ.get(SLOTS_ENV) is not None and slot in SLOTS
+
 
 # Opt-in for nodes without NVLink multicast, where SGLang's FlashInfer all-reduce +
 # RMSNorm fusion does not apply: the covered steps run anyway, the stock residual
