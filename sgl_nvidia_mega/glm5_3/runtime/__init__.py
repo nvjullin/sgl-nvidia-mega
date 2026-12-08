@@ -119,6 +119,11 @@ DP_OPT_IN_SLOTS = (
     "dp.attn_tp_qkv_a_gather",
     "dp.attn_tp_qkv_a_push",
     "dp.attn_tp_input_norm_early",
+    # the indexer's top-k computed on each rank's share of the verify rows and gathered
+    # (dp.indexer_split, from MIN_ROWS rows a DP group). MIN_ROWS was tuned at 100k-190k
+    # token contexts and the gain depends on the context length, so the split runs only
+    # when listed until MIN_ROWS is derived from it
+    "dp.attn_tp_indexer_split",
 )
 OPT_IN_SLOTS += DP_OPT_IN_SLOTS
 # the draft's slots, which build with the draft spec
