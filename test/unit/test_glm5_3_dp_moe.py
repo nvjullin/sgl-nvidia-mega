@@ -774,3 +774,92 @@ def test_the_build_checks_the_tail_hooks(
         else (False,) * 3
     )
     assert got == flags
+
+
+# ---------------------------------------------------------------- dp.shared_gate_up_silu
+
+
+def test_the_shared_expert_runs_on_the_fused_gate_up_when_built(log):
+    calls = []
+    fused = SimpleNamespace(shared_experts=lambda moe, h: calls.append("fused") or "f")
+    stock = SimpleNamespace(
+        _forward_shared_experts=lambda h: calls.append("stock") or "s"
+    )
+    assert moe.PushMoe(shared_mlp=fused)._shared_experts(stock, None) == "f"
+    assert moe.PushMoe()._shared_experts(stock, None) == "s"
+    assert calls == ["fused", "stock"]
+
+
+@pytest.mark.parametrize("attn_tp, rows", [(1, [6, 12, 18]), (4, [1, 2, 3, 4, 5])])
+def test_the_build_compiles_the_shared_gate_up_at_the_moe_input_rows(
+    log, monkeypatch, attn_tp, rows
+):
+    from sgl_nvidia_mega.glm5_3 import dp, runtime
+    from sgl_nvidia_mega.glm5_3.dp import shared_mlp
+
+    built = []
+    monkeypatch.attn_tp = attn_tp
+    monkeypatch.setattr(shared_mlp, "declined", lambda: None)
+    monkeypatch.setattr(
+        shared_mlp,
+        "build",
+        lambda model, r: built.append(r) or SimpleNamespace(summary=lambda: "s"),
+    )
+    monkeypatch.setattr(runtime, "SLOTS", frozenset({"dp.shared_gate_up_silu"}))
+    out = dp.build_target(
+        SimpleNamespace(config=None),
+        None,
+        SimpleNamespace(widths=(6, 12, 18), binding=None, tokens_per_request=6),
+    )
+    assert built == [rows]
+    group = out.providers[6].mlp
+    assert isinstance(group, moe.PushMoe) and group.shared_mlp is not None
+    assert group.transport is None and group.router_rows is None
+
+
+@pytest.mark.parametrize("declined", [None, "FlashInfer 9.9: not validated"])
+def test_a_declined_shared_gate_up_refuses_no_layer_at_load(monkeypatch, declined):
+    from sgl_nvidia_mega.glm5_3 import dp, runtime
+    from sgl_nvidia_mega.glm5_3.dp import shared_mlp
+
+    class DeepseekV2Model:
+        llama_4_scaling_config = None
+
+    monkeypatch.setattr(runtime, "SLOTS", frozenset({"dp.shared_gate_up_silu"}))
+    monkeypatch.setattr(moe, "layer_reasons", lambda model: [])
+    monkeypatch.setattr(shared_mlp, "declined", lambda: declined)
+    monkeypatch.setattr(
+        shared_mlp,
+        "refusals",
+        lambda model: ["MoE layers [3]: gate_up_proj has a bias"],
+    )
+    reasons = dp.model_reasons(SimpleNamespace(model=DeepseekV2Model()))
+    if declined is None:
+        assert reasons == [
+            "glm5_3/dp: slot dp.shared_gate_up_silu: MoE layers [3]: gate_up_proj has a bias"
+        ]
+    else:
+        assert reasons == []
+
+
+def test_an_unvalidated_flashinfer_declines_the_shared_gate_up_and_says_why(
+    log, monkeypatch, caplog
+):
+    from sgl_nvidia_mega.glm5_3 import dp, runtime
+    from sgl_nvidia_mega.glm5_3.dp import shared_mlp
+
+    built = []
+    monkeypatch.attn_tp = 1
+    monkeypatch.setattr(shared_mlp, "declined", lambda: "FlashInfer 9.9: not validated")
+    monkeypatch.setattr(shared_mlp, "build", lambda model, r: built.append(r))
+    monkeypatch.setattr(runtime, "SLOTS", frozenset({"dp.shared_gate_up_silu"}))
+    with caplog.at_level("WARNING", logger=dp.logger.name):
+        out = dp.build_target(
+            SimpleNamespace(config=None),
+            None,
+            SimpleNamespace(widths=(6,), binding=None, tokens_per_request=6),
+        )
+    # the megakernel still builds; only the shared expert keeps SGLang's path
+    assert built == [] and not out.providers[6].serves()
+    assert "dp.shared_gate_up_silu declined" in caplog.text
+    assert "FlashInfer 9.9: not validated" in caplog.text
