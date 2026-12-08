@@ -154,6 +154,17 @@ def test_a_slot_names_the_binding_members_this_sglang_lacks(monkeypatch):
     assert dp.binding_lacks(dp.RELAYOUT + dp.KV_WRITE) == []
 
 
+def test_the_qkv_a_gather_and_push_run_only_when_listed(monkeypatch):
+    from sgl_nvidia_mega.glm5_3 import runtime
+
+    slots = ("dp.attn_tp_qkv_a_gather", "dp.attn_tp_qkv_a_push")
+    for slot in slots:
+        assert slot not in runtime.SHIPPED_SLOTS and slot in runtime.OPT_IN_SLOTS
+    # listed, they are known slots
+    monkeypatch.setattr(runtime, "SLOTS", frozenset({*slots, "dp.attn_tp_push"}))
+    assert runtime.slot_reasons() == []
+
+
 def test_a_slot_is_listed_only_when_the_slot_list_names_it(monkeypatch):
     from sgl_nvidia_mega.glm5_3 import runtime
 
@@ -171,6 +182,10 @@ def test_a_slot_is_listed_only_when_the_slot_list_names_it(monkeypatch):
     "slots, why",
     [
         ({"dp.push_fused_tail"}, "slot 'dp.push_fused_tail' needs slot 'dp.push_a2a'"),
+        (
+            {"dp.attn_tp_qkv_a_push", "dp.attn_tp_push"},
+            "slot 'dp.attn_tp_qkv_a_push' needs slot 'dp.attn_tp_qkv_a_gather'",
+        ),
         ({"dp.attn_tp_fused_rs_norm"}, "needs slot 'dp.attn_tp_push'"),
         ({"dp.typo"}, "unknown slot 'dp.typo'"),
     ],
