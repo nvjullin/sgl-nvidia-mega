@@ -4,6 +4,7 @@
 | --- | --- | --- |
 | B300 / GB300 (SM103), Rubin (SM107) | 8 (one node, or two trays of one NVLink domain); 4 (one GB300 tray or one Rubin node) | TP8: MTP target verify steps of 4 to 16 rows (batch 1 to 4 at 4 rows a request, batch 1 to 2 at 6); TP4: verify steps of up to 48 rows at 4 to 6 rows a request (batch 1 to 8 at 6); the NextN draft step in its captured graphs |
 | Rubin (SM107), GLM-5.2 | 16 (four trays of one NVLink domain) | One request, EAGLE 7 steps / topk 1 / 8 draft tokens: the 75-layer decoder chain, dense layers 0-2, the fused NextN draft and the fused verify tail. See [TP16 on Rubin](#tp16-on-rubin) |
+| GB300 (SM103), DP attention | 4, 8, 16 or 32 with `--attn-dp-size` > 1 (attention TP = TP / attention DP), EP = TP | MTP decode: every target verify graph the decode CUDA graphs capture (up to 1024 rows a DP group) and the NextN draft's captured draft-decode and draft-extend graphs. See [DP attention on GB300](#dp-attention-on-gb300) |
 
 Larger verify steps, prefill and extend run SGLang's standard path, and the NextN draft step runs on its draft spec.
 
@@ -66,6 +67,31 @@ The units' plans (GEMM ranges, hop caps, row caps) were measured on GB300 (`glm5
 The TP4 split-K GEMMs (`ll.gemm`) run FlashInfer's split-K kernel (`mm_bf16(..., tactic=)`) when the installed FlashInfer has it with the synchronization fixes (`SplitKTactic.SYNC_FIXED`); otherwise, and on Rubin (SM107), where FlashInfer's explicit tactics do not run, they run the plugin's vendored copy (`ll/kernels/cute/splitk.py`). The startup log names the source. `SGLANG_NVIDIA_MEGAKERNEL_GLM_GEMM_SPLITK` switches it: `auto` (the default), `flashinfer` (FlashInfer's kernel even without the fixes; the server stops if FlashInfer has no such API) or `vendored`.
 
 With the megakernel on, all shipped slots run; none needs to be listed. `SGLANG_NVIDIA_MEGAKERNEL_SLOTS` (comma-separated) overrides that list for tests and bisecting only; a list without a slot another needs (`dnorm` needs `qkv_a_small_m_shared` and `hops`, `qkv_a_small_m_shared` needs `attention`, `draft_rowselect` needs `draft`) stops the server at startup, naming it. Slot `draft` needs embedding replication, which the flag turns on (it sets `SGLANG_ENABLE_EMBED_REPLICATION` when it is unset), greedy draft acceptance and an SGLang whose EAGLE draft graph runners run a draft spec's capture check; the server stops at startup, naming each one that is missing (an explicit `SGLANG_ENABLE_EMBED_REPLICATION=0` too).
+
+## DP attention on GB300
+
+When the server runs DP attention (`--attn-dp-size` > 1), the GLM-5.3 specs take the
+DP-attention branch (`glm5_3/dp/`) before any TP-size branch. It serves the decode of
+an aggregated server or of the decode role of a PD-disaggregated deployment: each
+captured target verify step and each captured NextN draft-decode and draft-extend step
+runs as step groups (`dp/executor.py`: hops, attention, MLP) whose stock bodies copy
+SGLang's DP-attention forward bit for bit, with kernels in place of a group where a
+slot serves its width. Prefill, extend and eager steps run SGLang's path.
+
+It needs GB300 (SM103); TP 4, 8, 16 or 32 with `--ep-size` equal to the TP size and an
+attention DP size that divides it; `--kv-cache-dtype fp8_e4m3 --page-size 64
+--attention-backend dsa --dsa-decode-backend trtllm --moe-a2a-backend
+flashinfer_nvlink_one_sided --moe-runner-backend flashinfer_cutedsl
+--speculative-moe-runner-backend flashinfer_trtllm` and `--moe-dense-tp-size 1` (or
+unset); EAGLE (or NEXTN) with `--speculative-eagle-topk 1`; decode CUDA graphs; and
+none of the DP LM head, multi-layer EAGLE, adaptive speculation, redundant experts or
+an expert-distribution recorder. A setup it does not serve stops at startup, naming each reason. At attention
+TP > 1 SGLang itself must admit the FlashInfer all-to-all with attention TP inside DP
+attention, which SGLang before that change refuses at startup.
+
+With every group on its stock body the step is SGLang's bit for bit. The test-only
+parity switch (`SGLANG_NVIDIA_MEGAKERNEL_PARITY=1`) compares the stock bodies with
+SGLang's forward on the graph runners' warm-up steps.
 
 ## TP16 on Rubin
 

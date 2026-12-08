@@ -118,6 +118,10 @@ class NoDraftStep:
 
 def _model_disable_reasons(model, hf_config) -> list[str]:
     """What the draft step needs beyond the requirements, read at load."""
+    from sgl_nvidia_mega.glm5_3 import dp
+
+    if dp.is_dp_attention():
+        return dp.model_reasons(model)
     if target._tp_size() == target.SM107_TP_SIZE:
         from sgl_nvidia_mega.glm5_3 import sm107
 
@@ -151,6 +155,12 @@ def _model_disable_reasons(model, hf_config) -> list[str]:
 
 
 def _build(model, hf_config, ctx):
+    from sgl_nvidia_mega.glm5_3 import dp
+
+    if dp.is_dp_attention():
+        from sgl_nvidia_mega.glm5_3.dp.draft import build_draft
+
+        return build_draft(model, hf_config, ctx)
     if target._tp_size() == target.SM107_TP_SIZE:
         from sgl_nvidia_mega.glm5_3 import sm107
 
@@ -200,6 +210,9 @@ SPEC = MegakernelSpec(
         ),
         "speculative_algorithm",
         "nnodes",
+        # DP attention with an expert-parallel MoE as the target (glm5_3/dp)
+        "attn_dp_size",
+        "ep_size",
     ),
     # the target's TP group, also across two trays
     numerics=NUMERICS,

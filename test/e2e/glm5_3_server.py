@@ -55,3 +55,57 @@ ARGS = [
     "--max-running-requests",
     "16",
 ] + os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_E2E_EXTRA_ARGS", "").split()
+
+# DP attention (glm5_3/dp): the attention DP sizes the DP tests run at TP4, attention
+# TP 1 (SGLang's boundary) and attention TP 2 (the step's copy of it)
+DP_SIZES = (4, 2)
+# Decode requests a DP rank captures (its widest verify step: 6 rows a request)
+DP_RANK_REQUESTS = 32
+
+
+def dp_args(attn_dp_size: int) -> list[str]:
+    """The DP-attention launch the spec admits at TP4 (dp.SERVER_ARGS), with the MoE
+    expert-parallel over the TP group, as docs/models/glm5_3.md launches it."""
+    return [
+        "--trust-remote-code",
+        "--tp",
+        "4",
+        "--attn-dp-size",
+        str(attn_dp_size),
+        "--ep-size",
+        "4",
+        "--quantization",
+        "modelopt_fp4",
+        "--fp4-gemm-backend",
+        "flashinfer_cutedsl",
+        "--kv-cache-dtype",
+        "fp8_e4m3",
+        "--page-size",
+        "64",
+        "--attention-backend",
+        "dsa",
+        "--dsa-decode-backend",
+        "trtllm",
+        "--moe-a2a-backend",
+        "flashinfer_nvlink_one_sided",
+        "--moe-runner-backend",
+        "flashinfer_cutedsl",
+        "--speculative-moe-runner-backend",
+        "flashinfer_trtllm",
+        "--moe-dense-tp-size",
+        "1",
+        "--speculative-algorithm",
+        "EAGLE",
+        "--speculative-num-steps",
+        str(TOKENS - 1),
+        "--speculative-eagle-topk",
+        "1",
+        "--speculative-num-draft-tokens",
+        str(TOKENS),
+        "--cuda-graph-max-bs-decode",
+        str(DP_RANK_REQUESTS),
+        "--max-running-requests",
+        str(DP_RANK_REQUESTS * attn_dp_size),
+        "--context-length",
+        "16384",
+    ] + os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_E2E_EXTRA_ARGS", "").split()

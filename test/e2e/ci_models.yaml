@@ -20,6 +20,7 @@ glm5_3:
   tests:
     - test_glm5_3_server.py
     - test_glm5_3_switch.py
+    - test_glm5_3_dp_server.py
 
 # The runner: four GB300 on one host, in SGLang's cu134 image: it carries the MSA
 # kernels SGLang's MiniMax-M3.1 support imports, at SGLang's pinned commit (no other
