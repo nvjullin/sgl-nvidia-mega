@@ -10,8 +10,9 @@ the positions, the RoPE cos / sin cache and W_UK, plus the layer's KV rows and w
 are written in the kernel, so the stock ``set_mla_kv_buffer`` call does not run.
 
 Kernel per row count, fixed at build (``pick``): the tcgen05 kernel
-(``sm103/attention/uk_qpack_tcgen05.py``) at 17-128 rows and at most 16 heads per rank on an
-SM100-family GPU, the Triton kernel (``sm103/attention/uk_qpack.py``) otherwise. Declared
+(``sm103/attention/uk_qpack_tcgen05.py``) at 17-128 rows, at most 16 heads per rank and at
+most 8 rows a head on an SM100-family GPU, the Triton kernel (``sm103/attention/uk_qpack.py``)
+otherwise. Declared
 numerics: the tcgen05 kernel is bitwise identical to the three-kernel stock path (the bf16
 ``torch.bmm`` absorb, ``mla_quantize_and_rope_for_fp8`` at scale 1 and ``set_mla_kv_buffer``'s
 row scatter, which skips the padding slot 0); the Triton kernel is not declared so (its RoPE
@@ -97,6 +98,10 @@ SKIP_LOC = 0
 TCGEN05_MIN_ROWS = 17
 TCGEN05_MAX_ROWS = 128
 TCGEN05_MAX_HEADS = 16
+# The tcgen05 kernel's q RoPE runs on two warps of each CTA, each warp serving at most half
+# the heads of one row, so it writes every head only with at least two warps a row: at most
+# (N / 64) * heads rows (uk_qpack_tcgen05.qpe_covers)
+TCGEN05_ROWS_PER_HEAD = NOPE_DIM // 64
 
 TRITON = "triton"
 TCGEN05 = "tcgen05"
@@ -113,6 +118,7 @@ def pick(
         and rope_dim == ROPE_DIM
         and TCGEN05_MIN_ROWS <= rows <= TCGEN05_MAX_ROWS
         and heads <= TCGEN05_MAX_HEADS
+        and rows <= TCGEN05_ROWS_PER_HEAD * heads
     ):
         return TCGEN05
     return TRITON
@@ -120,7 +126,7 @@ def pick(
 
 # Attention heads per rank up to which the slot ships: measured faster than SGLang's
 # three kernels at 16 heads (attention TP 4); the Triton kernel measured slower than
-# them at 64, and 32 is unmeasured. Above it the slot runs only when SLOTS_ENV lists it.
+# them at 64, and at 32 above 60 rows. Above it the slot runs only when SLOTS_ENV lists it.
 SHIPPED_MAX_HEADS = 16
 
 

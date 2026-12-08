@@ -4,8 +4,8 @@
 (glm5_3/dp/uk_qpack.py and sm103/attention/uk_qpack{,_tcgen05}.py), on CPU with the kernel
 launches faked:
 
-- the kernel per row count: tcgen05 at 17-128 rows and <= 16 heads on SM100-family GPUs,
-  Triton otherwise;
+- the kernel per row count: tcgen05 at 17-128 rows, <= 16 heads and <= 8 rows a head (where
+  its q RoPE covers every head) on SM100-family GPUs, Triton otherwise;
 - every W_UK / RoPE setup uk_qpack cannot serve is refused at build, by name;
 - every KV layout and write-slot fact that would make the fused write differ from the stock
   ``set_mla_kv_buffer`` declines, by name; the write target is the layer's key buffer as
@@ -128,6 +128,15 @@ def test_triton_serves_everything_else(case):
 
 def test_tcgen05_serves_fewer_heads_too():
     assert _pick(17, heads=8) == glue.TCGEN05
+
+
+@pytest.mark.parametrize("heads, top", [(16, 128), (8, 64), (4, 32)])
+def test_tcgen05_serves_at_most_8_rows_a_head(heads, top):
+    """Its q RoPE writes every head only with two warps a row (qpe_covers): at 8 heads
+    per rank 65-128 rows would leave half the heads' RoPE unwritten."""
+    assert [r for r in range(1, 200) if _pick(r, heads=heads) == glue.TCGEN05] == list(
+        range(17, top + 1)
+    )
 
 
 # ---- setup refusals ----
@@ -498,6 +507,37 @@ def test_tcgen05_launches_only_a_compiled_kernel(tcgen05_kernel, monkeypatch):
     monkeypatch.setattr(tcgen05_kernel, "_COMPILED", {})
     with pytest.raises(RuntimeError, match="not compiled"):
         tcgen05_kernel.uk_qpack_tcgen05(**_kernel_args(24))
+
+
+def test_tcgen05_q_rope_covers_every_head_where_pick_serves_it(tcgen05_kernel):
+    tc = tcgen05_kernel
+    for heads in range(1, 17):
+        for rows in range(17, 129):
+            covered = tc.qpe_covers(tc.default_tactic(rows), rows, heads, N)
+            assert covered == (rows <= 8 * heads)
+            if _pick(rows, heads=heads) == glue.TCGEN05:
+                assert covered, (heads, rows)
+
+
+def test_tcgen05_refuses_a_shape_that_leaves_heads_without_the_rope(tcgen05_kernel):
+    heads, rows = 8, 80
+    q = torch.zeros((rows, heads, K + R), dtype=BF16)
+    latent = torch.zeros((rows, N + R), dtype=BF16)
+    with pytest.raises(ValueError, match="without the q RoPE"):
+        tcgen05_kernel._prepare(
+            q_nope=q[..., :K],
+            w_kc=_w_kc(heads=heads).as_subclass(torch.Tensor),
+            q_pe=q[..., K:],
+            k_nope=latent[:, :N],
+            k_pe=latent[:, N:],
+            cos_sin_cache=_cos_sin(),
+            positions=torch.zeros(rows, dtype=torch.int64),
+            q_out=torch.empty((rows, heads, N + R), dtype=FP8),
+            kv_rows=torch.zeros((32, 576), dtype=torch.uint8).view(FP8),
+            loc=torch.arange(rows),
+            q_scale=torch.ones(1),
+            tactic=None,
+        )
 
 
 def test_tcgen05_default_tactics_fit():

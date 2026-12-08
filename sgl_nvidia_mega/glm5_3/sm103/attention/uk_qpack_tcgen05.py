@@ -1031,6 +1031,18 @@ def default_tactic(num_tokens: int) -> SplitKTactic:
     return SplitKTactic(mma_m=64, mma_n=WIDE_MMA_N, split_k=1, ab_stages=3, cta_k=64)
 
 
+def qpe_covers(
+    tactic: SplitKTactic, num_tokens: int, num_heads: int, n_dim: int
+) -> bool:
+    """Whether the kernel's q RoPE writes every head of ``num_tokens`` tokens: it runs on one
+    warp of each of its (N / mma_m) x token tiles x heads CTAs (two at the 128-token tile),
+    warp ``w`` serving token ``w // wpt`` at heads ``w % wpt + k * wpt`` for
+    ``k < UkQpackKernel.max_heads_per_warp``, with ``wpt`` the warps per token."""
+    ctas = (n_dim // tactic.mma_m) * -(-num_tokens // tactic.mma_n) * num_heads
+    wpt = ctas * (2 if tactic.mma_n > 64 else 1) // num_tokens
+    return wpt >= 1 and wpt * ((num_heads + 1) // 2) >= num_heads
+
+
 def _aligned(t: torch.Tensor, align: int) -> torch.Tensor:
     # the compiled kernel assumes this alignment of the tensor's first element
     if t.data_ptr() % align:
@@ -1082,6 +1094,11 @@ def _prepare(
         validate_tactic(dataclasses.replace(tactic, mma_n=64), 64, n_dim, k_dim)
     else:
         validate_tactic(tactic, num_tokens, n_dim, k_dim)
+    if not qpe_covers(tactic, num_tokens, num_heads, n_dim):
+        raise ValueError(
+            f"uk_qpack_tcgen05: {tactic} leaves heads of {num_tokens} tokens x {num_heads} "
+            "heads without the q RoPE (qpe_covers)"
+        )
     q_out_u8 = q_out.view(torch.uint8)
     out = q_out_u8[:, :, :n_dim].transpose(0, 1)  # [H, T, N], N contiguous
     q_nope_t = q_nope.transpose(0, 1)  # [H, T, K], K contiguous
@@ -1236,6 +1253,7 @@ __all__ = [
     "WIDE_MMA_N",
     "compile_uk_qpack_tcgen05",
     "default_tactic",
+    "qpe_covers",
     "uk_qpack_tcgen05",
     "validate_tactic",
 ]
