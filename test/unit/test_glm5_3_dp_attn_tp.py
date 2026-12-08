@@ -789,3 +789,39 @@ def test_sglang_headers_provide_what_the_kernels_use():
         assert not missing, (header, missing)
     included = set(re.findall(r"#include <(sgl_kernel/[^>]+)>", text))
     assert included <= set(sp_push.SGLANG_HEADERS)
+
+
+@pytest.mark.parametrize(
+    "push, sm100, tactic, target, want",
+    [
+        (True, True, True, True, True),
+        (False, True, True, True, False),
+        (True, False, True, True, False),
+        (True, True, False, True, False),
+        (True, True, True, False, False),
+    ],
+)
+def test_the_qkv_a_push_applies_as_its_launch_decides(
+    push, sm100, tactic, target, want
+):
+    from sgl_nvidia_mega.glm5_3.dp.attn_tp import AttnTpPush, PushGemm
+
+    seen = []
+    p = AttnTpPush.__new__(AttnTpPush)
+    p._qkv_a_push = (
+        PushGemm(
+            tactic=lambda m, n, k: seen.append((m, n, k)) or ((1,) if tactic else None),
+            launch=None,
+        )
+        if push
+        else None
+    )
+    p.sm100 = sm100
+    p.all_gather_push_target = lambda nbytes: (
+        seen.append(nbytes) or (object() if target else None)
+    )
+    assert p.qkv_a_push_applies(8, 2784, 6144) is want
+    if push and sm100:
+        assert seen[0] == (8, 2784, 6144)
+        if tactic:
+            assert seen[1] == 8 * 2784 * 2
