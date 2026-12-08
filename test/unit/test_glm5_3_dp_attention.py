@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """The DP-attention step's attention group at attention TP > 1 (glm5_3.dp.attention):
-the o_proj after the attention steps, the hand-back to SGLang's module, and where the
-uk_qpack / kmla kernels take the steps' place."""
+the o_proj or its push after the attention steps, the hand-back to SGLang's module, and
+where the uk_qpack / kmla kernels take the steps' place."""
 
 import sys
 from types import ModuleType, SimpleNamespace
@@ -67,7 +67,7 @@ def reasons(monkeypatch):
     return got
 
 
-def test_the_attention_steps_then_the_o_proj(reasons):
+def test_the_attention_steps_then_the_o_proj_or_its_push(reasons):
     log = []
     group = attention.TpAttention("model", Steps(log))
     assert not group.is_stock
@@ -79,7 +79,76 @@ def test_the_attention_steps_then_the_o_proj(reasons):
         "o_proj(uv)",
         "exit decode_attn_tp",
     ]
+    log.clear()
+    pushed = attention.TpAttention(
+        "model", Steps(log), oproj=lambda x, layer: log.append("push") or "ph"
+    )
+    assert pushed.forward(_layer(log), X, None, _step())[0] == "ph"
+    assert "o_proj(uv)" not in log
+    # a declined push runs the o_proj
+    log.clear()
+    declined = attention.TpAttention("model", Steps(log), oproj=lambda x, l: None)
+    assert declined.forward(_layer(log), X, None, _step())[0] == "o(uv)"
     assert attention.TpAttention("model").is_stock
+
+
+def test_the_o_proj_push_alone_builds_a_group_on_the_stock_steps():
+    attn = SimpleNamespace(attn_mqa=SimpleNamespace(layer_id=3))
+    model = SimpleNamespace(
+        model=SimpleNamespace(
+            layers=[SimpleNamespace(self_attn=attn)], start_layer=0, end_layer=1
+        )
+    )
+    calls = []
+    collectives = SimpleNamespace(
+        has_oproj_push=True,
+        projection_reduce_scatter_push=lambda x, weight, *, norm: (
+            calls.append((x, weight, norm)) or "ph"
+        ),
+    )
+    group = attention.build_attention(
+        model, set(), [24], rank0=True, collectives=collectives
+    )
+    assert type(group.steps) is AttentionStep and not group.is_stock
+    layer = SimpleNamespace(
+        self_attn=SimpleNamespace(o_proj=SimpleNamespace(weight="w")),
+        post_attention_layernorm="norm",
+    )
+    assert group.oproj("uv", layer) == "ph"
+    assert calls == [("uv", "w", "norm")]
+    # collectives without the push GEMM: SGLang's attention module
+    without = SimpleNamespace(has_oproj_push=False)
+    assert (
+        attention.build_attention(model, set(), [24], rank0=True, collectives=without)
+        is None
+    )
+
+
+@pytest.mark.parametrize("served", [{24: 21, 36: 23}, {}])
+def test_the_o_proj_push_gemm_logs_the_rows_it_serves(monkeypatch, caplog, served):
+    from sgl_nvidia_mega.glm5_3.sm103 import attn_tp as attn_tp_kernels
+
+    fake = ModuleType("sgl_nvidia_mega.glm5_3.sm103.attn_tp.oproj_push")
+    fake.build = lambda weight, rows, world_size: dict(served)
+    fake.built_tactic = lambda index, m, n, k, world_size: served.get(m)
+    fake.gemm_reduce_scatter_push = "launch"
+    monkeypatch.setitem(sys.modules, fake.__name__, fake)
+    monkeypatch.setattr(attn_tp_kernels, "oproj_push", fake, raising=False)
+    attn = SimpleNamespace(o_proj=SimpleNamespace(weight=torch.zeros(6144, 4096)))
+    model = SimpleNamespace(
+        model=SimpleNamespace(layers=[SimpleNamespace(self_attn=attn)], start_layer=0)
+    )
+    with caplog.at_level("INFO", logger=attention.logger.name):
+        gemm = attention.oproj_push_gemm(model, [6, 24, 36, 48], 4, rank0=True)
+    if served:
+        assert gemm.launch == "launch"
+        assert gemm.tactic(36, 6144, 4096) == 23
+        assert gemm.tactic(48, 6144, 4096) is None
+        assert "at group rows [24, 36] (TGV tactics [21, 23])" in caplog.text
+    else:
+        # nothing to push: no GEMM, so the collectives never offer the push
+        assert gemm is None
+        assert "dp.attn_tp_oproj_push not applied" in caplog.text
 
 
 def test_a_width_sglang_leaves_runs_sglangs_attention(reasons, monkeypatch):

@@ -717,6 +717,11 @@ class AttnTpPush:
 
     # o_proj pushing into the fused reduce-scatter -----------------------------------------------------------
 
+    @property
+    def has_oproj_push(self) -> bool:
+        """Whether the o_proj push GEMM was given (it still declines per call)."""
+        return self._oproj_push is not None
+
     def oproj_push_engages(self, *, hidden_size: int, norm) -> bool:
         """Whether the o_proj push can serve a layer whose post-attention norm is ``norm``: the next stage reads
         through the fused RS + norm, on its 3-CTA cluster kernel (width 6144 on SM100)."""
