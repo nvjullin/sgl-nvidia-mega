@@ -306,10 +306,29 @@ def build_target(model, hf_config, ctx):
     # at attention TP > 1 the step holds the residual (dp.hops.TpHops)
     hops = hops_for(get_parallel())
     if transport is not None or router_rows is not None or mask_padded_rows:
+        fused_tail = transport is not None and "dp.push_fused_tail" in SLOTS
+        fused_recv = fused_tail and "dp.push_fused_recv" in SLOTS
+        if fused_tail:
+            # every rank decides alike: they run one FlashInfer
+            from sgl_nvidia_mega.glm5_3.dp import push_tail
+
+            slot, why = "dp.push_fused_tail", push_tail.hook_reason()
+            if why is not None:
+                fused_tail = fused_recv = False
+            elif fused_recv:
+                slot, why = "dp.push_fused_recv", push_tail.route_hook_reason()
+                fused_recv = why is None
+            if why is not None and rank0:
+                logger.warning(
+                    "NVIDIA megakernel: GLM-5.3 %s not applied: %s", slot, why
+                )
         mlp = moe.PushMoe(
             transport,
             router_rows=router_rows,
             fused_quant="dp.push_fused_quant" in SLOTS,
+            fused_tail=fused_tail,
+            shared_add=fused_tail and "dp.push_fused_shared_add" in SLOTS,
+            fused_recv=fused_recv,
             mask_padded_rows=mask_padded_rows,
         )
         providers = {w: DpProviders(hops=hops, mlp=mlp) for w in widths}
