@@ -553,6 +553,17 @@ class AttnTpPush:
         )
         return q_out, k_out
 
+    def qkv_a_push_applies(self, m: int, n: int, k: int) -> bool:
+        """Whether ``projection_all_gather_pushed`` launches the push GEMM for this rank's ``m`` contiguous
+        bf16 rows of a contiguous bf16 [n x k] weight (host state only)."""
+        push = self._qkv_a_push
+        return (
+            push is not None
+            and self.sm100
+            and push.tactic(m, n, k) is not None
+            and self.all_gather_push_target(m * n * 2) is not None
+        )
+
     def projection_all_gather_pushed(
         self,
         x: torch.Tensor,

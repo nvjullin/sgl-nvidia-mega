@@ -243,3 +243,56 @@ def test_a_layer_that_gathers_its_projection_keeps_its_input_on_the_slice(fake):
     x = h.pre_attention(_layer(fake.log, 1), torch.ones(R // T, H), step)
     assert x.shape[0] == R // T and step.input_on_slices  # no gather
     assert "ag(2->4)" not in fake.log
+
+
+@pytest.mark.parametrize(
+    "layer_id, compiled, pushes, early",
+    [
+        (1, True, True, True),
+        (2, True, True, False),  # a layer the build did not serve
+        (1, False, True, False),  # a row count the build did not compile
+        (1, True, False, False),  # the next launch is not the qkv_a push GEMM
+    ],
+)
+def test_the_input_norm_triggers_early_only_before_the_push_gemm(
+    fake, monkeypatch, layer_id, compiled, pushes, early
+):
+    from sgl_nvidia_mega.glm5_3.sm103.attn_tp import rmsnorm_early
+
+    R, H = 4, 3
+    fake.rows = R
+    calls = []
+
+    def early_norm(x, residual, weight, eps):
+        calls.append((x.shape[0], weight, eps))
+        residual += x
+        x.copy_(residual * 2.0)
+
+    monkeypatch.setattr(rmsnorm_early, "fused_add_rmsnorm_early", early_norm)
+    monkeypatch.setattr(rmsnorm_early, "built", lambda h, dtype, rows: compiled)
+    h = hops.TpHops(slice_inputs=frozenset({1, 2}))
+    seen = []
+    h.early_norm = (
+        frozenset({1}),
+        lambda layer, x, step: (
+            seen.append((layer.self_attn.layer_id, x.shape[0])) or pushes
+        ),
+    )
+    assert not h.is_stock
+    step = _step()
+    h.start(torch.ones(R, H), step)
+    h.pre_attention(_layer(fake.log, 0), torch.ones(R, H), step)
+    h.post_attention(_layer(fake.log, 0), torch.ones(R, H), step)
+    layer = _layer(fake.log, layer_id)
+    layer.input_layernorm.weight = SimpleNamespace(data="w")
+    layer.input_layernorm.variance_epsilon = 1e-5
+    residual = step.residual.clone()
+    out = torch.full((R // T, H), 0.5)
+    x = h.pre_attention(layer, out.clone(), step)
+    # either way: residual += output, x = norm(residual) on the slice, no gather
+    assert torch.equal(step.residual, residual + 0.5)
+    assert torch.equal(x, (residual + 0.5) * 2.0) and step.input_on_slices
+    assert calls == ([(R // T, "w", 1e-5)] if early else [])
+    assert (f"in{layer_id}+({R // T})" in fake.log) is not early
+    if layer_id == 1 and compiled:
+        assert seen == [(1, R // T)]
