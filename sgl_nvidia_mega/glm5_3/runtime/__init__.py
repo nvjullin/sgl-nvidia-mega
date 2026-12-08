@@ -69,8 +69,14 @@ LL_SLOTS = (
 )
 SHIPPED_SLOTS += LL_SLOTS
 # The DP-attention verify step's kernels (glm5_3/dp): the MoE dispatch and combine by
-# one-way pushes over symmetric memory
-DP_SLOTS = ("dp.push_a2a",)
+# one-way pushes over symmetric memory, and the MoE router GEMM on the tiny GEMM up to
+# dp.moe.ROUTER_TINY_GEMM_MAX_ROWS rows
+DP_SLOTS = (
+    "dp.push_a2a",
+    "dp.router_tiny_gemm",
+    # the router masks the CUDA graph's padded rows in its own launch (dp.router)
+    "dp.router_mask_padded_rows",
+)
 SHIPPED_SLOTS += DP_SLOTS
 # Slots that run only when listed in SLOTS_ENV. ll.moe.alt_stream_priority: the TP4
 # MoE's shared expert on a stream of the greatest priority at <= 6 rows; it gains with

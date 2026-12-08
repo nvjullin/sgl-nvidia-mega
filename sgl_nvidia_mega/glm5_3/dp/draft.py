@@ -7,14 +7,18 @@
 
 ``DpDraft`` runs every captured draft-decode and draft-extend step as SGLang's NextN
 forward does (embedding, the eh projection of the target's hidden states, the draft's
-decoder layer, the final norm, the logits), the decoder layer on the stock step groups
-of ``executor.run_layer``, so the step is SGLang's bit for bit. Eager draft steps run
+decoder layer, the final norm, the logits), the decoder layer on the step groups of
+``executor.run_layer``: the stock groups, and with ``dp.router_tiny_gemm`` the MoE
+router on the tiny GEMM up to ``moe.ROUTER_TINY_GEMM_MAX_ROWS`` rows (``moe.PushMoe``
+without a push transport: the draft's MoE dispatch is BF16, which the push does not
+carry). With every group stock the step is SGLang's bit for bit. Eager draft steps run
 SGLang's forward, except the draft graph runners' warm-up runs under the test-only
 parity switch (``runtime.parity``).
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Optional
 
 import torch
@@ -22,6 +26,8 @@ from sglang.kernels.plugin_kernels.nvidia.spec import Step
 
 from sgl_nvidia_mega.glm5_3.dp.executor import DpProviders, LayerContext, run_layer
 from sgl_nvidia_mega.glm5_3.runtime import parity
+
+logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
@@ -43,7 +49,9 @@ SGLANG_READS = {
         "is_idle",
     ),
     "srt/model_executor/runner_utils/capture_mode.py": ("get_is_capture_mode",),
-    "srt/runtime_context.py": ("get_parallel",),
+    "srt/runtime_context.py": ("get_parallel", "get_exec", "get_spec"),
+    "srt/arg_groups/fields/*.py": ("speculative_num_draft_tokens", "cuda_graph_config"),
+    "srt/model_executor/cuda_graph_config.py": ("decode", "max_bs"),
     "srt/speculative/eagle_info.py": ("EagleDraftExtendInput", "kv_only"),
     "srt/utils/common.py": ("BumpAllocator",),
     "srt/eplb/expert_distribution.py": (
@@ -205,10 +213,56 @@ class DpDraft:
         return hidden
 
 
+def layer_reasons(nextn) -> list[str]:
+    """This rank's reasons the draft's MoE layer does not take the path ``moe.PushMoe``
+    copies (without a push transport)."""
+    from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+
+    moe = nextn.model.decoder.mlp
+    if not isinstance(moe, DeepseekV2MoE):
+        return []
+    why = []
+    if moe.num_fused_shared_experts:
+        why.append("fused shared experts")
+    if moe._fuse_shared_experts_inside_sbo:
+        why.append("shared experts inside single-batch overlap")
+    if getattr(moe, "is_hash", False):
+        why.append("hash routing")
+    return [f"the NextN draft's MoE layer: {', '.join(why)}"] if why else []
+
+
 def build_draft(model, hf_config, ctx) -> DpDraft:
-    """The draft's steps, every group stock."""
-    from sglang.srt.runtime_context import get_parallel
+    """The draft's steps: the MoE router on the tiny GEMM with ``dp.router_tiny_gemm``,
+    every other group stock."""
+    from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 
+    from sgl_nvidia_mega.glm5_3.dp import moe, router
     from sgl_nvidia_mega.glm5_3.dp.hops import hops_for
+    from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
-    return DpDraft(model, ctx.widths, DpProviders(hops=hops_for(get_parallel())))
+    parallel = get_parallel()
+    providers = DpProviders(hops=hops_for(parallel))
+    tiny = "dp.router_tiny_gemm" in SLOTS
+    mask = router.SLOT in SLOTS
+    if tiny and parallel.tp_rank == 0:
+        logger.info(
+            "NVIDIA megakernel: GLM-5.3 draft %s", moe.router_tiny_gemm_summary()
+        )
+    if mask:
+        # draft decode runs one row a request and draft extend a request's draft tokens,
+        # up to the decode graphs' batch size (off the width grid); the MoE input is a
+        # DP group's rows over the attention TP ranks
+        max_bs = int(get_exec().graph.cuda_graph_config.decode.max_bs or 1)
+        tokens = int(get_spec().speculative_num_draft_tokens or 1)
+        attn_tp = parallel.attn_tp_size
+        rows = range(1, -(-(max_bs * tokens) // attn_tp) + 1)
+        done = router.build(model, list(rows))
+        if get_parallel().tp_rank == 0:
+            logger.info("NVIDIA megakernel: GLM-5.3 draft %s", done)
+    if tiny or mask:
+        providers.mlp = moe.PushMoe(
+            None,
+            router_rows=moe.ROUTER_TINY_GEMM_MAX_ROWS if tiny else None,
+            mask_padded_rows=mask,
+        )
+    return DpDraft(model, ctx.widths, providers)
