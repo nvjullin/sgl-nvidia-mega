@@ -74,6 +74,8 @@ SHIPPED_SLOTS += LL_SLOTS
 # on TGV with the o_proj rows padded (dp.tp1_proj)
 DP_SLOTS = (
     "dp.push_a2a",
+    # the push dispatch quantizes the MoE input itself (dp.moe)
+    "dp.push_fused_quant",
     "dp.router_tiny_gemm",
     # the router masks the CUDA graph's padded rows in its own launch (dp.router)
     "dp.router_mask_padded_rows",
@@ -97,6 +99,7 @@ SLOT_NEEDS = (
     ("dnorm", "hops"),
     ("draft_rowselect", "draft"),
     ("ll.attention.kv_norm_fold", "ll.attention"),
+    ("dp.push_fused_quant", "dp.push_a2a"),
 )
 
 
