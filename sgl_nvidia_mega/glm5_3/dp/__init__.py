@@ -24,9 +24,18 @@ logger = logging.getLogger(__name__)
 SGLANG_READS = {
     "srt/runtime_context.py": ("get_parallel", "tp_rank", "get_exec"),
     "srt/model_executor/cuda_graph_config.py": ("decode", "bs", "max_bs"),
-    "srt/kernel_plugins/nvidia/binding.py": ("device_isa",),
+    "srt/kernel_plugins/nvidia/binding.py": (
+        "device_isa",
+        # binding_lacks: RELAYOUT
+        "MegakernelBinding",
+        "relayout_weights",
+    ),
     # BuildContext
-    "kernels/plugin_kernels/nvidia/spec.py": ("widths", "tokens_per_request"),
+    "kernels/plugin_kernels/nvidia/spec.py": (
+        "widths",
+        "binding",
+        "tokens_per_request",
+    ),
     # the loaded target (model_reasons)
     "srt/models/deepseek_v2.py": ("model", "llama_4_scaling_config"),
     # the parallel state and the server arguments config_reasons checks (SERVER_ARGS)
@@ -202,6 +211,29 @@ def captured_widths(widths, tokens_per_request: int) -> tuple:
     return tuple(w for w in widths if w in captured)
 
 
+# SGLang's megakernel binding members that DP slots read beyond the DSA view: the
+# build's weight relayout (dp.tp1_proj). On an SGLang without them, those slots decline
+# (logged).
+RELAYOUT = ("MegakernelBinding.relayout_weights",)
+
+
+def binding_lacks(members) -> list[str]:
+    """Why this SGLang's megakernel binding cannot serve a slot that reads ``members``
+    (``Owner.member``, or a name of the binding module), empty when it can; the same on
+    every rank."""
+    import importlib
+
+    binding = importlib.import_module("sglang.srt.kernel_plugins.nvidia.binding")
+    missing = []
+    for member in members:
+        owner, _, name = member.rpartition(".")
+        if not hasattr(getattr(binding, owner, None) if owner else binding, name):
+            missing.append(member)
+    if missing:
+        return [f"SGLang's megakernel binding has no {', '.join(missing)}"]
+    return []
+
+
 def is_dp_attention(cfg=None) -> bool:
     """Whether the server runs DP attention: from the server arguments when given (at
     argument resolution), else from SGLang's parallel state (at load and build)."""
@@ -214,19 +246,32 @@ def is_dp_attention(cfg=None) -> bool:
 
 def build_target(model, hf_config, ctx):
     """The target's verify step under DP attention (``executor.DpVerify``): every
-    width on the MoE slots built (``moe.PushMoe``), the other groups stock. Builds
-    the push all-to-all's inbox (a collective allocation on the EP group) here,
-    before the KV cache is sized."""
+    width on the MoE slots built (``moe.PushMoe``), the other groups stock. Runs
+    before the KV cache is sized: registers the TGV projections and moves the o_proj
+    weights into padded storage (``tp1_proj``), and allocates the push all-to-all's
+    inbox (a collective on the EP group)."""
     from sglang.srt.runtime_context import get_parallel
 
-    from sgl_nvidia_mega.glm5_3.dp import moe
+    from sgl_nvidia_mega.glm5_3.dp import moe, tp1_proj
     from sgl_nvidia_mega.glm5_3.dp.executor import DpProviders, DpVerify
     from sgl_nvidia_mega.glm5_3.dp.hops import hops_for
     from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
+    rank0 = get_parallel().tp_rank == 0
     # only the captured widths: SGLang offers every multiple of the request's rows up to
     # MAX_ROWS, and only captured verify graphs run the step
     widths = captured_widths(ctx.widths, ctx.tokens_per_request)
+    if "dp.tp1_proj_tgv" in SLOTS:
+        # every rank decides alike: attention TP and the BF16 backend are global
+        why = tp1_proj.build_reason() or "; ".join(binding_lacks(RELAYOUT)) or None
+        if why is None:
+            done = tp1_proj.build(model, ctx.binding)
+            if rank0:
+                logger.info("NVIDIA megakernel: GLM-5.3 dp.tp1_proj_tgv: %s", done)
+        elif rank0:
+            logger.info(
+                "NVIDIA megakernel: GLM-5.3 dp.tp1_proj_tgv not applied: %s", why
+            )
     transport = None
     if "dp.push_a2a" in SLOTS:
         from sgl_nvidia_mega.glm5_3.dp.transport import PushA2ATransport
@@ -256,7 +301,7 @@ def build_target(model, hf_config, ctx):
         from sgl_nvidia_mega.glm5_3.dp import router
 
         done = router.build(model, moe_rows)
-        if get_parallel().tp_rank == 0:
+        if rank0:
             logger.info("NVIDIA megakernel: GLM-5.3 %s", done)
     # at attention TP > 1 the step holds the residual (dp.hops.TpHops)
     hops = hops_for(get_parallel())
@@ -268,6 +313,6 @@ def build_target(model, hf_config, ctx):
     else:
         providers = {w: DpProviders(hops=hops) for w in widths}
     built = DpVerify(model, providers, widths=widths)
-    if get_parallel().tp_rank == 0:
+    if rank0:
         logger.info("NVIDIA megakernel: GLM-5.3 %s", built.summary())
     return built
