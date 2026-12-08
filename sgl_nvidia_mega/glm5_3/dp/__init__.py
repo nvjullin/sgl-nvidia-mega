@@ -56,7 +56,11 @@ SGLANG_READS = {
         "disable_cuda_graph",
         "disable_decode_cuda_graph",
         "cuda_graph_config",
+        "enable_deterministic_inference",
+        "enable_two_batch_overlap",
+        "enable_single_batch_overlap",
     ),
+    "srt/environ.py": ("SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO",),
 }
 
 ISA = "sm_103"
@@ -68,6 +72,10 @@ ISA = "sm_103"
 MAX_ROWS = 1024
 # TP sizes served (the push all-to-all serves EP 2-32; EP = TP)
 TP_SIZES = frozenset({4, 8, 16, 32})
+# The bound of every cross-GPU wait in the DP kernels (kWaitTimeoutNs in
+# sm103/ep/push_a2a.cuh, pinned by a unit test): past it the waiting rank traps. The
+# hops' bound (sm103/hop/constants.py TIMEOUT_NS).
+WAIT_TIMEOUT_NS = 20_000_000_000
 
 _OFF = (None, False)
 # Server arguments the DP-attention decode step is built for: argument -> the accepted
@@ -93,8 +101,13 @@ SERVER_ARGS = {
     "enable_dp_lm_head": frozenset(_OFF),
     "disable_cuda_graph": frozenset(_OFF),
     "disable_decode_cuda_graph": frozenset(_OFF),
+    # the MoE layer's copy (dp.moe) runs the router and the shared experts as the
+    # non-deterministic, non-overlapped decode path does
+    "enable_deterministic_inference": frozenset(_OFF),
+    "enable_two_batch_overlap": frozenset(_OFF),
+    "enable_single_batch_overlap": frozenset(_OFF),
 }
-ENV: dict = {}
+ENV = {"SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO": False}
 
 
 def attention_tp_size(cfg) -> int:
@@ -110,6 +123,7 @@ def config_reasons(cfg, hf_config) -> list[str]:
     from sgl_nvidia_mega.glm5_3 import runtime
     from sgl_nvidia_mega.glm5_3.spec import (
         binding_reasons,
+        deadline_reasons,
         pinned_reasons,
         toolchain_reasons,
     )
@@ -129,6 +143,9 @@ def config_reasons(cfg, hf_config) -> list[str]:
         reasons.append(f"EP size {ep}: the MoE spans the TP group (EP = TP = {tp})")
     reasons += pinned_reasons(cfg, SERVER_ARGS, ENV)
     reasons += toolchain_reasons() + binding_reasons()
+    reasons += deadline_reasons(
+        cfg, WAIT_TIMEOUT_NS / 1e9, "the DP kernels' wait bound of"
+    )
     mode = getattr(cfg, "disaggregation_mode", None) or "null"
     if mode not in ("null", "decode"):
         reasons.append(
@@ -151,6 +168,11 @@ def model_reasons(model) -> list[str]:
     if getattr(inner, "llama_4_scaling_config", None) is not None:
         # the step's copy of DeepseekV2Model.forward passes no attention scaling
         return ["glm5_3/dp: Llama-4 attention scaling"]
+    from sgl_nvidia_mega.glm5_3.dp import moe
+    from sgl_nvidia_mega.glm5_3.runtime import DP_SLOTS, SLOTS
+
+    if SLOTS & set(DP_SLOTS):
+        return [f"glm5_3/dp: {r}" for r in moe.layer_reasons(model)]
     return []
 
 
@@ -176,23 +198,41 @@ def is_dp_attention(cfg=None) -> bool:
 
 
 def build_target(model, hf_config, ctx):
-    """The target's verify step under DP attention (``executor.DpVerify``), every
-    width on the stock step groups."""
+    """The target's verify step under DP attention (``executor.DpVerify``): every
+    width on the MoE slots built (``moe.PushMoe``), the other groups stock. Builds
+    the push all-to-all's inbox (a collective allocation on the EP group) here,
+    before the KV cache is sized."""
     from sglang.srt.runtime_context import get_parallel
 
+    from sgl_nvidia_mega.glm5_3.dp import moe
     from sgl_nvidia_mega.glm5_3.dp.executor import DpProviders, DpVerify
     from sgl_nvidia_mega.glm5_3.dp.hops import hops_for
+    from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
     # only the captured widths: SGLang offers every multiple of the request's rows up to
     # MAX_ROWS, and only captured verify graphs run the step
     widths = captured_widths(ctx.widths, ctx.tokens_per_request)
+    transport = None
+    if "dp.push_a2a" in SLOTS:
+        from sgl_nvidia_mega.glm5_3.dp.transport import PushA2ATransport
+
+        config = model.config
+        transport = PushA2ATransport(
+            get_parallel().tp_group,
+            hidden_size=config.hidden_size,
+            num_experts=config.n_routed_experts,
+            top_k=config.num_experts_per_tok,
+            max_tokens=moe.PUSH_MAX_ROWS,
+        )
+        transport.build()
     # at attention TP > 1 the step holds the residual (dp.hops.TpHops)
     hops = hops_for(get_parallel())
-    built = DpVerify(
-        model,
-        {w: DpProviders(hops=hops) for w in widths},
-        widths=widths,
-    )
+    if transport is not None:
+        mlp = moe.PushMoe(transport)
+        providers = {w: DpProviders(hops=hops, mlp=mlp) for w in widths}
+    else:
+        providers = {w: DpProviders(hops=hops) for w in widths}
+    built = DpVerify(model, providers, widths=widths)
     if get_parallel().tp_rank == 0:
         logger.info("NVIDIA megakernel: GLM-5.3 %s", built.summary())
     return built
