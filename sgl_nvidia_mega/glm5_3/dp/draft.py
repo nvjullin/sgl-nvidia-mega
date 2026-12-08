@@ -11,9 +11,14 @@ decoder layer, the final norm, the logits), the decoder layer on the step groups
 ``executor.run_layer``: the stock groups, and with ``dp.router_tiny_gemm`` the MoE
 router on the tiny GEMM up to ``moe.ROUTER_TINY_GEMM_MAX_ROWS`` rows (``moe.PushMoe``
 without a push transport: the draft's MoE dispatch is BF16, which the push does not
-carry). With every group stock the step is SGLang's bit for bit. Eager draft steps run
+carry). At attention TP > 1 the attention group is ``draft_attention.DraftTpAttention``
+when a slot of its kernels applies (uk_qpack in draft decode, kmla, the top-k discard).
+With ``dp.draft_top1_vocab_shards`` a draft decode takes its top-1 from the LM head's
+vocabulary shards (``draft_top1``) through the draft's ``draft_step_fold`` entry. With
+every group stock the step is SGLang's bit for bit. Eager draft steps run
 SGLang's forward, except the draft graph runners' warm-up runs under the test-only
-parity switch (``runtime.parity``).
+parity switch (``runtime.parity``), whose stock pass runs the attention copy at
+attention TP > 1.
 """
 
 from __future__ import annotations
@@ -106,15 +111,25 @@ class DpDraft:
     begin_draft_round = None
     graph_variants = None
     speculative_runtime_hooks = None
+    draft_step_fold = None
 
-    def __init__(self, nextn, widths, providers: DpProviders) -> None:
+    def __init__(self, nextn, widths, providers: DpProviders, top1=None) -> None:
         self.nextn = nextn
         self.widths = tuple(widths)
         self.providers = providers
+        # draft_top1.DraftTop1, whose folds carry the draft decode's top-1
+        self.top1 = top1
+        if top1 is not None:
+            self.draft_step_fold = top1.fold
 
     def summary(self) -> str:
         on = "kernels" if self.providers.serves() else "the stock step copy"
-        return f"NextN draft under DP attention: the captured draft steps on {on}"
+        top1 = (
+            "; draft decode's top-1 from the LM head's vocabulary shards"
+            if self.top1 is not None
+            else ""
+        )
+        return f"NextN draft under DP attention: the captured draft steps on {on}{top1}"
 
     def plan(self, input_ids, forward_batch, pp_proxy_tensors=None) -> Optional[Step]:
         """A draft step for every captured draft-extend and draft-decode graph (draft
@@ -162,21 +177,35 @@ class DpDraft:
                 self, step, original, input_ids, positions, forward_batch
             )
         return self._logits(
-            self.providers, input_ids, positions, forward_batch, step.view
+            self.providers, input_ids, positions, forward_batch, step.view, self.top1
         )
 
     def run_stock(self, step: Step, input_ids, positions, forward_batch):
-        """The covered step on every step group's stock body (the parity check)."""
+        """The covered step on every step group's stock body (the parity check): at
+        attention TP > 1 the draft attention copy, on the step's view."""
+        from sgl_nvidia_mega.glm5_3.dp.draft_attention import stock_providers
+
         return self._logits(
-            DpProviders.stock(), input_ids, positions, forward_batch, None
+            stock_providers(self.nextn), input_ids, positions, forward_batch, step.view
         )
 
     @torch.no_grad()
-    def _logits(self, providers, input_ids, positions, forward_batch, view):
+    def _logits(self, providers, input_ids, positions, forward_batch, view, top1=None):
         """``DeepseekV3ForCausalLMNextN.forward`` of a draft step (not a KV-only
-        extend), on ``providers``."""
+        extend), on ``providers``; with ``top1``, a draft decode the worker passed one
+        of its folds reduces its top-1 from the LM head's shards."""
         nextn = self.nextn
         hidden = self._hidden(providers, input_ids, positions, forward_batch, view)
+        fold = top1.owns(forward_batch) if top1 is not None else None
+        if fold is not None:
+            return top1.logits(
+                nextn.logits_processor,
+                input_ids,
+                hidden,
+                nextn.lm_head,
+                forward_batch,
+                fold,
+            )
         return nextn.logits_processor(input_ids, hidden, nextn.lm_head, forward_batch)
 
     def _hidden(self, providers, input_ids, positions, forward_batch, view):
@@ -232,11 +261,14 @@ def layer_reasons(nextn) -> list[str]:
 
 
 def build_draft(model, hf_config, ctx) -> DpDraft:
-    """The draft's steps: the MoE router on the tiny GEMM with ``dp.router_tiny_gemm``,
-    every other group stock."""
+    """The draft's steps: the MoE router on the tiny GEMM with ``dp.router_tiny_gemm``;
+    at attention TP > 1 the attention's kernels of the slots that apply
+    (``draft_attention.build_draft_attention``); every other group stock; and with
+    ``dp.draft_top1_vocab_shards`` the draft decode's top-1 from the LM head's shards
+    where ``draft_top1.reasons`` admits it (declined with the reasons logged)."""
     from sglang.srt.runtime_context import get_exec, get_parallel, get_spec
 
-    from sgl_nvidia_mega.glm5_3.dp import moe, router
+    from sgl_nvidia_mega.glm5_3.dp import draft_top1, moe, router
     from sgl_nvidia_mega.glm5_3.dp.hops import build_hops
     from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
@@ -251,6 +283,21 @@ def build_draft(model, hf_config, ctx) -> DpDraft:
     if collectives is not None and parallel.tp_rank == 0:
         logger.info("NVIDIA megakernel: GLM-5.3 draft %s", collectives.summary())
     providers = DpProviders(hops=hops)
+    if getattr(hops, "owns_residual", False):
+        # attention TP > 1 (hops.TpHops): a draft decode's DP-group rows (one a request)
+        # and a draft extend's (a request's draft tokens each)
+        from sgl_nvidia_mega.glm5_3.dp.draft_attention import build_draft_attention
+
+        decode_rows = range(1, max_bs + 1)
+        attention = build_draft_attention(
+            model,
+            SLOTS,
+            decode_rows=decode_rows,
+            extend_rows=[r * tokens for r in decode_rows],
+            rank0=parallel.tp_rank == 0,
+        )
+        if attention is not None:
+            providers.attention = attention
     tiny = "dp.router_tiny_gemm" in SLOTS
     mask = router.SLOT in SLOTS
     if tiny and parallel.tp_rank == 0:
@@ -270,4 +317,18 @@ def build_draft(model, hf_config, ctx) -> DpDraft:
             router_rows=moe.ROUTER_TINY_GEMM_MAX_ROWS if tiny else None,
             mask_padded_rows=mask,
         )
-    return DpDraft(model, ctx.widths, providers)
+    top1 = None
+    if draft_top1.SLOT in SLOTS:
+        why = draft_top1.reasons(model)
+        if not why:
+            top1 = draft_top1.build(model)
+        if parallel.tp_rank == 0:
+            logger.info(
+                "NVIDIA megakernel: GLM-5.3 draft %s: %s",
+                draft_top1.SLOT,
+                "; ".join(why)
+                if why
+                else "the draft decode reduces its LM-head shard to top-1 keys and "
+                "exchanges them instead of all-gathering the logits",
+            )
+    return DpDraft(model, ctx.widths, providers, top1)
