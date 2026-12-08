@@ -165,6 +165,16 @@ def test_the_qkv_a_gather_and_push_run_only_when_listed(monkeypatch):
     assert runtime.slot_reasons() == []
 
 
+def test_the_early_input_norm_runs_only_when_listed(monkeypatch):
+    from sgl_nvidia_mega.glm5_3 import runtime
+
+    slot = "dp.attn_tp_input_norm_early"
+    assert slot not in runtime.SHIPPED_SLOTS and slot in runtime.OPT_IN_SLOTS
+    # the shipped default serves: no shipped slot needs an opt-in one
+    monkeypatch.setattr(runtime, "SLOTS", frozenset(runtime.SHIPPED_SLOTS))
+    assert runtime.slot_reasons() == []
+
+
 def test_a_slot_is_listed_only_when_the_slot_list_names_it(monkeypatch):
     from sgl_nvidia_mega.glm5_3 import runtime
 
@@ -185,6 +195,10 @@ def test_a_slot_is_listed_only_when_the_slot_list_names_it(monkeypatch):
         (
             {"dp.attn_tp_qkv_a_push", "dp.attn_tp_push"},
             "slot 'dp.attn_tp_qkv_a_push' needs slot 'dp.attn_tp_qkv_a_gather'",
+        ),
+        (
+            {"dp.attn_tp_input_norm_early", "dp.attn_tp_push"},
+            "slot 'dp.attn_tp_input_norm_early' needs slot 'dp.attn_tp_qkv_a_push'",
         ),
         ({"dp.attn_tp_fused_rs_norm"}, "needs slot 'dp.attn_tp_push'"),
         (
@@ -851,3 +865,57 @@ def test_the_build_serves_the_widths_the_decode_graphs_capture(
     assert dp.captured_widths(offered, 6) == want
     # DEP8 decode (32 requests a rank, 6 tokens) verifies 192 rows a step
     assert spec.SPEC.max_rows >= dp.MAX_ROWS >= 192
+
+
+@pytest.mark.parametrize(
+    "flags, push_rows, refused, want_layers, want_rows",
+    [
+        ({"qkv_a_push": 1}, [1, 2, 4], {}, {10, 11}, [1, 2, 4]),
+        ({"qkv_a_push": 1}, [1, 2], {11: ["forward hooks"]}, {10}, [1, 2]),
+        ({}, None, {}, None, None),  # no qkv_a push: nothing to trigger
+    ],
+)
+def test_the_early_input_norm_serves_the_push_layers_sglangs_jit_norm_runs(
+    monkeypatch, caplog, flags, push_rows, refused, want_layers, want_rows
+):
+    import torch
+
+    from sgl_nvidia_mega.glm5_3 import dp as dp_mod
+    from sgl_nvidia_mega.glm5_3.dp import hops
+    from sgl_nvidia_mega.glm5_3.sm103.attn_tp import rmsnorm_early
+
+    built = []
+    monkeypatch.setattr(
+        rmsnorm_early,
+        "reasons",
+        lambda norm, dtype: (
+            refused.get(norm, []) if dtype is torch.bfloat16 else ["dtype"]
+        ),
+    )
+    monkeypatch.setattr(
+        rmsnorm_early,
+        "build",
+        lambda hidden, dtype, rows: (
+            built.append((hidden, dtype, list(rows))) or "built"
+        ),
+    )
+    layers = [
+        SimpleNamespace(input_layernorm=i, self_attn=SimpleNamespace(layer_id=i))
+        for i in (9, 10, 11)
+    ]
+    model = SimpleNamespace(
+        model=SimpleNamespace(layers=layers, start_layer=0, end_layer=3),
+        config=SimpleNamespace(hidden_size=6144),
+    )
+    h = hops.TpHops(slice_inputs=frozenset({10, 11}))
+    attention = SimpleNamespace(pushes_qkv_a="pushes")
+    caplog.set_level("INFO")
+    dp_mod._early_norm(model, h, attention, flags, push_rows, rank0=True)
+    if want_layers is None:
+        assert h.early_norm is None and built == []
+        assert "not applied: no qkv_a push GEMM" in caplog.text
+    else:
+        assert h.early_norm == (frozenset(want_layers), "pushes")
+        assert built == [(6144, torch.bfloat16, want_rows)]
+    if refused:
+        assert "layer 11: forward hooks" in caplog.text
