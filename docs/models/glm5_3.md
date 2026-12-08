@@ -103,6 +103,7 @@ The slots (`runtime.DP_SLOTS` ship; `runtime.DP_OPT_IN_SLOTS` run only when list
 | `dp.tp1_proj_tgv` | attention TP 1 with `--bf16-gemm-backend cutedsl` | The attention's o_proj and q_b BF16 GEMMs on SGLang's CuTe DSL TGV kernel at 32-128 rows a rank (SGLang's per-shape routing, so the draft's GEMMs of those shapes take it too), the o_proj weights stored with their rows padded by 128 elements |
 | `dp.attn_tp_push`, `dp.attn_tp_fused_rs_norm` | attention TP > 1 | The attention-TP all-gathers and reduce-scatters as push kernels over the group's symmetric workspace, and the MLP input's reduce-scatter, residual add and RMSNorm in one kernel |
 | `dp.attn_tp_qkv_a_gather`, `dp.attn_tp_qkv_a_push` (opt-in) | attention TP > 1 | Each rank projects its slice of the rows with `[fused_qkv_a \| indexer wk + gate]` (one weight storage per layer, laid out at build) and gathers the projection, the GEMM pushing its rows into the gather with the q_a / kv_a norms in the receive |
+| `dp.attn_tp_oproj_push` | attention TP > 1 | The o_proj GEMM pushing its rows into the fused reduce-scatter, where SGLang's own o_proj GEMM runs TGV |
 | `dp.attn_tp_uk_qpack`, `dp.attn_tp_kmla` | attention TP > 1, at most 16 attention heads a rank (above that, each only when listed in `SGLANG_NVIDIA_MEGAKERNEL_SLOTS`) | The W_UK absorb, RoPE, FP8 query and KV write in one kernel, and the sparse MLA over 8 or 4 KV splits |
 
 Each kernel serves the row counts it was built for and hands the others to its group's
