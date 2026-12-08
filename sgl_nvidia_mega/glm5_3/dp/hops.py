@@ -98,19 +98,29 @@ class TpHops:
 
     owns_residual = True
 
-    def __init__(self, collectives=None, *, fused_rs_norm: bool = False) -> None:
+    def __init__(
+        self,
+        collectives=None,
+        *,
+        fused_rs_norm: bool = False,
+        slice_inputs: frozenset = frozenset(),
+    ) -> None:
         # dp.attn_tp.AttnTpPush, or None for SGLang's collectives
         self.collectives = collectives
         self.fused_rs_norm = fused_rs_norm and collectives is not None
+        # layer ids whose attention gathers its qkv_a projection instead of its input
+        # (dp.qkv_a): their input stays on this rank's slice
+        self.slice_inputs = frozenset(slice_inputs)
 
     @property
     def is_stock(self) -> bool:
         """Whether these are SGLang's boundary steps bit for bit."""
-        return self.collectives is None
+        return self.collectives is None and not self.slice_inputs
 
     def start(self, hidden, step: LayerContext):
         """The stack's input (R rows); it becomes the residual at the first layer."""
         step.residual = None
+        step.gather_input = self.gather
         return hidden
 
     def pre_attention(self, layer, hidden, step: LayerContext):
@@ -122,6 +132,7 @@ class TpHops:
         )
 
         norm = layer.input_layernorm
+        step.input_on_slices = False
         if step.residual is None:
             # The stack's first layer: the plain norm of its R rows (an empty batch
             # skips it), which stay the residual.
@@ -133,7 +144,10 @@ class TpHops:
             else:
                 # residual += output; x = norm(residual), both in place on the slice
                 x, step.residual = norm(hidden, step.residual, None)
-            x = self.gather(x)
+            if layer.self_attn.layer_id in self.slice_inputs:
+                step.input_on_slices = True
+            else:
+                x = self.gather(x)
         get_attn_tp_context().set_attn_inputs(
             AttentionInputs(x, step.forward_batch, layer.self_attn.prepare_qkv_latent)
         )
@@ -199,7 +213,13 @@ class TpHops:
         return local
 
 
-def hops_for(parallel, collectives=None, *, fused_rs_norm: bool = False):
+def hops_for(
+    parallel,
+    collectives=None,
+    *,
+    fused_rs_norm: bool = False,
+    slice_inputs: frozenset = frozenset(),
+):
     """The ``hops`` group of a DP-attention step on SGLang's parallel state
     (``get_parallel()``): ``TpHops`` at attention TP > 1 with the dense layers' MLP on
     each rank's slice (``moe_dense_tp_size`` 1; the boundary it copies), else SGLang's
@@ -208,7 +228,7 @@ def hops_for(parallel, collectives=None, *, fused_rs_norm: bool = False):
 
     if tp_hops_reason(parallel) is not None:
         return DpHops()
-    return TpHops(collectives, fused_rs_norm=fused_rs_norm)
+    return TpHops(collectives, fused_rs_norm=fused_rs_norm, slice_inputs=slice_inputs)
 
 
 def tp_hops_reason(parallel) -> Optional[str]:
@@ -229,27 +249,30 @@ def tp_hops_reason(parallel) -> Optional[str]:
 _PUSH = {}
 
 
-def attn_tp_collectives(parallel, *, fused_rs_norm: bool, rows) -> object:
+def attn_tp_collectives(parallel, *, rows, **flags) -> object:
     """The process's ``dp.attn_tp.AttnTpPush`` on SGLang's attention-TP group, made on
-    first use (a collective: it requests the group's workspace) and built for the group
-    row counts ``rows`` (each call adds its rows)."""
+    first use with ``flags`` (its constructor's: the fused RS + norm and the push GEMMs;
+    a collective: it requests the group's workspace) and built for the group row counts
+    ``rows`` (each call adds its rows; later calls' flags are ignored)."""
     from sgl_nvidia_mega.glm5_3.dp.attn_tp import AttnTpPush
 
     push = _PUSH.get("attn_tp")
     if push is None:
-        push = _PUSH["attn_tp"] = AttnTpPush(
-            parallel.attn_tp_group, fused_rs_norm=fused_rs_norm
-        )
+        push = _PUSH["attn_tp"] = AttnTpPush(parallel.attn_tp_group, **flags)
     push.build(rows)
     return push
 
 
-def build_hops(parallel, slots, rows):
+def build_hops(parallel, slots, rows, *, slice_inputs=frozenset(), **flags):
     """The ``hops`` group a build serves ``rows`` (DP group row counts) with: ``hops_for``
     with the attention-TP push collectives when slot ``dp.attn_tp_push`` is requested
-    and ``TpHops`` serves the setup. Returns (hops, summary or None)."""
-    if "dp.attn_tp_push" not in slots or tp_hops_reason(parallel) is not None:
+    and ``TpHops`` serves the setup (``flags``: the collectives' push GEMMs, for the
+    first build). Returns (hops, collectives or None)."""
+    if tp_hops_reason(parallel) is not None:
         return hops_for(parallel), None
+    if "dp.attn_tp_push" not in slots:
+        return hops_for(parallel, slice_inputs=slice_inputs), None
     fused = "dp.attn_tp_fused_rs_norm" in slots
-    push = attn_tp_collectives(parallel, fused_rs_norm=fused, rows=rows)
-    return hops_for(parallel, push, fused_rs_norm=fused), push.summary()
+    push = attn_tp_collectives(parallel, rows=rows, fused_rs_norm=fused, **flags)
+    hops = hops_for(parallel, push, fused_rs_norm=fused, slice_inputs=slice_inputs)
+    return hops, push
