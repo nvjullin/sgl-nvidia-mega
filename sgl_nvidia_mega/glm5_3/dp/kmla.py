@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Derived from Xin Li's GLM-5.3 sparse MLA decode kernel (kmla) and its serving glue.
 """The kmla sparse MLA in place of the TRT-LLM sparse MLA of a DSA attention step.
 
 kmla (``sm103/attention/kmla_sparse_mla_decode.py``) reads what the TRT-LLM sparse MLA
