@@ -69,9 +69,8 @@ LL_SLOTS = (
 )
 SHIPPED_SLOTS += LL_SLOTS
 # The DP-attention verify step's kernels (glm5_3/dp): the MoE dispatch and combine by
-# one-way pushes over symmetric memory, the MoE router GEMM on the tiny GEMM up to
-# dp.moe.ROUTER_TINY_GEMM_MAX_ROWS rows, and at attention TP 1 the o_proj / q_b GEMMs
-# on TGV with the o_proj rows padded (dp.tp1_proj)
+# one-way pushes over symmetric memory, and the MoE router GEMM on the tiny GEMM up to
+# dp.moe.ROUTER_TINY_GEMM_MAX_ROWS rows
 DP_SLOTS = (
     "dp.push_a2a",
     # the push dispatch quantizes the MoE input itself (dp.moe)
@@ -87,7 +86,6 @@ DP_SLOTS = (
     "dp.router_tiny_gemm",
     # the router masks the CUDA graph's padded rows in its own launch (dp.router)
     "dp.router_mask_padded_rows",
-    "dp.tp1_proj_tgv",
     # at attention TP > 1 (dp.hops.TpHops): the attention-TP reduce-scatters and
     # all-gathers on push kernels over the group's symmetric workspace (dp.attn_tp), and
     # the MLP input's reduce-scatter, residual add and RMSNorm in one of them

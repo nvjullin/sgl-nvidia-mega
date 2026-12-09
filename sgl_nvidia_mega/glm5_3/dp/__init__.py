@@ -230,7 +230,7 @@ def captured_widths(widths, tokens_per_request: int) -> tuple:
 
 
 # SGLang's megakernel binding members that DP slots read beyond the DSA view: the
-# build's weight relayout (dp.tp1_proj, dp.qkv_a), and the forward's KV write slots and
+# build's weight relayout (dp.qkv_a), and the forward's KV write slots and
 # KV row layout (dp.uk_qpack). On an SGLang without them, those slots decline (logged).
 RELAYOUT = ("MegakernelBinding.relayout_weights",)
 KV_WRITE = ("WriteView", "DsaView.kv_store_layout")
@@ -395,12 +395,11 @@ def _early_norm(model, hops, attention, flags, push_rows, rank0) -> None:
 def build_target(model, hf_config, ctx):
     """The target's verify step under DP attention (``executor.DpVerify``): every
     width on the MoE slots built (``moe.PushMoe``), the other groups stock. Runs
-    before the KV cache is sized: registers the TGV projections and moves the o_proj
-    weights into padded storage (``tp1_proj``), and allocates the push all-to-all's
-    inbox (a collective on the EP group)."""
+    before the KV cache is sized: allocates the push all-to-all's inbox (a collective
+    on the EP group)."""
     from sglang.srt.runtime_context import get_parallel
 
-    from sgl_nvidia_mega.glm5_3.dp import moe, tp1_proj
+    from sgl_nvidia_mega.glm5_3.dp import moe
     from sgl_nvidia_mega.glm5_3.dp.executor import DpProviders, DpVerify
     from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
@@ -408,17 +407,6 @@ def build_target(model, hf_config, ctx):
     # only the captured widths: SGLang offers every multiple of the request's rows up to
     # MAX_ROWS, and only captured verify graphs run the step
     widths = captured_widths(ctx.widths, ctx.tokens_per_request)
-    if "dp.tp1_proj_tgv" in SLOTS:
-        # every rank decides alike: attention TP and the BF16 backend are global
-        why = tp1_proj.build_reason() or "; ".join(binding_lacks(RELAYOUT)) or None
-        if why is None:
-            done = tp1_proj.build(model, ctx.binding)
-            if rank0:
-                logger.info("NVIDIA megakernel: GLM-5.3 dp.tp1_proj_tgv: %s", done)
-        elif rank0:
-            logger.info(
-                "NVIDIA megakernel: GLM-5.3 dp.tp1_proj_tgv not applied: %s", why
-            )
     transport = None
     if "dp.push_a2a" in SLOTS:
         from sgl_nvidia_mega.glm5_3.dp.transport import PushA2ATransport
