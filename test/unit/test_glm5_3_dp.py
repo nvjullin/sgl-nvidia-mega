@@ -102,8 +102,8 @@ def test_each_refusal_is_named(isa, cfg, why):
 
 
 def test_remote_instance_weight_transfer_is_admitted(isa):
-    """With SGLang's weight relayout present, dp.tp1_proj_tgv declines at build under
-    remote-instance weight transfer (tp1_proj.build_reason); admission refuses nothing."""
+    """With SGLang's weight relayout present, admission refuses nothing under
+    remote-instance weight transfer."""
     binding = sys.modules["sglang.srt.kernel_plugins.nvidia.binding"]
     binding.MegakernelBinding = type(
         "MegakernelBinding", (), {"relayout_weights": lambda self, specs: []}
