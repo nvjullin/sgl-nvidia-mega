@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Derived from Xin Li's GLM-5.3 qkv_a all-gather push kernel.
 # Adapted from flashinfer-ai/flashinfer v0.7.4 (commit 77039051b0be),
 # flashinfer/gemm/kernels/dense_bf16_gemm_warp_splitk.py (Apache-2.0); the stage
 # release, loader exit and PDL store ordering as in v0.7.6 (commit 8c21ca5e42d2).

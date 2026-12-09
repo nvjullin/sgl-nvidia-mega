@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Derived from Xin Li's GLM-5.3 uk_qpack kernel.
 # The split-K tactic and shared-memory helpers, the tensor conversions and the kernel's DMA, MMA
 # and direct-epilogue warps are adapted from flashinfer-ai/flashinfer v0.7.4 (commit
 # 77039051b0be), flashinfer/gemm/kernels/dense_bf16_gemm_sm100_splitk.py (Apache-2.0).

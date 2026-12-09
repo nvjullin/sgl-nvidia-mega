@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Derived from Xin Li's GLM-5.3 sparse MLA decode kernel (kmla).
 """kmla: sparse MLA decode over a DSA top-2048 key list on SM100-family GPUs (sm_100a /
 sm_103a), CuTe DSL with inline PTX and tcgen05 MMA.
 

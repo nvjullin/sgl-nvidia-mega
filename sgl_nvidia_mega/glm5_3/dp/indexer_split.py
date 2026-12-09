@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Derived from Xin Li's GLM-5.3 decode indexer split kernel.
 """The DSA indexer top-k of a target-verify step, split by requests over attention TP.
 
 Under DP attention with attention TP > 1, the indexer weights and the index-K cache are
