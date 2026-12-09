@@ -100,7 +100,6 @@ The slots (`runtime.DP_SLOTS` ship; `runtime.DP_OPT_IN_SLOTS` run only when list
 | `dp.push_a2a`, `dp.push_fused_quant`, `dp.push_fused_recv`, `dp.push_fused_tail`, `dp.push_fused_shared_add` | MoE layers | The expert-parallel NVFP4 dispatch and the combine as push kernels into a symmetric inbox on the EP group, the dispatch quantizing the MoE input and writing the expert body's routing, and the CuTe DSL MoE's finalize, the combine and the shared experts' add in one kernel |
 | `dp.shared_gate_up_silu` | MoE layers | The shared expert's gate_up GEMM and SiLU-mul in one launch |
 | `dp.router_tiny_gemm`, `dp.router_mask_padded_rows` | MoE layers, target and draft | The router GEMM on the tiny-GEMM kernel, and the router masking the graph's padded rows in its own launch |
-| `dp.tp1_proj_tgv` | attention TP 1 with `--bf16-gemm-backend cutedsl` | The attention's o_proj and q_b BF16 GEMMs on SGLang's CuTe DSL TGV kernel at 32-128 rows a rank (SGLang's per-shape routing, so the draft's GEMMs of those shapes take it too), the o_proj weights stored with their rows padded by 128 elements |
 | `dp.attn_tp_push`, `dp.attn_tp_fused_rs_norm` | attention TP > 1 | The attention-TP all-gathers and reduce-scatters as push kernels over the group's symmetric workspace, and the MLP input's reduce-scatter, residual add and RMSNorm in one kernel |
 | `dp.attn_tp_qkv_a_gather`, `dp.attn_tp_qkv_a_push`, `dp.attn_tp_input_norm_early` (opt-in) | attention TP > 1 | Each rank projects its slice of the rows with `[fused_qkv_a \| indexer wk + gate]` (one weight storage per layer, laid out at build) and gathers the projection, the GEMM pushing its rows into the gather with the q_a / kv_a norms in the receive; the layer's input add + RMSNorm lets that GEMM launch at its start |
 | `dp.attn_tp_oproj_push` | attention TP > 1 | The o_proj GEMM pushing its rows into the fused reduce-scatter, where SGLang's own o_proj GEMM runs TGV |
@@ -111,7 +110,7 @@ The slots (`runtime.DP_SLOTS` ship; `runtime.DP_OPT_IN_SLOTS` run only when list
 
 Each kernel serves the row counts it was built for and hands the others to its group's
 stock body, and each slot logs at startup what it serves or why not.
-`dp.tp1_proj_tgv` and `dp.attn_tp_qkv_a_gather` move weights at build through SGLang's
+`dp.attn_tp_qkv_a_gather` moves weights at build through SGLang's
 `MegakernelBinding.relayout_weights`, and `dp.attn_tp_uk_qpack` writes the KV rows
 where SGLang's `ForwardView.write` and `DsaView.kv_store_layout` place them; on an
 SGLang without these binding members those slots decline, naming each.
@@ -133,8 +132,8 @@ reduce-scatter + add + RMSNorm writes the residual that reduce-scatter followed 
 SGLang's fused add would, while its normed output may differ from SGLang's RMSNorm in
 the last bits (the sum of squares is reduced in another order); uk_qpack's tcgen05
 path, the early-trigger norm and the draft top-1 are bit for bit SGLang's, and
-uk_qpack's Triton path, kmla, the merged qkv_a projection and the TGV projections
-change the arithmetic. With
+uk_qpack's Triton path, kmla and the merged qkv_a projection change the
+arithmetic. With
 `SGLANG_NVIDIA_MEGAKERNEL_SLOTS=draft` (no DP slot) every step runs the stock bodies,
 which the test-only parity switch (`SGLANG_NVIDIA_MEGAKERNEL_PARITY=1`) compares with
 SGLang's forward on the graph runners' warm-up steps.
