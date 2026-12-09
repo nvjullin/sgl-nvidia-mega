@@ -79,7 +79,7 @@ from sgl_nvidia_mega.glm5_3.sm103.ep.warp_splitk import (
 MAX_M = _MAX_M
 # (n, k) -> ((m_hi, WarpSplitKTactic fields), ...) for the GLM-5.3 attention-TP4
 # projection [fused_qkv_a | indexer wk + weights_proj] (n 2784; n 2624 is fused_qkv_a
-# alone), measured on GB300: up to 16 rows from Xin Li's decode GEMM table, 17-32 rows
+# alone), measured on GB300: up to 16 rows from a decode GEMM tactic table, 17-32 rows
 # as push + receive under CUDA graphs.
 _TACTICS = {
     (2784, 6144): (
