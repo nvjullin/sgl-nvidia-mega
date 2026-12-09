@@ -9,7 +9,7 @@
 The GEMM (cp.async loads, four compute warps holding split-K partials, one warp summing
 them in a fixed order) is FlashInfer's warp split-K kernel. Each output's K order
 depends on the K tile only, so for one K tile the accumulators are bit-identical to
-the warp split-K runner of FlashInfer 0.7.4, 0.7.5.post1 and 0.7.6 at any token tile,
+the warp split-K runner of FlashInfer 0.7.4, 0.7.5.post1, 0.7.6 and 0.7.6.post1 at any token tile,
 ring depth, loader count or output tile. The epilogue rounds gate and up to BF16, as that GEMM stores them, and
 computes the SiLU-mul as SGLang's fast-math ``silu_and_mul`` does: the output is
 bit-identical to the GEMM followed by ``silu_and_mul``.

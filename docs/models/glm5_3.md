@@ -119,7 +119,7 @@ FlashInfer's CuTe DSL MoE internals (`moe_unpermute`, `moe_sort`); on a FlashInf
 without them those slots decline, logged, and the push combine (or `moe_sort`) runs as
 its own kernel.
 `dp.shared_gate_up_silu` reproduces FlashInfer's warp split-K GEMM and replays its
-tactic pick, both validated on FlashInfer 0.7.4, 0.7.5.post1 and 0.7.6; with another
+tactic pick, both validated on FlashInfer 0.7.4, 0.7.5.post1, 0.7.6 and 0.7.6.post1; with another
 FlashInfer the slot declines and the shared expert runs SGLang's GEMM and activation.
 Numerics: the push all-to-all's combine sums each row's expert outputs in fp32 in rank
 order, where FlashInfer's combine sums them in top-k order; the fused MoE tail is bit
