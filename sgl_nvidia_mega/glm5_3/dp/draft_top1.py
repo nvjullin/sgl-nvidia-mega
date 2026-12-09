@@ -55,9 +55,7 @@ SGLANG_READS = {
     # the draft entry SGLang calls before capturing each top-1 draft graph
     "kernels/plugin_kernels/nvidia/spec.py": ('"draft_step_fold"',),
     "srt/model_executor/forward_batch_info.py": ("draft_step_fold", "forward_mode"),
-    "srt/model_executor/forward_mode.py|srt/model_executor/forward_batch_info.py": (
-        "is_decode",
-    ),
+    "srt/model_executor/forward_mode.py": ("is_decode",),
     "srt/runtime_context.py": (
         "get_parallel",
         "get_spec",
@@ -127,12 +125,7 @@ SGLANG_READS = {
 # TP gather, the keys and their floor, and the postprocess whose writes the fold makes
 SGLANG_MIRRORS = {
     "srt/layers/logits_processor.py:LogitsProcessor.forward": "f1604e7bcf4cd8fa",
-    "srt/layers/logits_processor.py:LogitsProcessor._get_logits": (
-        "835923a6dc3f1a84",
-        # SGLang main: a target-verify-only LM head, and a logit scale of 1.0 skips its
-        # multiply (the same values); the draft decode takes the same branch
-        "4eaae8f154f3849c",
-    ),
+    "srt/layers/logits_processor.py:LogitsProcessor._get_logits": "0c5265fb971185ee",
     "srt/speculative/sharded_verify.py:_shard_key_kernel": "d5cea997e9490911",
     "kernels/ops/speculative/topk1.py:_draft_topk1_partial_argmax_kernel": (
         "621be715e83fab14"

@@ -100,7 +100,7 @@ SGLANG_READS = {
     "srt/environ.py": ("envs", "SGLANG_DSA_FUSE_TOPK"),
     "srt/layers/dp_attention.py": ("attn_tp_all_gather_into_tensor",),
     # DsaView (ForwardView.dsa)
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/nvidia/binding.py": (
         "topk_backend",
         "use_fused_topk",
         "dcp_size",
@@ -123,11 +123,7 @@ SGLANG_READS = {
 # local metadata replaces, on the v2 paged route, and the context lengths come in the
 # layouts plan_reasons admits.
 SGLANG_MIRRORS = {
-    "srt/layers/attention/dsa/dsa_indexer.py:Indexer._get_topk_paged": (
-        "c4b53cd7c70d0888",
-        # SGLang main: a ROCm-only decode-context-parallel row split
-        "bef3118d776d1063",
-    ),
+    "srt/layers/attention/dsa/dsa_indexer.py:Indexer._get_topk_paged": "bef3118d776d1063",
     "srt/layers/attention/dsa/dsa_topk_backend.py:DSATopKBackend.topk_transform": "ed15ac98a6dfd408",
     "srt/layers/attention/dsa/dsa_topk_backend.py:_topk_transform_v2_paged": "dae1f53e8d628d5a",
     "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend._build_paged_mqa_schedule_2d_ctx_lens": "4b2f8bd6221aa9b7",

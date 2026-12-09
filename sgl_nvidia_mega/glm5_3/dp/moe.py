@@ -130,23 +130,12 @@ SGLANG_READS = {
 SGLANG_MIRRORS = {
     "srt/models/deepseek_v2.py:MoEGate.forward": "72e7c455167adfbf",
     # forward hands a FlashInfer all-to-all layer to forward_deepep
-    "srt/models/deepseek_v2.py:DeepseekV2MoE.forward": (
-        "5390b85f2e4019eb",
-        # SGLang main: a pre-quantized routed input that only ROCm's DP gather sets
-        "eaea0a36a01735ec",
-    ),
-    "srt/models/deepseek_v2.py:DeepseekV2MoE.forward_deepep": (
-        "47c4c711fa2cae14",
-        # SGLang main: the single-batch-overlap arguments take the runner backend
-        # (single-batch overlap is refused)
-        "4e606d751d2ade2b",
-    ),
+    "srt/models/deepseek_v2.py:DeepseekV2MoE.forward": "eaea0a36a01735ec",
+    "srt/models/deepseek_v2.py:DeepseekV2MoE.forward_deepep": "4e606d751d2ade2b",
     # forward runs forward_impl outside piecewise prefill graphs
     "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE.forward": "8f8872b5ee64da79",
     "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE.forward_impl": "0842f421bde04eed",
-    "srt/layers/moe/token_dispatcher/flashinfer.py:FlashinferDispatcher.dispatch": (
-        "e1eed8fdb4ea3433"
-    ),
+    "srt/layers/moe/token_dispatcher/flashinfer.py:FlashinferDispatcher.dispatch": "09b5cb9211360996",
     "srt/layers/moe/token_dispatcher/flashinfer.py:FlashinferDispatcher.combine": (
         "6f5ba7281d294200"
     ),

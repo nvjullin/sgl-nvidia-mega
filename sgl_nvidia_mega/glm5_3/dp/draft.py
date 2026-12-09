@@ -48,7 +48,7 @@ SGLANG_READS = {
         "forward",
     ),
     "srt/model_executor/forward_batch_info.py": ("forward_mode", "spec_info"),
-    "srt/model_executor/forward_mode.py|srt/model_executor/forward_batch_info.py": (
+    "srt/model_executor/forward_mode.py": (
         "is_draft_extend_v2",
         "is_decode",
         "is_idle",
@@ -95,7 +95,7 @@ SGLANG_READS = {
 # The SGLang function bodies this module copies, by the digest of their code
 # (test/unit/test_contract.py pins them)
 SGLANG_MIRRORS = {
-    "srt/models/deepseek_nextn.py:DeepseekModelNextN.forward": "c779de58258cf814",
+    "srt/models/deepseek_nextn.py:DeepseekModelNextN.forward": "70970885594d0d0e",
     "srt/models/deepseek_nextn.py:DeepseekV3ForCausalLMNextN.forward": (
         "6eb4f3c3f815af1e"
     ),

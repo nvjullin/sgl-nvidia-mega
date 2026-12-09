@@ -282,7 +282,7 @@ NO_CORRECTOR = "this SGLang has no Domino corrector draft"
 # (glm5_3.dp.binding_lacks), so their reads are skipped here, naming each.
 DP_BINDING_FILES = (
     BINDING,
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py",
+    "kernels/plugin_kernels/nvidia/spec.py",
 )
 DP_BINDING_NAMES = frozenset(
     {
