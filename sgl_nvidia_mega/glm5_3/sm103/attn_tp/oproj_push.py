@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Portions Copyright (c) 2026 by FlashInfer team; Copyright 2026 SGLang Team (Apache-2.0)
-# Derived from Xin Li's GLM-5.3 o_proj reduce-scatter push kernel.
 # Adapted from SGLang (Apache-2.0, SGLang Team): python/sglang/kernels/ops/gemm/cutedsl_bf16_gemm.py
 # (TgvGemmCuteExtKernel.__call__, .kernel, .dma_b_warp, .epilog_warp; _bmm_no_bias).
 """TGV BF16 GEMM whose epilogue pushes each output row into its owner rank's
