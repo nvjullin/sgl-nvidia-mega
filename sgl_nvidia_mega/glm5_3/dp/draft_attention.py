@@ -77,7 +77,7 @@ SGLANG_READS = {
     # the draft worker's DSA top-k backend (DSATopKBackend.resolve)
     "srt/arg_groups/fields/*.py": ("speculative_dsa_topk_backend",),
     # ForwardView, DsaView
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/nvidia/binding.py": (
         "dsa",
         "metadata",
         "decode_impl",
@@ -105,7 +105,7 @@ SGLANG_READS = {
         "input_ids",
         "seq_lens",
     ),
-    "srt/model_executor/forward_mode.py|srt/model_executor/forward_batch_info.py": (
+    "srt/model_executor/forward_mode.py": (
         "is_decode",
         "is_draft_extend_v2",
     ),
@@ -159,7 +159,7 @@ SGLANG_READS = {
 SGLANG_MIRRORS = {
     # the DECODE branch under capture mode (DraftSteps._split_indexer_layer); the other
     # draft branches are the verify ones attention.step copies
-    "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.forward_absorb_prepare": "b5725ae563f87c3f",
+    "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.forward_absorb_prepare": "72ff587846d2c81c",
     # the NextN layer runs its own indexer whenever no top-k carry is passed in
     "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.should_run_indexer": "ff6236921ec90a5a",
     # DECODE to forward_decode, DRAFT_EXTEND_V2 to forward_extend
@@ -167,39 +167,16 @@ SGLANG_MIRRORS = {
     # no live-row narrowing of a DRAFT_EXTEND_V2 batch before the backend
     "srt/layers/attention/graph_utils.py:padded_extend_real_tokens": "cab3d0542cb3031b",
     # the lengths and route each draft mode hands the TRT-LLM sparse MLA (draft_seq_lens)
-    "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend.forward_decode": (
-        "57de1662b8b623f2",
-        # SGLang main: a ROCm-only asm_q8 argument; the TRT-LLM route is unchanged
-        "43117a356fe7395e",
-    ),
-    "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend.forward_extend": (
-        "7560c15d7ae0fea5",
-        # SGLang main: a ROCm-only asm_q8 argument and the decode-context-parallel
-        # gathered prefill (DCP is handed back); the TRT-LLM route is unchanged
-        "fe2d89455c7135fe",
-    ),
+    "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend.forward_decode": "43117a356fe7395e",
+    "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend.forward_extend": "153ed6e8baeb0bab",
     # is_prefill (draft extend) changes only the in-place attention output (same
     # values) and allows the eager row plan, which draft_step_reasons hands back
-    "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend._forward_trtllm": (
-        "daf33ae84bd4b6d1",
-        # SGLang main, without the eager DP-padded row plan and the in-place output
-        # above: the captured draft steps take the same branches
-        "55b7e463512ba3cd",
-    ),
+    "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend._forward_trtllm": "172f32a851a7047d",
     "srt/layers/attention/dsa_backend.py:_plan_live_rows": "558f39087260e381",
     # DECODE and DRAFT_EXTEND_V2 take the fused projection and _get_topk_paged, as verify
-    "srt/layers/attention/dsa/dsa_indexer.py:Indexer.forward_cuda": (
-        "c66ceb7c2d877a5f",
-        # SGLang main: the eager-idle test and the fused head-gate scale gain non-CUDA
-        # forms; on CUDA the same branches
-        "4c7b80c1cccbcb50",
-    ),
+    "srt/layers/attention/dsa/dsa_indexer.py:Indexer.forward_cuda": "2aca10d9002ec2d2",
     # DECODE skips the logits only in a dense capture variant (draft_step_reasons)
-    "srt/layers/attention/dsa/dsa_indexer.py:Indexer._should_skip_logits_computation": (
-        "6aa364a226461612",
-        # SGLang main renames a local
-        "19151bfc187e1642",
-    ),
+    "srt/layers/attention/dsa/dsa_indexer.py:Indexer._should_skip_logits_computation": "19151bfc187e1642",
 }
 
 # The step modes (Step.mode) the draft's attention serves

@@ -42,7 +42,7 @@ import torch
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     # DsaView (view_reasons)
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/nvidia/binding.py": (
         "decode_impl",
         "kv_cache_dtype",
         "kv_cache_dim",
