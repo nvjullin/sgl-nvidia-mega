@@ -69,9 +69,7 @@ SGLANG_READS = {
         "set_attn_inputs",
         "attn_tp_slice",
     ),
-    "srt/model_executor/forward_mode.py|srt/model_executor/forward_batch_info.py": (
-        "is_idle",
-    ),
+    "srt/model_executor/forward_mode.py": ("is_idle",),
     # the decoder layer's norms and its attention's QKV hook
     "srt/models/deepseek_v2.py": (
         "input_layernorm",

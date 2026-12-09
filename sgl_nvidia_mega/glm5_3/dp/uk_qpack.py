@@ -58,7 +58,7 @@ SGLANG_READS = {
         "out_cache_loc",
         "physical",
     ),
-    "srt/model_executor/forward_mode.py|srt/model_executor/forward_batch_info.py": (
+    "srt/model_executor/forward_mode.py": (
         "is_decode",
         "is_target_verify",
     ),

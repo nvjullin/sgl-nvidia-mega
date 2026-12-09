@@ -59,7 +59,7 @@ SGLANG_READS = {
         "forward",
     ),
     "srt/model_executor/forward_batch_info.py": ("forward_mode", "can_run_tbo"),
-    "srt/model_executor/forward_mode.py|srt/model_executor/forward_batch_info.py": (
+    "srt/model_executor/forward_mode.py": (
         "is_target_verify",
         "is_idle",
     ),
@@ -143,11 +143,8 @@ SGLANG_READS = {
 # code (test/unit/test_contract.py pins them)
 SGLANG_MIRRORS = {
     "srt/models/deepseek_v2.py:DeepseekV2ForCausalLM.forward": "bbdd93599bb4ff3d",
-    "srt/models/deepseek_v2.py:DeepseekV2Model.forward": "25335aebe84fee87",
-    "srt/models/deepseek_v2.py:DeepseekV2DecoderLayer.forward": (
-        "228c19b34f667210",
-        "900db5edf6e80c13",
-    ),
+    "srt/models/deepseek_v2.py:DeepseekV2Model.forward": "502dde53d5a5a530",
+    "srt/models/deepseek_v2.py:DeepseekV2DecoderLayer.forward": "900db5edf6e80c13",
 }
 
 
