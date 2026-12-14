@@ -126,6 +126,9 @@ SGLANG_MIRRORS = {
         # sgl-project/sglang#46813 selects the row transport per batch variant;
         # path_refusals refuses any row transport
         "9ec5ec66f552fd66",
+        # sgl-project/sglang#56754 keeps a megakernel attention input on the
+        # attention-TP slices; it needs an input_move, which path_refusals refuses
+        "fa5392d99356d246",
     ),
     "srt/layers/layer_boundary/stage.py:StageBoundary._prepare_attention": "ab2768d2e68434a5",
     "srt/layers/layer_boundary/stage.py:StageBoundary._prepare_input": "53b7f2a5bd394d76",
