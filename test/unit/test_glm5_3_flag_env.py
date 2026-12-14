@@ -51,7 +51,9 @@ def accepted(monkeypatch):
 
 def _cfg(tp):
     graphs = SimpleNamespace(decode=SimpleNamespace(backend="full"))
-    return SimpleNamespace(tp_size=tp, cuda_graph_config=graphs)
+    return SimpleNamespace(
+        tp_size=tp, attn_dp_size=1, ep_size=1, cuda_graph_config=graphs
+    )
 
 
 def test_the_draft_slot_pins_it_per_tp_size():

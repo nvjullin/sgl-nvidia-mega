@@ -74,7 +74,7 @@ class DpVerify:
             self.slots is None
             or rows not in self.widths
             or not forward_batch.forward_mode.is_target_verify()
-            or getattr(forward_batch, "can_run_tbo", False)
+            or forward_batch.can_run_tbo
         ):
             return None
         # A captured step, or one of the decode graph runner's eager warm-up runs before

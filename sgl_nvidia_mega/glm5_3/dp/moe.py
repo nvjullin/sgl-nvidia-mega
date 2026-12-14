@@ -103,11 +103,11 @@ def dispatch_reasons(dispatcher) -> list[str]:
     from sglang.srt.layers.moe.utils import FlashinferA2ADispatchType
 
     why = []
-    if getattr(dispatcher, "dispatch_type", None) != FlashinferA2ADispatchType.NVFP4:
+    if dispatcher.dispatch_type != FlashinferA2ADispatchType.NVFP4:
         why.append("the dispatch payload is not NVFP4")
     elif (dispatcher.quant_config or {}).get("input_global_scale") is None:
         why.append("no NVFP4 input global scale")
-    if getattr(dispatcher, "payload_in_workspace", False):
+    if dispatcher.payload_in_workspace:
         why.append("the MoE runner writes its output into FlashInfer's workspace")
     return why
 

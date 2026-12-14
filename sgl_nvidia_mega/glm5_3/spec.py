@@ -520,7 +520,7 @@ def pd_reasons(cfg) -> list[str]:
 
 def ep_reasons(cfg) -> list[str]:
     """Expert parallelism is served only with DP attention (glm5_3/dp)."""
-    ep = int(getattr(cfg, "ep_size", None) or 1)
+    ep = int(cfg.ep_size)
     if ep > 1:
         return [f"expert parallelism (EP {ep}) is served with DP attention only"]
     return []
