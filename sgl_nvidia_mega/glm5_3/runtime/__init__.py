@@ -95,8 +95,7 @@ DP_SLOTS = (
     # reduce-scatter
     "dp.attn_tp_oproj_push",
     # uk_qpack (W_UK absorb, RoPE, FP8 query and KV write in one kernel) and kmla (sparse
-    # MLA over 8 or 4 KV splits), each at up to 16 attention heads a rank unless
-    # SLOTS_ENV lists it (dp.attention)
+    # MLA over 8 or 4 KV splits), each at up to 16 attention heads a rank (dp.attention)
     "dp.attn_tp_uk_qpack",
     "dp.attn_tp_kmla",
     # the indexer's top-k on the build that drops its scores from L2 after their last
@@ -112,24 +111,6 @@ SHIPPED_SLOTS += DP_SLOTS
 # FlashInfer's small-batch routing kernel and loses on stock FlashInfer 0.7.2 (+1.2%
 # decode step at 5 rows, TP4 EAGLE 4/1/5).
 OPT_IN_SLOTS = ("ll.moe.alt_stream_priority",)
-# The DP-attention step's opt-in slots, at attention TP > 1: the qkv_a projection of the
-# layer's slice of the rows gathered after the GEMM with the indexer's key / gate
-# (dp.qkv_a; its weights move into one storage per layer at build) and the GEMM pushing
-# its rows into the gather. Measured faster across nodes only, with the acceptance
-# length still to be checked, so they run only when listed in SLOTS_ENV. The push
-# layers' input add + RMSNorm letting the push GEMM launch at its start
-# (dp.qkv_a.EarlyNorm) needs the push, so it is listed too.
-DP_OPT_IN_SLOTS = (
-    "dp.attn_tp_qkv_a_gather",
-    "dp.attn_tp_qkv_a_push",
-    "dp.attn_tp_input_norm_early",
-    # the indexer's top-k computed on each rank's share of the verify rows and gathered
-    # (dp.indexer_split, from MIN_ROWS rows a DP group). MIN_ROWS was tuned at 100k-190k
-    # token contexts and the gain depends on the context length, so the split runs only
-    # when listed until MIN_ROWS is derived from it
-    "dp.attn_tp_indexer_split",
-)
-OPT_IN_SLOTS += DP_OPT_IN_SLOTS
 # the draft's slots, which build with the draft spec
 DRAFT_SLOTS = frozenset({"draft", "draft_rowselect"})
 # A test and bisect override, not a setting: the slots to run in place of
@@ -148,9 +129,6 @@ SLOT_NEEDS = (
     ("dp.push_fused_recv", "dp.push_fused_tail"),
     ("dp.attn_tp_fused_rs_norm", "dp.attn_tp_push"),
     ("dp.attn_tp_oproj_push", "dp.attn_tp_fused_rs_norm"),
-    ("dp.attn_tp_qkv_a_push", "dp.attn_tp_qkv_a_gather"),
-    ("dp.attn_tp_qkv_a_push", "dp.attn_tp_push"),
-    ("dp.attn_tp_input_norm_early", "dp.attn_tp_qkv_a_push"),
 )
 
 
@@ -164,11 +142,6 @@ def _requested_slots() -> frozenset:
 
 
 SLOTS = _requested_slots()
-
-
-def listed(slot: str) -> bool:
-    """Whether SLOTS_ENV names ``slot``: a slot's opt-in forms run only then."""
-    return os.environ.get(SLOTS_ENV) is not None and slot in SLOTS
 
 
 # Opt-in for nodes without NVLink multicast, where SGLang's FlashInfer all-reduce +

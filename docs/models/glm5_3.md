@@ -90,8 +90,7 @@ none of deterministic inference, two-batch or single-batch overlap, the DP LM he
 multi-layer EAGLE, adaptive speculation, redundant experts or an expert-distribution
 recorder. A setup it does not serve stops at startup, naming each reason.
 
-The slots (`runtime.DP_SLOTS` ship; `runtime.DP_OPT_IN_SLOTS` run only when listed in
-`SGLANG_NVIDIA_MEGAKERNEL_SLOTS`) and the SGLang slot each fills:
+The slots (`runtime.DP_SLOTS`, all shipped) and the SGLang slot each fills:
 
 | Slot | SGLang slot | Where | Kernel |
 | --- | --- | --- | --- |
@@ -102,11 +101,9 @@ The slots (`runtime.DP_SLOTS` ship; `runtime.DP_OPT_IN_SLOTS` run only when list
 | `dp.shared_gate_up_silu` | `mlp_gate_up_act` | MoE layers' shared experts of the target, where SGLang's BF16 GEMM runs FlashInfer's warp split-K | The shared expert's gate_up GEMM and SiLU-mul in one launch |
 | `dp.attn_tp_push`, `dp.attn_tp_fused_rs_norm` | `attn_tp_collectives` | attention TP > 1, target and draft | The attention-TP all-gathers and reduce-scatters as SGLang's one-round push kernels (`sp_collective`, with a bounded wait) over the group's symmetric workspace, and the MLP input's reduce-scatter, residual add and RMSNorm in one kernel |
 | `dp.attn_tp_oproj_push` | `attention_output_projection` | attention TP > 1, target, where SGLang's own o_proj GEMM runs TGV | The o_proj GEMM pushing its rows into the fused reduce-scatter + add + RMSNorm, which only receives |
-| `dp.attn_tp_qkv_a_gather`, `dp.attn_tp_qkv_a_push`, `dp.attn_tp_input_norm_early` (opt-in) | `attn_input_on_slices`, `mla_qkv_latent`, `indexer_key_gate`, `mla_qk_norms`, `rmsnorm_pdl_trigger_at_start` | attention TP > 1, target | Each rank projects its slice of the rows with `[fused_qkv_a \| indexer wk + gate]` (one weight storage per layer, laid out at build through SGLang's `relayout_weights`) and gathers the projection, the GEMM pushing its rows into the gather with the q_a / kv_a norms in the receive; the layer's input add + RMSNorm lets that GEMM launch at its start |
-| `dp.attn_tp_uk_qpack` | `mla_query_kv_write` | target verify and draft decode, at most 16 attention heads a rank (above that, only when listed in `SGLANG_NVIDIA_MEGAKERNEL_SLOTS`) | The W_UK absorb, RoPE, FP8 query and KV write in one kernel |
-| `dp.attn_tp_kmla` | `sparse_mla_decode` | target and draft, at most 16 attention heads a rank (above that, only when listed) | The sparse MLA over 8 or 4 KV splits |
+| `dp.attn_tp_uk_qpack` | `mla_query_kv_write` | target verify and draft decode, at most 16 attention heads a rank | The W_UK absorb, RoPE, FP8 query and KV write in one kernel |
+| `dp.attn_tp_kmla` | `sparse_mla_decode` | target and draft, at most 16 attention heads a rank | The sparse MLA over 8 or 4 KV splits |
 | `dp.attn_tp_topk_discard` | `topk_v2_paged_kernel` | target and draft | The top-k build dropping the indexer's scores from L2 after their last read |
-| `dp.attn_tp_indexer_split` (opt-in) | `indexer_paged_topk` | attention TP > 1, target, from 28 rows a DP group | The indexer's top-k on each rank's share of the verify requests (SGLang's paged top-k on its `select_requests` metadata), gathered |
 | `dp.draft_top1_vocab_shards` | `lm_head_vocab_reduce` | NextN draft decode | Each rank reduces its LM-head vocabulary shard to top-1 keys, which are exchanged over TP instead of all-gathering the logits; the token reaches the EAGLE worker through the draft's `draft_step_fold` entry |
 
 Each slot serves the row counts it was built for and declines every other call before
@@ -128,11 +125,7 @@ RMSNorm in the last bits (the sum of squares is reduced in another order); the f
 MoE tail is bit for bit the push combine (and, with the shared add,
 `shared.add_(routed)`); uk_qpack's tcgen05 path, the shared gate_up + SiLU-mul, the
 o_proj push (its rows are SGLang's TGV GEMM's), the top-k discard and the draft top-1
-are bit for bit SGLang's; the indexer split selects each row's KV slots as SGLang's
-top-k does, up to what SGLang's top-k does not fix either (the order within a row, and
-which scores tied at the k-th value fill the last slots); and uk_qpack's Triton path,
-kmla and the qkv_a gather (its merged GEMM's tactic depends on the slice's rows; the
-push's norms are within 1 bf16 ulp of SGLang's RMSNorm) change the arithmetic. With
+are bit for bit SGLang's; and uk_qpack's Triton path and kmla change the arithmetic. With
 `SGLANG_NVIDIA_MEGAKERNEL_SLOTS` listing no DP slot, no step is covered and every step
 is SGLang's own.
 

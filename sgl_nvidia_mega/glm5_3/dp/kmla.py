@@ -6,14 +6,14 @@ kmla (``sm103/attention/kmla_sparse_mla_decode.py``) reads what the TRT-LLM spar
 decode call reads: the FP8 query with unpadded heads, the raw FP8 MLA cache rows and
 the top-k page-table rows; only the attention kernel changes. It serves the decode,
 target-verify and draft-extend steps (``MODES``; prefill keeps TRT-LLM) at 16, 32 or
-64 query heads per rank and top-k 2048, on SM100-family GPUs; it ships at up to 16
-heads per rank and runs above that only when SGLANG_NVIDIA_MEGAKERNEL_SLOTS lists it.
+64 query heads per rank and top-k 2048, on SM100-family GPUs; it runs at up to 16
+heads per rank.
 
 Where it runs is decided at build and per call, before any launch:
 
 - ``setup_reasons`` (at build: the GPU, the heads per rank, the top-k width, the
-  latent / RoPE widths, the DCP size, the step modes, the layers' KV scales, whether
-  the slot is listed above 16 heads, and SGLang's TRT-LLM skip-softmax decode) names
+  latent / RoPE widths, the DCP size, the step modes, the layers' KV scales, and
+  SGLang's TRT-LLM skip-softmax decode) names
   every reason the setup cannot run kmla. SGLang offers the slot only on its plain
   TRT-LLM route (no DCP, no nope-only top-k lengths, no skip-softmax), and
   ``dp.attention.KmlaSlot`` checks each call's operands (FP8 query, raw FP8 cache rows,
@@ -93,10 +93,9 @@ def setup_reasons(
     widths; dcp_size: the attention DCP size; modes: the step modes (``Step.mode``)
     the sparse MLA serves; k_scales: each served layer's KV scale
     (``RadixAttention.k_scale_float``; None reads as 1.0). Also refused: more than
-    ``SHIPPED_MAX_HEADS`` heads unless the slot is listed (``heads_reason``), and
-    SGLang's TRT-LLM skip-softmax decode
-    (``SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR`` set), which kmla does not
-    implement. The DSA backend's own facts are checked once it exists
+    ``SHIPPED_MAX_HEADS`` heads (``heads_reason``), and SGLang's TRT-LLM skip-softmax
+    decode (``SGLANG_SKIP_SOFTMAX_DECODE_THRESHOLD_SCALE_FACTOR`` set), which kmla does
+    not implement. The DSA backend's own facts are checked once it exists
     (``view_reasons``)."""
     from sglang.srt.environ import envs
 
@@ -108,9 +107,7 @@ def setup_reasons(
     if heads not in HEADS:
         reasons.append(f"{heads} query heads per rank (supported: {HEADS})")
     else:
-        from sgl_nvidia_mega.glm5_3 import runtime
-
-        why = heads_reason(heads, runtime.listed(SLOT))
+        why = heads_reason(heads)
         if why is not None:
             reasons.append(why)
     if top_k != TOP_K:
@@ -135,16 +132,12 @@ def setup_reasons(
     return reasons
 
 
-def heads_reason(heads: int, listed: bool) -> Optional[str]:
-    """Why kmla does not run at ``heads`` query heads per rank, or None: it ships up to
-    ``SHIPPED_MAX_HEADS``; above, it runs only when ``listed`` (the slot is named in
-    SGLANG_NVIDIA_MEGAKERNEL_SLOTS)."""
-    if heads <= SHIPPED_MAX_HEADS or listed:
+def heads_reason(heads: int) -> Optional[str]:
+    """Why kmla does not run at ``heads`` query heads per rank, or None: it runs up to
+    ``SHIPPED_MAX_HEADS``."""
+    if heads <= SHIPPED_MAX_HEADS:
         return None
-    return (
-        f"{heads} query heads per rank (it ships at <= {SHIPPED_MAX_HEADS}; list {SLOT} "
-        "in SGLANG_NVIDIA_MEGAKERNEL_SLOTS to run it)"
-    )
+    return f"{heads} query heads per rank (it runs at <= {SHIPPED_MAX_HEADS})"
 
 
 def max_clusters(device: torch.device) -> dict[int, int]:

@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // Portions Copyright 2023-2024 SGLang Team (Apache-2.0)
 // Adapted from SGLang (Apache-2.0, SGLang Team): python/sglang/kernels/jit/csrc/kimi_k3/comm/sp_collective.cuh
-// (reduce_scatter_res_kernel, all_gather_kernel, SPCollectiveKernel).
+// (reduce_scatter_res_kernel, SPCollectiveKernel).
 //
 // Attention-TP collectives of the GLM-5.3 DP-attention step (BF16) that extend SGLang's SP collectives, one kernel
 // and one round each, over the attention-TP group's Lamport push plane: SGLang's shared symmetric workspace, whose
@@ -15,8 +15,6 @@
 //     owner sums the world producer slots in fp32 in rank order), then the residual add and RMSNorm of each row in
 //     the same launch: one CTA per row, or a 3-CTA cluster per 6144-wide row. _pushed: a fused GEMM epilogue already
 //     stored the partial rows in their owners' slots; only the receive runs.
-//   all_gather_pushed(_seg_rmsnorm): the receive half of SGLang's multicast all_gather for shards a fused GEMM
-//     epilogue stored; _seg_rmsnorm also writes the RMSNorms of two column segments of each gathered row.
 //
 // Every kernel reads the phase after its PDL wait, commits it once per grid on its way out and restores the empty
 // marker in every slot it read, so it stays protocol-compatible with every other kernel on the plane (SGLang's
@@ -45,7 +43,6 @@ struct Params {
   const uint8_t* input;
   uint8_t* output;
   uint8_t* push_workspaces[device::distributed::kMaxWorldSize];
-  uint8_t* push_ws_mc;
   EpochCounter* counter;
   int64_t stride_bytes;
   uint32_t rank;
@@ -322,167 +319,11 @@ __global__ __launch_bounds__(kRowVecs / kClusterSize)
   if (cluster_rank == 0 && threadIdx.x == 0) params.counter->commit(blockIdx.x / kClusterSize, num_clusters);
 }
 
-/// The receive half of SGLang's multicast all_gather_kernel: the producer (a fused GEMM epilogue) already stored its
-/// shard into slot (phase, rank) of every rank through the multicast alias, zero words rewritten as clear_pos_zero
-/// does; every slot of the phase is polled, copied into rank-concatenated row order and cleared, and the phase
-/// committed. The producer reads the phase after its PDL wait and never commits.
-template <uint32_t kWorldSize, bool kUsePDL>
-__global__ void all_gather_pushed_kernel(const __grid_constant__ Params params) {
-  using vec_t = device::AlignedVector<bf16x2_t, 4>;  // 16 B
-
-  device::PDLWaitPrimary<kUsePDL>();
-
-  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const uint32_t num_threads = gridDim.x * blockDim.x;
-  const uint32_t phase = params.counter->load();
-  const auto phase_offset = phase * kWorldSize * params.stride_bytes;
-
-  device::PDLTriggerSecondary<kUsePDL>();
-
-  const auto poll_base = params.push_workspaces[params.rank] + phase_offset;
-  const auto zero = empty_vec<vec_t>();
-  for (uint32_t vid = tid; vid < kWorldSize * params.local_vecs; vid += num_threads) {
-    const uint32_t src_rank = vid / params.local_vecs;
-    const uint32_t local_vid = vid - src_rank * params.local_vecs;
-    const auto src = poll_base + src_rank * params.stride_bytes;
-    vec_t vec;
-    WaitClock clock;
-    do {
-      device::ptx::ld_relaxed_16B(vec, src, local_vid);
-      if (!Lamport::has_pos_zero(vec.data())) break;
-      clock.tick();
-    } while (true);
-    device::ptx::st_global_16B(vec, params.output, vid);
-    device::ptx::st_global_16B(zero, src, local_vid);
-  }
-
-  __syncthreads();
-  if (threadIdx.x == 0) params.counter->commit();
-}
-
-/// Two RMSNorm segments of a gathered row: columns [vec0 * 8, (vec0 + vecs) * 8) normed with `gamma` into `out`.
-struct SegNormParams {
-  uint8_t* q_out;
-  uint8_t* k_out;
-  const uint8_t* q_gamma;
-  const uint8_t* k_gamma;
-  float q_eps;
-  float k_eps;
-  uint32_t row_vecs;
-  uint32_t q_vec0;
-  uint32_t q_vecs;
-  uint32_t k_vec0;
-  uint32_t k_vecs;
-  uint32_t local_rows;
-  // Let the next kernel launch before the receive: its prologue (e.g. a GEMM's weight loads) overlaps the poll.
-  bool early_trigger;
-};
-
-/// all_gather_pushed_kernel's receive fused with two RMSNorms per gathered row: `params.output` gets every rank's
-/// rows in rank order, `q_out` / `k_out` get bf16(x * rsqrt(mean(x^2) + eps) * gamma) over their column segment, as
-/// the receive followed by two RMSNorms would (the sum-of-squares order differs). One CTA per gathered row, rows
-/// strided over the grid; a row's vectors spread over the CTA, at most kMaxVecsPerThread each.
-template <uint32_t kWorldSize, bool kUsePDL, uint32_t kMaxVecsPerThread>
-__global__ void all_gather_pushed_seg_rmsnorm_kernel(
-    const __grid_constant__ Params params, const __grid_constant__ SegNormParams norm) {
-  using vec_t = device::AlignedVector<bf16x2_t, 4>;  // 16 B
-
-  device::PDLWaitPrimary<kUsePDL>();
-  if (norm.early_trigger) device::PDLTriggerSecondary<kUsePDL>();
-
-  const uint32_t phase = params.counter->load();
-  const auto poll_base = params.push_workspaces[params.rank] + phase * kWorldSize * params.stride_bytes;
-  const auto zero = empty_vec<vec_t>();
-  const uint32_t rows = kWorldSize * norm.local_rows;
-  const float q_inv_width = 1.0f / static_cast<float>(norm.q_vecs * 8);
-  const float k_inv_width = 1.0f / static_cast<float>(norm.k_vecs * 8);
-  __shared__ float q_warp_sums[32];
-  __shared__ float k_warp_sums[32];
-  for (uint32_t row = blockIdx.x; row < rows; row += gridDim.x) {
-    const uint32_t src_rank = row / norm.local_rows;
-    const uint32_t local_row = row - src_rank * norm.local_rows;
-    const auto src = poll_base + src_rank * params.stride_bytes;
-    fp32x2_t x[kMaxVecsPerThread][4];
-    float q_sumsq = 0.0f, k_sumsq = 0.0f;
-#pragma unroll
-    for (uint32_t i = 0; i < kMaxVecsPerThread; ++i) {
-      const uint32_t col = threadIdx.x + i * blockDim.x;
-      if (col < norm.row_vecs) {
-        const uint32_t vid = local_row * norm.row_vecs + col;
-        vec_t vec;
-        WaitClock clock;
-        do {
-          device::ptx::ld_relaxed_16B(vec, src, vid);
-          if (!Lamport::has_pos_zero(vec.data())) break;
-          clock.tick();
-        } while (true);
-        device::ptx::st_global_16B(vec, params.output, row * norm.row_vecs + col);
-        device::ptx::st_global_16B(zero, src, vid);
-        const bool in_q = col - norm.q_vec0 < norm.q_vecs;
-        const bool in_k = col - norm.k_vec0 < norm.k_vecs;
-#pragma unroll
-        for (uint32_t j = 0; j < 4; ++j) {
-          x[i][j] = device::cast<fp32x2_t>(vec[j]);
-          const float sq = x[i][j].x * x[i][j].x + x[i][j].y * x[i][j].y;
-          q_sumsq += in_q ? sq : 0.0f;
-          k_sumsq += in_k ? sq : 0.0f;
-        }
-      }
-    }
-#pragma unroll
-    for (int offset = 16; offset > 0; offset >>= 1) {
-      q_sumsq += __shfl_xor_sync(0xffffffffu, q_sumsq, offset);
-      k_sumsq += __shfl_xor_sync(0xffffffffu, k_sumsq, offset);
-    }
-    if ((threadIdx.x & 31) == 0) {
-      q_warp_sums[threadIdx.x >> 5] = q_sumsq;
-      k_warp_sums[threadIdx.x >> 5] = k_sumsq;
-    }
-    __syncthreads();
-    float q_total = 0.0f, k_total = 0.0f;
-    for (uint32_t w = 0; w < (blockDim.x + 31) / 32; ++w) {
-      q_total += q_warp_sums[w];
-      k_total += k_warp_sums[w];
-    }
-    // the warp sums are rewritten for the next row only after every thread has read them
-    __syncthreads();
-    const float q_scale = rsqrtf(q_total * q_inv_width + norm.q_eps);
-    const float k_scale = rsqrtf(k_total * k_inv_width + norm.k_eps);
-#pragma unroll
-    for (uint32_t i = 0; i < kMaxVecsPerThread; ++i) {
-      const uint32_t col = threadIdx.x + i * blockDim.x;
-      if (col >= norm.row_vecs) continue;
-      const bool in_q = col - norm.q_vec0 < norm.q_vecs;
-      const bool in_k = col - norm.k_vec0 < norm.k_vecs;
-      if (!in_q && !in_k) continue;
-      const uint32_t seg_col = in_q ? col - norm.q_vec0 : col - norm.k_vec0;
-      vec_t gamma;
-      device::ptx::ld_global_16B(gamma, in_q ? norm.q_gamma : norm.k_gamma, seg_col);
-      const float scale = in_q ? q_scale : k_scale;
-      vec_t out;
-#pragma unroll
-      for (uint32_t j = 0; j < 4; ++j) {
-        const auto w = device::cast<fp32x2_t>(gamma[j]);
-        out[j] = device::cast<bf16x2_t>(fp32x2_t{x[i][j].x * scale * w.x, x[i][j].y * scale * w.y});
-      }
-      if (in_q) {
-        device::ptx::st_global_16B(out, norm.q_out, row * norm.q_vecs + seg_col);
-      } else {
-        device::ptx::st_global_16B(out, norm.k_out, row * norm.k_vecs + seg_col);
-      }
-    }
-  }
-
-  if (!norm.early_trigger) device::PDLTriggerSecondary<kUsePDL>();
-  __syncthreads();
-  if (threadIdx.x == 0) params.counter->commit();
-}
-
 }  // namespace glm53_attn_tp
 
 /// Host launchers of the kernels above for kWorldSize ranks (one JIT module per world size). Every launcher takes
 /// the group's Communicator (SGLang's `sgl.distributed.Communicator` object over the shared workspace) and flat
-/// (1-D) BF16 tensors; the push plane's slot stride, phase word and multicast alias come from its push plane.
+/// (1-D) BF16 tensors; the slot stride and phase word come from its push plane.
 template <uint32_t kWorldSize, bool kUsePDL>
 struct Glm53AttnTpPushKernel {
   using TensorView = tvm::ffi::TensorView;
@@ -521,7 +362,6 @@ struct Glm53AttnTpPushKernel {
     for (uint32_t i = 0; i < kWorldSize; ++i) {
       params.push_workspaces[i] = push.workspaces[i];
     }
-    params.push_ws_mc = push.mc_workspace;
     params.counter = push.counter;
     params.stride_bytes = push.slot_bytes;
   }
@@ -625,85 +465,6 @@ struct Glm53AttnTpPushKernel {
     };
     const auto kernel = glm53_attn_tp::
         reduce_scatter_add_rmsnorm_cluster_kernel<kWorldSize, kUsePDL, kClusterRowVecs, kClusterSize, true>;
-    host::LaunchKernel(num_blocks, block_size, output.device()).enable_pdl(kUsePDL)(kernel, params, norm);
-  }
-
-  /// Receive half of SGLang's multicast all_gather for shards a fused producer pushed (all_gather_pushed_kernel);
-  /// `local` only sizes this rank's shard and is not read.
-  static void
-  all_gather_pushed(CommunicatorRef ref, TensorView local, TensorView output, int64_t num_blocks, int64_t block_size) {
-    const auto& push = ref.get()->get_push_obj();
-    check_push_launch(num_blocks, block_size);
-    auto params = make_params(*ref.get(), output, local);
-    bind_push(params, push);
-    CHECK_HOST(params.push_ws_mc != nullptr) << "all-gather requires a multicast-capable push plane";
-    params.input = nullptr;
-    params.output = static_cast<uint8_t*>(output.data_ptr());
-    host::LaunchKernel(num_blocks, block_size, output.device())
-        .enable_pdl(kUsePDL)(glm53_attn_tp::all_gather_pushed_kernel<kWorldSize, kUsePDL>, params);
-  }
-
-  /// all_gather_pushed fused with two RMSNorms per gathered row: `q_out` [rows, q_cols] normalizes columns
-  /// [q_col0, q_col0 + q_cols) with `q_gamma`, `k_out` [rows, k_cols] columns [k_col0, k_col0 + k_cols) with
-  /// `k_gamma`. `local` only sizes this rank's shard and is not read.
-  static void all_gather_pushed_seg_rmsnorm(
-      CommunicatorRef ref,
-      TensorView local,
-      TensorView output,
-      TensorView q_out,
-      TensorView k_out,
-      TensorView q_gamma,
-      TensorView k_gamma,
-      double q_eps,
-      double k_eps,
-      int64_t row_width,
-      int64_t q_col0,
-      int64_t k_col0,
-      bool early_trigger,
-      int64_t num_blocks,
-      int64_t block_size) {
-    using namespace host;
-    const auto& push = ref.get()->get_push_obj();
-    check_push_launch(num_blocks, block_size);
-    auto params = make_params(*ref.get(), output, local);
-    bind_push(params, push);
-    params.input = nullptr;
-    params.output = static_cast<uint8_t*>(output.data_ptr());
-    auto q_cols = SymbolicSize{"q_cols"};
-    auto k_cols = SymbolicSize{"k_cols"};
-    auto device = SymbolicDevice{};
-    device.set_options<kDLGPU>();
-    TensorMatcher({q_cols}).with_dtype<bf16_t>().with_device(device).verify(q_gamma);
-    TensorMatcher({k_cols}).with_dtype<bf16_t>().with_device(device).verify(k_gamma);
-    CHECK_HOST(row_width % 8 == 0 && q_col0 % 8 == 0 && k_col0 % 8 == 0) << "segments must be 16B aligned";
-    CHECK_HOST(q_cols.unwrap() % 8 == 0 && k_cols.unwrap() % 8 == 0) << "segments must be 16B aligned";
-    CHECK_HOST(q_col0 + q_cols.unwrap() <= row_width && k_col0 + k_cols.unwrap() <= row_width);
-    CHECK_HOST(q_col0 + q_cols.unwrap() <= k_col0 || k_col0 + k_cols.unwrap() <= q_col0) << "segments overlap";
-    const auto row_vecs = static_cast<uint32_t>(row_width / 8);
-    CHECK_HOST(params.local_vecs % row_vecs == 0) << "the shard is not whole rows";
-    const auto local_rows = params.local_vecs / row_vecs;
-    auto rows = SymbolicSize{"rows"};
-    TensorMatcher({rows, q_cols}).with_dtype<bf16_t>().with_device(device).verify(q_out);
-    TensorMatcher({rows, k_cols}).with_dtype<bf16_t>().with_device(device).verify(k_out);
-    CHECK_HOST(rows.unwrap() == int64_t(kWorldSize) * local_rows) << "normed outputs must hold every gathered row";
-    constexpr uint32_t kMaxVecsPerThread = 2;
-    CHECK_HOST(row_vecs <= kMaxVecsPerThread * block_size) << "row too wide for the CTA";
-    const glm53_attn_tp::SegNormParams norm{
-        .q_out = static_cast<uint8_t*>(q_out.data_ptr()),
-        .k_out = static_cast<uint8_t*>(k_out.data_ptr()),
-        .q_gamma = static_cast<const uint8_t*>(q_gamma.data_ptr()),
-        .k_gamma = static_cast<const uint8_t*>(k_gamma.data_ptr()),
-        .q_eps = static_cast<float>(q_eps),
-        .k_eps = static_cast<float>(k_eps),
-        .row_vecs = row_vecs,
-        .q_vec0 = static_cast<uint32_t>(q_col0 / 8),
-        .q_vecs = static_cast<uint32_t>(q_cols.unwrap() / 8),
-        .k_vec0 = static_cast<uint32_t>(k_col0 / 8),
-        .k_vecs = static_cast<uint32_t>(k_cols.unwrap() / 8),
-        .local_rows = local_rows,
-        .early_trigger = early_trigger,
-    };
-    const auto kernel = glm53_attn_tp::all_gather_pushed_seg_rmsnorm_kernel<kWorldSize, kUsePDL, kMaxVecsPerThread>;
     host::LaunchKernel(num_blocks, block_size, output.device()).enable_pdl(kUsePDL)(kernel, params, norm);
   }
 };
