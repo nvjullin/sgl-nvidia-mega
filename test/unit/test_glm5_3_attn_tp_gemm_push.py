@@ -14,8 +14,6 @@ with CuTe DSL, the CUDA driver bindings and SGLang's TGV GEMM and BF16 dispatch 
 - a launch hands the kernel the slot layout it was given.
 """
 
-import __future__
-
 import ast
 import contextlib
 import hashlib
@@ -163,17 +161,21 @@ def fake(monkeypatch):
     tgv._resolve_tactic = lambda tactic: _CONFIGS[tactic]
     tgv._to_cute_swap = _to_cute_swap
     monkeypatch.setitem(sys.modules, _TGV, tgv)
-    # SGLang's BF16 dispatch as initialize_bf16_gemm_config leaves it for the cutedsl
-    # backend on SM103 with FlashInfer autotune on; a test changes what it checks.
-    state.unquant = SimpleNamespace(
-        _BF16_LOW_M_AUTOTUNE_MAX_M=16,
-        _enable_bf16_splitk_gemm=True,
-        _mm_bf16=object(),
-        _use_cutedsl_bf16_gemm=lambda m, n, k: True,
-        _use_hopper_bf16_gemv=None,
-        _use_hopper_bf16_tiny_gemv=None,
-        use_bf16_splitk_gemm=lambda m, n, k: False,
-    )
+
+    # SGLang's BF16 GEMM route view: the low-M autotuned mm_bf16 up to 16 rows, TGV at
+    # _pick_tactic's tactic above; a test changes the kind per row count.
+    class Kind:
+        LOW_M_AUTOTUNE, TGV, CUBLAS = "low_m_autotune", "tgv", "cublas"
+
+    state.kinds = {}
+
+    def bf16_gemm_route(m, n, k, *, has_bias=False):
+        kind = state.kinds.get(m, Kind.LOW_M_AUTOTUNE if m <= 16 else Kind.TGV)
+        tactic = state.picks.get((m, n, k)) if kind is Kind.TGV else None
+        return SimpleNamespace(kind=kind, tgv_tactic=tactic)
+
+    state.unquant = SimpleNamespace(Bf16GemmKind=Kind, bf16_gemm_route=bf16_gemm_route)
+    state.kind = Kind
 
     class _Unquant(ModuleType):
         def __getattr__(self, name):
@@ -263,6 +265,17 @@ def test_qkv_a_tactics_are_legal_and_fit_with_the_phase_slot(fake):
             assert tactic.output_tile % 8 == 0
             m_lo = m_hi + 1
         assert m_lo == fake.qa.MAX_M + 1
+
+
+def _top_level_name(node):
+    if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+        return node.name
+    if isinstance(node, ast.Assign) and len(node.targets) == 1:
+        target = node.targets[0]
+        return target.id if isinstance(target, ast.Name) else None
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        return node.target.id
+    return None
 
 
 # The warp split-K helpers qa_push takes from sm103/ep/warp_splitk.py, whose code (ast.unparse
@@ -419,52 +432,31 @@ def test_qkv_a_launch_passes_the_slot_layout(fake):
     ],
 )
 def test_oproj_push_tactic_is_the_tgv_pick_when_its_staging_fits(fake, pick, served):
-    fake.picks[(24, 6144, 4096)] = pick
-    assert fake.oproj.push_tactic(24, 6144, 4096) == served
+    assert fake.oproj.push_tactic(pick) == served
 
 
 @pytest.mark.parametrize(
-    "m, n, k", [(0, 6144, 4096), (24, 6140, 4096), (24, 6144, 4092)]
+    "m, n, k, world",
+    [(0, 6144, 4096, 4), (24, 6140, 4096, 4), (24, 6144, 4092, 4), (20, 6144, 4096, 0)],
 )
-def test_oproj_push_tactic_refuses_shapes_before_picking(fake, m, n, k):
-    assert fake.oproj.push_tactic(m, n, k) is None
+def test_oproj_serves_refuses_shapes_before_the_route(fake, m, n, k, world):
+    fake.picks[(24, 6144, 4096)] = 21
+    assert fake.oproj.serves(m, n, k, world) is None
 
 
-@pytest.mark.parametrize(
-    "change, m, runs_tgv",
-    [
-        ({}, 20, True),
-        # the low-M autotuned mm_bf16 takes up to 16 rows under capture
-        ({}, 16, False),
-        ({"_mm_bf16": None}, 16, True),
-        ({"_mm_bf16": None}, 4, True),
-        # a tuned split-K table entry goes first
-        ({"use_bf16_splitk_gemm": lambda m, n, k: m == 20}, 20, False),
-        (
-            {
-                "use_bf16_splitk_gemm": lambda m, n, k: True,
-                "_enable_bf16_splitk_gemm": False,
-            },
-            20,
-            True,
-        ),
-        ({"_use_hopper_bf16_tiny_gemv": lambda m, n, k: False}, 20, False),
-        ({"_use_hopper_bf16_gemv": lambda m, n, k: False}, 20, False),
-        # TGV's own shape rule, or no cutedsl backend at all
-        ({"_use_cutedsl_bf16_gemm": lambda m, n, k: m != 20}, 20, False),
-        ({"_use_cutedsl_bf16_gemm": None}, 20, False),
-    ],
-)
-def test_oproj_stock_runs_tgv_follows_the_dispatch(fake, change, m, runs_tgv):
-    for name, value in change.items():
-        setattr(fake.unquant, name, value)
-    assert fake.oproj.stock_runs_tgv(m, 6144, 4096) is runs_tgv
+def test_oproj_stock_tgv_tactic_follows_sglangs_route(fake):
+    fake.picks.update({(20, 6144, 4096): 21, (16, 6144, 4096): 21})
+    assert fake.oproj.stock_tgv_tactic(20, 6144, 4096) == 21
+    # the low-M autotuned mm_bf16 takes up to 16 rows: no TGV there
+    assert fake.oproj.stock_tgv_tactic(16, 6144, 4096) is None
+    fake.kinds[20] = fake.kind.CUBLAS
+    assert fake.oproj.stock_tgv_tactic(20, 6144, 4096) is None
 
 
 def test_oproj_serves_even_rows_on_stock_tgv_with_a_tactic(fake):
     fake.picks.update({(m, 6144, 4096): 21 for m in range(1, 65)})
     fake.picks[(32, 6144, 4096)] = 24
-    fake.unquant._use_cutedsl_bf16_gemm = lambda m, n, k: m != 28
+    fake.kinds[28] = fake.kind.CUBLAS
     served = {m: fake.oproj.serves(m, 6144, 4096, 4) for m in range(0, 41)}
     assert {m: t for m, t in served.items() if t is not None} == {
         20: 21,
@@ -472,7 +464,6 @@ def test_oproj_serves_even_rows_on_stock_tgv_with_a_tactic(fake):
         36: 21,
         40: 21,
     }
-    assert fake.oproj.serves(20, 6144, 4096, 0) is None
 
 
 def test_oproj_build_compiles_once_per_tactic_for_served_rows(fake, monkeypatch):
@@ -540,135 +531,3 @@ def test_oproj_launch_passes_the_slot_layout(fake, monkeypatch):
     assert key == (None, 21, True, (2, 1, 1), 4)
     assert args[:3] == ("a", "b", "c")
     assert args[4:7] == (("i64", 4096), ("i64", 4 << 20), ("i32", 6))
-
-
-# ------------------------------------------- the GB300 production setup (SGLang's rules)
-
-# SGLang's TGV tactic pick and shape rule, and its BF16 split-K tables and low-M bound,
-# exactly as SGLang main 9e29fd260f defines them (ast.unparse digest under Python 3.12):
-# the production rows below are derived from these.
-_TGV_RULES = (
-    "kernels/ops/gemm/cutedsl_bf16_gemm.py",
-    (
-        "_TGV_CUTE_EXT_CTA_K",
-        "_TGV_CUTE_EXT_DEFAULT_TACTIC",
-        "_TGV_CUTE_EXT_TACTIC_CONFIGS",
-        "_resolve_tactic",
-        "_TGV_TACTIC_LADDER",
-        "_grid_ctas",
-        "_pick_tactic",
-        "_K3_TGV_WIN_SHAPES",
-        "_K3_FRONT_WARP_SPLITK",
-        "TGVMRanges",
-        "_MODEL_TGV_M_RANGES",
-        "_model_takes_tgv",
-        "_model_tgv_tactic",
-        "_MUSE_SPARK_TGV_M_RANGES",
-        "use_cutedsl_bf16_gemm",
-    ),
-    "6e0e700fd1ef2d64",
-)
-_DISPATCH_RULES = (
-    "srt/layers/quantization/unquant.py",
-    (
-        "_BF16_LOW_M_AUTOTUNE_MAX_M",
-        "_BF16_SPLITK_TUNED_TACTICS",
-        "_BF16_WARP_SPLITK_TUNED_TACTICS",
-        "_active_warp_splitk_tactics",
-        "use_bf16_splitk_gemm",
-    ),
-    "89399aa2f9cf5c57",
-)
-
-
-def _top_level_name(node):
-    if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
-        return node.name
-    if isinstance(node, ast.Assign) and len(node.targets) == 1:
-        target = node.targets[0]
-        return target.id if isinstance(target, ast.Name) else None
-    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-        return node.target.id
-    return None
-
-
-def _sglang_rules(rules, env):
-    """SGLang's own definitions of ``names``, run from its installed source (the
-    modules import CuTe DSL and SGLang's runtime, so they are not imported)."""
-    sglang = pytest.importorskip("sglang")
-    rel, names, digest = rules
-    path = Path(sglang.__file__).resolve().parent / rel
-    if not path.exists():
-        pytest.skip(f"SGLang has no {rel}")
-    nodes = {_top_level_name(n): n for n in ast.parse(path.read_text()).body}
-    missing = [name for name in names if name not in nodes]
-    if missing:
-        pytest.skip(f"SGLang's {rel} has no {missing}")
-    got = hashlib.sha256(
-        "".join(ast.unparse(nodes[name]) for name in names).encode()
-    ).hexdigest()[:16]
-    if got != digest:
-        pytest.skip(
-            f"SGLang's {rel} rules differ from those the production rows were derived "
-            f"on ({got} != {digest})"
-        )
-    module = ast.Module(body=[nodes[name] for name in names], type_ignores=[])
-    code = compile(
-        module,
-        str(path),
-        "exec",
-        flags=__future__.annotations.compiler_flag,
-        dont_inherit=True,
-    )
-    namespace = dict(env)
-    exec(code, namespace)
-    return namespace
-
-
-def test_oproj_serves_the_gb300_production_rows(fake, monkeypatch):
-    """GB300 (SM103, 152 SMs), --bf16-gemm-backend auto (cutedsl), FlashInfer autotune
-    on; o_proj [6144, 4096] at attention TP 4. SGLang runs TGV for 17-44 and 49-63 of
-    these rows (cuBLAS at 48 and 64; the low-M autotuner up to 16), at tactic 21 up to
-    32 rows and 23 above; both fit with the staging tile."""
-    import bisect
-    from typing import List, Optional, Tuple
-
-    arch = SimpleNamespace(
-        num_sms=152, is_sm=lambda major, minor: (major, minor) == (10, 3)
-    )
-    tgv = _sglang_rules(
-        _TGV_RULES,
-        {
-            "bisect": bisect,
-            "List": List,
-            "Optional": Optional,
-            "Tuple": Tuple,
-            "current_arch": lambda: arch,
-        },
-    )
-    dispatch = _sglang_rules(_DISPATCH_RULES, {})
-    monkeypatch.setattr(fake.oproj, "_pick_tactic", tgv["_pick_tactic"])
-    monkeypatch.setattr(fake.oproj, "_resolve_tactic", tgv["_resolve_tactic"])
-    monkeypatch.setattr(fake.oproj, "_TGV_CUTE_EXT_CTA_K", tgv["_TGV_CUTE_EXT_CTA_K"])
-    fake.unquant._BF16_LOW_M_AUTOTUNE_MAX_M = dispatch["_BF16_LOW_M_AUTOTUNE_MAX_M"]
-    fake.unquant.use_bf16_splitk_gemm = dispatch["use_bf16_splitk_gemm"]
-    fake.unquant._use_cutedsl_bf16_gemm = tgv["use_cutedsl_bf16_gemm"]
-    served = {
-        m: t
-        for m in range(1, 129)
-        if (t := fake.oproj.serves(m, 6144, 4096, 4)) is not None
-    }
-    assert served == {
-        20: 21,
-        24: 21,
-        28: 21,
-        32: 21,
-        36: 23,
-        40: 23,
-        44: 23,
-        52: 23,
-        56: 23,
-        60: 23,
-    }
-    assert tgv["_resolve_tactic"](21) == (64, 32, 11, True)
-    assert tgv["_resolve_tactic"](23) == (64, 64, 9, True)

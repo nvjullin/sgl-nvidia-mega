@@ -3,8 +3,9 @@
 """The NextN draft decode's top-1 from LM-head vocabulary shards under DP attention
 (glm5_3.dp.draft_top1, slot dp.draft_top1_vocab_shards): the reasons a server keeps
 the gathered logits, the fold the draft offers SGLang and what its finalize writes,
-which steps reduce their top-1, the build's eager key exchanges, and (on CUDA) the
-keys reducing to draft_topk1_postprocess's token on the gathered logits."""
+which steps reduce their top-1, the reduce SGLang's lm_head_vocab_reduce slot calls,
+the build's eager key exchanges, and (on CUDA) SGLang's keys with the draft's NaN score
+reducing to draft_topk1_postprocess's token on the gathered logits."""
 
 import sys
 from types import ModuleType, SimpleNamespace
@@ -56,17 +57,9 @@ def _reasons_env(monkeypatch, *, topk=1, rejection=False, async_assert=False):
     )
 
 
-def _nextn(lm_head=None, **lp):
-    processor = dict(
-        use_attn_tp_group=False,
-        do_tensor_parallel_all_gather_dp_attn=True,
-        final_logit_softcapping=None,
-        expected_aux_hidden_states=None,
-        vocab_size=16,
-    )
-    processor.update(lp)
+def _nextn(lm_head=None):
     return SimpleNamespace(
-        logits_processor=SimpleNamespace(**processor),
+        logits_processor=SimpleNamespace(vocab_size=16),
         lm_head=_Vocab() if lm_head is None else lm_head,
     )
 
@@ -82,14 +75,6 @@ def test_a_top1_greedy_draft_with_a_sharded_head_is_admitted(monkeypatch):
         (dict(topk=4), {}, "EAGLE top-k 4"),
         (dict(rejection=True), {}, "rejection sampling"),
         (dict(async_assert=True), {}, "SGLANG_ENABLE_ASYNC_ASSERT"),
-        ({}, dict(use_attn_tp_group=True), "the DP LM head"),
-        (
-            {},
-            dict(do_tensor_parallel_all_gather_dp_attn=False),
-            "no vocabulary-parallel",
-        ),
-        ({}, dict(final_logit_softcapping=30.0), "softcapping"),
-        ({}, dict(expected_aux_hidden_states=2), "aux hidden-state"),
         ({}, dict(lm_head=_Vocab(added=64)), "added vocabulary"),
         ({}, dict(lm_head=SimpleNamespace()), "LM head SimpleNamespace"),
     ],
@@ -107,22 +92,20 @@ def _fold_env(monkeypatch, log):
         draft_topk1_postprocess=lambda logits, pos, toks, col: (
             log.append(("postprocess", logits, col)) or ("p", "i")
         ),
-    )
-    from sgl_nvidia_mega.glm5_3.sm103.draft import top1_keys
-
-    monkeypatch.setattr(
-        top1_keys,
-        "token_finalize",
-        lambda tokens, pos, toks, col: (
+        draft_topk1_finalize_tokens=lambda tokens, pos, toks, col: (
             log.append(("tokens", tokens, col)) or ("tp", "ti")
         ),
     )
 
 
+def _top1(splits=1):
+    return draft_top1.DraftTop1("shard", splits=splits)
+
+
 def test_the_fold_writes_the_forwards_tokens_once(monkeypatch):
     log = []
     _fold_env(monkeypatch, log)
-    top1 = draft_top1.DraftTop1(start=0, valid=8, vocab_size=16, splits=1)
+    top1 = _top1()
     fold = top1.fold(batch_size=4, num_steps=5)
     assert isinstance(fold, draft_top1.Top1Fold) and fold.owner is top1
     fold.tokens = "t"
@@ -135,9 +118,7 @@ def test_the_fold_writes_the_forwards_tokens_once(monkeypatch):
 
 def test_the_fold_advances_the_mrope_positions_it_is_given(monkeypatch):
     _fold_env(monkeypatch, [])
-    fold = draft_top1.DraftTop1(start=0, valid=8, vocab_size=16, splits=1).fold(
-        batch_size=2, num_steps=3
-    )
+    fold = _top1().fold(batch_size=2, num_steps=3)
     mrope = torch.zeros(3, 2, dtype=torch.long)
     fold.finalize("logits", "pos", "draft", 1, mrope)
     assert mrope.eq(1).all()
@@ -153,8 +134,7 @@ class _Mode:
 
 
 def test_only_a_draft_decode_with_its_own_fold_reduces_its_top1():
-    top1 = draft_top1.DraftTop1(start=0, valid=8, vocab_size=16, splits=1)
-    other = draft_top1.DraftTop1(start=0, valid=8, vocab_size=16, splits=1)
+    top1, other = _top1(), _top1()
     fold = top1.fold(batch_size=4, num_steps=5)
 
     def fb(fold, decode=True):
@@ -169,56 +149,54 @@ def test_only_a_draft_decode_with_its_own_fold_reduces_its_top1():
     assert top1.owns(fb(fold, decode=False)) is None
 
 
-def _draft_with(monkeypatch, top1, log):
-    from sgl_nvidia_mega.glm5_3.dp import draft as dp_draft
-    from sgl_nvidia_mega.glm5_3.dp import executor
-
-    nextn = SimpleNamespace(
-        lm_head="head",
-        logits_processor=lambda ids, h, head, fb: log.append("gathered") or "stock",
-    )
-    built = dp_draft.DpDraft(nextn, (6,), executor.DpProviders(), top1)
-    monkeypatch.setattr(built, "_hidden", lambda *a: "h")
-    return built
-
-
-def test_the_draft_offers_the_fold_entry_only_with_the_reduction(monkeypatch):
-    top1 = draft_top1.DraftTop1(start=0, valid=8, vocab_size=16, splits=1)
-    assert _draft_with(monkeypatch, None, []).draft_step_fold is None
-    assert _draft_with(monkeypatch, top1, []).draft_step_fold == top1.fold
-    assert "vocabulary shards" in _draft_with(monkeypatch, top1, []).summary()
-
-
-def test_a_captured_draft_decode_reduces_and_the_stock_pass_gathers(monkeypatch):
+@pytest.mark.parametrize("sample", [False, True])
+def test_the_reduce_leaves_the_steps_tokens_on_its_fold(monkeypatch, sample):
+    """SGLang's lm_head_vocab_reduce: this rank's shard of every DP rank's rows to keys
+    (with the draft's NaN score), exchanged over TP, scattered to this DP rank's rows,
+    the sampled rows' tokens kept on the fold; it returns the shard."""
     log = []
-    top1 = draft_top1.DraftTop1(start=0, valid=8, vocab_size=16, splits=1)
-    monkeypatch.setattr(
-        top1,
-        "logits",
-        lambda lp, ids, h, head, fb, fold: (
-            log.append(("top1", h, head, fold)) or "top1"
+    tp_group = object()
+    _module(
+        monkeypatch,
+        "sglang.kernels.ops.speculative.topk1",
+        DRAFT_TOPK1_NAN_SCORE=SimpleNamespace(value=-1e30),
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.runtime_context",
+        get_parallel=lambda: SimpleNamespace(tp_group=tp_group),
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.speculative.sharded_verify",
+        shard_keys=lambda logits, shard, splits, nan_score: (
+            log.append(("keys", tuple(logits.shape), shard, splits, nan_score))
+            or "keys"
+        ),
+        reduce_sharded_token_keys=lambda keys, group, splits: (
+            log.append(("exchange", keys, group is tp_group, splits))
+            or torch.arange(12, dtype=torch.int64)
         ),
     )
-    built = _draft_with(monkeypatch, top1, log)
-    fold = top1.fold(batch_size=4, num_steps=5)
-    fb = SimpleNamespace(draft_step_fold=fold, forward_mode=_Mode(True))
-    step = SimpleNamespace(mode="draft_decode", rows=4, view=None)
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
-    assert built.forward(step, None, torch.zeros(4), "pos", fb) == "top1"
-    assert log == [("top1", "h", "head", fold)]
-    # the parity check's stock pass keeps the gathered logits (the fold then runs
-    # SGLang's postprocess on them)
-    log.clear()
-    from sgl_nvidia_mega.glm5_3.dp import draft_attention
 
-    monkeypatch.setattr(draft_attention, "stock_providers", lambda nextn: None)
-    assert built.run_stock(step, torch.zeros(4), "pos", fb) == "stock"
-    assert log == ["gathered"]
-    # a draft extend keeps the gathered logits
-    log.clear()
-    fb.forward_mode = _Mode(False)
-    assert built.forward(step, None, torch.zeros(4), "pos", fb) == "stock"
-    assert log == ["gathered"]
+    def scatter(tokens):
+        log.append(("scatter", tuple(tokens.shape)))
+        return tokens[4:8]  # this DP rank's rows
+
+    top1 = _top1(splits=2)
+    fold = top1.fold(batch_size=4, num_steps=3)
+    indices = torch.tensor([3, 1]) if sample else None
+    out = top1.reduce(
+        torch.zeros(12, 8), scatter=scatter, sample_indices=indices, fold=fold
+    )
+    assert out == "shard"
+    assert log == [
+        ("keys", (12, 8), "shard", 2, -1e30),
+        ("exchange", "keys", True, 2),
+        ("scatter", (12, 1)),
+    ]
+    want = [7, 5] if sample else [4, 5, 6, 7]
+    assert fold.tokens.tolist() == want and fold.tokens.is_contiguous()
 
 
 @pytest.mark.parametrize(
@@ -242,31 +220,28 @@ def test_the_build_exchanges_eagerly_at_each_bound_the_graphs_reach(
     )
     _module(
         monkeypatch,
+        "sglang.kernels.ops.speculative.topk1",
+        DRAFT_TOPK1_NAN_SCORE=SimpleNamespace(value=-1e30),
+        draft_topk1_finalize_tokens=lambda tokens, pos, toks, col: log.append(
+            ("finalize", col)
+        ),
+    )
+    _module(
+        monkeypatch,
         "sglang.srt.speculative.sharded_verify",
         _LL_MAX_ROWS=64,
+        VocabShard=lambda **kw: SimpleNamespace(**kw),
         key_splits=lambda width: log.append(("splits", width)) or 2,
+        shard_keys=lambda logits, shard, splits, nan_score: (
+            tuple(logits.shape),
+            logits.dtype,
+            shard,
+            splits,
+            nan_score,
+        ),
         reduce_sharded_token_keys=lambda keys, group, splits: log.append(
             ("exchange", keys, group is tp_group, splits)
         ),
-    )
-    from sgl_nvidia_mega.glm5_3.sm103.draft import top1_keys
-
-    monkeypatch.setattr(
-        top1_keys,
-        "shard_keys",
-        lambda logits, start, valid, vocab, splits: (
-            tuple(logits.shape),
-            logits.dtype,
-            start,
-            valid,
-            vocab,
-            splits,
-        ),
-    )
-    monkeypatch.setattr(
-        top1_keys,
-        "token_finalize",
-        lambda tokens, pos, toks, col: log.append(("finalize", col)),
     )
     monkeypatch.setattr(torch.cuda, "synchronize", lambda device=None: None)
     lm_head = _Vocab(width=8, start=8, valid=7)
@@ -289,12 +264,13 @@ def test_the_build_exchanges_eagerly_at_each_bound_the_graphs_reach(
     )
     # the probe is a hidden-state row, whatever the LM head's weight storage
     assert probes == [(torch.bfloat16, torch.Size([1, 6]))]
-    assert (top1.start, top1.valid, top1.vocab_size, top1.splits) == (8, 7, 15, 2)
+    shard = top1.shard
+    assert (shard.start, shard.valid, shard.vocab_size, top1.splits) == (8, 7, 15, 2)
     assert log[0] == ("splits", 8)
     exchanges = [e for e in log if e[0] == "exchange"]
     assert [e[1][0][0] for e in exchanges] == want
     assert all(
-        e[1][1:] == (torch.float32, 8, 7, 15, 2) and e[2] and e[3] == 2
+        e[1][1:] == (torch.float32, shard, 2, -1e30) and e[2] and e[3] == 2
         for e in exchanges
     )
     assert [e for e in log if e[0] == "finalize"] == [("finalize", 1), ("finalize", 2)]
@@ -311,7 +287,10 @@ def _reference_token(full: torch.Tensor) -> torch.Tensor:
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("splits", [1, 4])
 def test_the_shard_keys_reduce_to_the_gathered_draft_argmax(splits):
-    from sgl_nvidia_mega.glm5_3.sm103.draft import top1_keys
+    """SGLang's shard keys with the draft's NaN score, maxed over the shards, name
+    draft_topk1_postprocess's token on the gathered logits (the reduce's numerics)."""
+    from sglang.kernels.ops.speculative.topk1 import DRAFT_TOPK1_NAN_SCORE
+    from sglang.srt.speculative.sharded_verify import VocabShard, shard_keys
 
     tp, local, vocab = 4, 4096, 4 * 4096 - 100  # the last shard padded
     torch.manual_seed(0)
@@ -328,25 +307,15 @@ def test_the_shard_keys_reduce_to_the_gathered_draft_argmax(splits):
     full[5, vocab:] = 100.0  # padding never wins
     keys = []
     for r in range(tp):
-        shard = full[:, r * local : (r + 1) * local].contiguous()
-        valid = min(local, vocab - r * local)
-        keys.append(top1_keys.shard_keys(shard, r * local, valid, vocab, splits))
+        logits = full[:, r * local : (r + 1) * local].contiguous()
+        shard = VocabShard(
+            start=r * local, valid=min(local, vocab - r * local), vocab_size=vocab
+        )
+        keys.append(
+            shard_keys(logits, shard, splits, nan_score=DRAFT_TOPK1_NAN_SCORE.value)
+        )
     best = torch.stack([k.view(k.shape[0], -1) for k in keys], 0).amax(dim=(0, 2))
     tokens = 0xFFFFFFFF - (best & 0xFFFFFFFF)
     want = _reference_token(full[:, :vocab].float())
     assert torch.equal(tokens, want), (tokens, want)
     assert tokens[:5].tolist() == [want[0].item(), 7, 0, local - 1, 0]
-
-
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-def test_the_token_finalize_writes_what_the_postprocess_writes():
-    from sgl_nvidia_mega.glm5_3.sm103.draft import top1_keys
-
-    tokens = torch.tensor([5, 0, 123456], dtype=torch.int64, device="cuda")
-    positions = torch.tensor([10, 20, 30], dtype=torch.int64, device="cuda")
-    draft = torch.full((3, 4), -7, dtype=torch.int64, device="cuda")
-    p, i = top1_keys.token_finalize(tokens, positions, draft, 2)
-    assert p.shape == (3, 1) and p.dtype == torch.float32 and p.eq(1.0).all()
-    assert i.view(-1).tolist() == tokens.tolist() and i.shape == (3, 1)
-    assert draft[:, 2].tolist() == tokens.tolist() and draft[:, [0, 1, 3]].eq(-7).all()
-    assert positions.tolist() == [11, 21, 31]

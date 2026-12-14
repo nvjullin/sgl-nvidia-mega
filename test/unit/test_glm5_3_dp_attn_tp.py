@@ -1,12 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """The attention-TP push collectives of the DP-attention step (glm5_3/dp/attn_tp.py, sm103/attn_tp/sp_push.py),
-on CPU with SGLang's workspace, norm and GEMM dispatch faked and every kernel launch recorded.
+on CPU with SGLang's workspace, SP collectives, norm and GEMM dispatch faked and every kernel launch recorded.
 
 - construction requests the group's workspace (owner, 1 MiB slot, 1 semaphore) and refuses a world outside
   2-16 or a group without a workspace;
-- build refuses CUDA-graph capture before compiling, compiles once per world size, finalizes the workspace and
-  takes the o_proj owner table; a collective before build, or on a row count build was not given, raises;
+- build refuses CUDA-graph capture before compiling, compiles once per world size, finalizes the workspace,
+  takes the o_proj owner table, registers the group's communicator with SGLang's SP collectives and compiles
+  their bounded-wait module; a collective before build, or on a row count build was not given, raises;
+- the plain reduce-scatter and all-gathers run SGLang's SP collectives with the wait bound, and decline when
+  another communicator already holds the world size there;
 - each collective declines (before any launch) exactly where the push kernels cannot take the call;
 - the launch shapes are the measured tuning: multicast all-gather grid, fused RS + norm clusters, segment-norm
   receive;
@@ -26,7 +29,7 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from sgl_nvidia_mega.glm5_3.dp import attn_tp
+from sgl_nvidia_mega.glm5_3.dp import WAIT_TIMEOUT_NS, attn_tp
 from sgl_nvidia_mega.glm5_3.sm103.attn_tp import sp_push
 
 BF16 = torch.bfloat16
@@ -102,10 +105,11 @@ class _RMSNorm(torch.nn.Module):
 
 @pytest.fixture
 def sg(monkeypatch):
-    """SGLang faked; sp_push's launchers record into sg.log."""
+    """SGLang faked; sp_push's launchers and SGLang's SP collectives record into sg.log."""
     state = SimpleNamespace(
         log=[],
         requests=[],
+        comms={},
         lease_none=False,
         multicast=True,
         rank=1,
@@ -157,6 +161,43 @@ def sg(monkeypatch):
 
     for name in sp_push.WRAPPERS:
         monkeypatch.setattr(sp_push, name, recorder(name))
+
+    def try_register_comm(provider, *, world_size):
+        # SGLang's CommRegistry: one provider per world size
+        prev = state.comms.get(world_size)
+        if prev is not None and prev is not provider:
+            return False
+        state.comms[world_size] = provider
+        return True
+
+    def sp_op(name):
+        def launch(world, input, output, *, tuning, wait_timeout_ns=0):
+            comm = state.comms[world]()
+            state.log.append(
+                (
+                    name,
+                    world,
+                    comm,
+                    (input, output),
+                    {"tuning": tuning, "wait_timeout_ns": wait_timeout_ns},
+                )
+            )
+            return output
+
+        return launch
+
+    _module(
+        monkeypatch,
+        "sglang.kernels.ops.communication.sp_collective",
+        Tuning=sp_push.Tuning,
+        try_register_comm=try_register_comm,
+        precompile=lambda world, *, wait_timeout_ns=0: state.log.append(
+            ("build", ("sp_collective", world, wait_timeout_ns))
+        ),
+        reduce_scatter_res=sp_op("reduce_scatter_res"),
+        all_gather=sp_op("all_gather"),
+        all_gather_push=sp_op("all_gather_push"),
+    )
     monkeypatch.setattr(
         sp_push, "build", lambda world: state.log.append(("build", world))
     )
@@ -234,6 +275,8 @@ def test_build_compiles_finalizes_and_takes_the_owner_table(sg):
     push = _push(sg)
     summary = push.build([28, 16])
     assert ("build", WORLD) in sg.log
+    assert ("build", ("sp_collective", WORLD, WAIT_TIMEOUT_NS)) in sg.log
+    assert sg.comms[WORLD]() is sg.lease.comm
     assert sg.lease.finalized > 0
     assert push._comm is sg.lease.comm
     # this rank's (1) phase-0 slot in each owner's workspace
@@ -242,11 +285,27 @@ def test_build_compiles_finalizes_and_takes_the_owner_table(sg):
     assert push._slot_stride == SLOT
     assert push._epoch_ptr == sg.lease._control.epoch.data_ptr()
     assert "group rows [16, 28]" in summary
-    # again: more rows, nothing re-finalized
+    # again: more rows, nothing re-finalized or re-registered
     finalized = sg.lease.finalized
+    sg.log.clear()
     push.build([64])
     assert sg.lease.finalized == finalized
     assert push._rows == {16, 28, 64}
+    assert sg.log == [("build", WORLD)]
+
+
+def test_plain_collectives_decline_when_sglang_holds_another_communicator(sg):
+    other = lambda: None  # noqa: E731
+    sg.comms[WORLD] = other
+    push = _built(sg)
+    assert sg.comms[WORLD] is other
+    assert not push.reduce_scatter(bf16(7, 6144), bf16(28, 6144))
+    assert not push.all_gather(bf16(28, 6144), bf16(7, 6144))
+    assert _launches(sg) == []
+    # the package's own push kernels still run on the group's communicator
+    assert push.all_gather_pushed(bf16(28, 2784))
+    ((name, _, comm, *_),) = _launches(sg)
+    assert name == "all_gather_pushed" and comm is sg.lease.comm
 
 
 def test_build_refuses_capture_before_compiling(sg):
@@ -350,15 +409,12 @@ def test_every_launcher_passes_its_kernels_arguments(monkeypatch):
     t = sp_push.Tuning(3, 256)
     comm = object()
     full, local, gamma = bf16(8, 64), bf16(2, 64), bf16(64)
-    sp_push.reduce_scatter(4, comm, full, local, tuning=t)
     sp_push.reduce_scatter_add_rmsnorm(
         4, comm, full, local, local, gamma, 1e-5, tuning=t, cluster_size=3
     )
     sp_push.reduce_scatter_add_rmsnorm_pushed(
         4, comm, local, local, gamma, 1e-5, tuning=t
     )
-    sp_push.all_gather(4, comm, local, full, tuning=t)
-    sp_push.all_gather_push(4, comm, local, full, tuning=t)
     sp_push.all_gather_pushed(4, comm, full, tuning=t)
     sp_push.all_gather_pushed_seg_rmsnorm(
         4,
@@ -404,9 +460,9 @@ def test_reduce_scatter_declines_what_the_slot_cannot_take(sg):
     out, inp = bf16(7, 6144), bf16(28, 6144)
     assert push.reduce_scatter(out, inp)
     ((name, world, comm, args, kw),) = _launches(sg)
-    assert (name, world, comm) == ("reduce_scatter", WORLD, sg.lease.comm)
+    assert (name, world, comm) == ("reduce_scatter_res", WORLD, sg.lease.comm)
     assert args[0] is inp and args[1] is out
-    assert kw["tuning"] == (16, 512)
+    assert kw == {"tuning": (16, 512), "wait_timeout_ns": WAIT_TIMEOUT_NS}
 
 
 @pytest.mark.parametrize(
@@ -428,13 +484,20 @@ def test_all_gather_runs_multicast_or_unicast(sg):
     out, inp = bf16(28, 6144), bf16(7, 6144)
     assert push.all_gather(out, inp)
     ((name, *_, kw),) = _launches(sg)
-    assert name == "all_gather" and kw["tuning"] == (148, 256)
+    assert name == "all_gather" and kw == {
+        "tuning": (148, 256),
+        "wait_timeout_ns": WAIT_TIMEOUT_NS,
+    }
     sg.log.clear()
     sg.multicast = False
+    sg.comms.clear()  # one push per process in serving; a fresh process here
     push = _built(sg)
     assert push.all_gather(out, inp)
     ((name, *_, kw),) = _launches(sg)
-    assert name == "all_gather_push" and kw["tuning"] == (16, 256)
+    assert name == "all_gather_push" and kw == {
+        "tuning": (16, 256),
+        "wait_timeout_ns": WAIT_TIMEOUT_NS,
+    }
     assert not push.all_gather(out, torch.zeros(7, 6144))
 
 

@@ -1,8 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""The qkv_a projection gathered after the GEMM (glm5_3.dp.qkv_a) and the attention
-steps that take it (dp.attention.KernelSteps): the weight relayout, the push / gather
-routing and the split of the gathered projection."""
+"""The qkv_a projection gathered after the GEMM (glm5_3.dp.qkv_a), on CPU with SGLang
+faked:
+
+- ``mla_qkv_latent`` declines a layer whose input is on all rows; on a slice it pushes
+  (where the push serves the rows), or runs the GEMM and the gather (the push
+  collectives', else SGLang's), and returns the latent columns of the gathered rows;
+- ``mla_qk_norms`` returns the norms the push receive wrote for that layer only;
+- ``indexer_key_gate`` returns the gathered [key | gate] columns for that layer's
+  indexer only;
+- the relayout merges each indexed layer's [fused_qkv_a | indexer wk_weights_proj];
+- the early norm compiles SGLang's early-trigger fused add + RMSNorm at build and
+  chooses the listed layers' input norms.
+"""
 
 import sys
 from types import ModuleType, SimpleNamespace
@@ -10,10 +20,10 @@ from types import ModuleType, SimpleNamespace
 import pytest
 import torch
 
-from sgl_nvidia_mega.glm5_3.attention.step import StepContext
-from sgl_nvidia_mega.glm5_3.dp import attention, qkv_a
+from sgl_nvidia_mega.glm5_3.dp import qkv_a
 
 T = 2  # attention TP size
+LATENT = 4  # q_lora + kv_lora + rope of the fake layer
 
 
 def _module(monkeypatch, name, **attrs):
@@ -25,19 +35,19 @@ def _module(monkeypatch, name, **attrs):
 
 @pytest.fixture
 def sg(monkeypatch):
-    log = []
+    state = SimpleNamespace(log=[], on_slices=True)
     _module(
         monkeypatch,
         "sglang.srt.layers.quantization.unquant",
         bf16_gemm_dispatch=lambda x, w, b: (
-            log.append(("gemm", x.shape[0])) or x @ w.t()
+            state.log.append(("gemm", x.shape[0])) or x @ w.t()
         ),
     )
     _module(
         monkeypatch,
         "sglang.srt.layers.dp_attention",
         attn_tp_all_gather_into_tensor=lambda out, y: (
-            log.append("nccl_ag") or out.copy_(torch.cat([y] * T))
+            state.log.append("nccl_ag") or out.copy_(torch.cat([y] * T))
         ),
     )
     _module(
@@ -45,54 +55,122 @@ def sg(monkeypatch):
         "sglang.srt.runtime_context",
         get_parallel=lambda: SimpleNamespace(attn_tp_size=T),
     )
-    return log
+    _module(
+        monkeypatch,
+        "sglang.srt.layers.layer_boundary",
+        get_attn_tp_context=lambda: SimpleNamespace(
+            attn_input_on_slices=state.on_slices
+        ),
+    )
+    return state
 
 
-def _step(on_slices):
-    return StepContext(
-        forward_batch=None,
-        positions=None,
-        zero_allocator=None,
-        input_on_slices=on_slices,
+class _Push:
+    """dp.attn_tp.AttnTpPush's qkv_a push: serves ``rows`` group rows, returns
+    ``pushed``."""
+
+    world_size = T
+
+    def __init__(self, log, pushed, rows=(4,)):
+        self.log = log
+        self.pushed = pushed
+        self.rows = rows
+
+    def serves(self, rows):
+        return rows in self.rows
+
+    def projection_all_gather_pushed(self, x, weight, norms):
+        self.log.append(("push", norms))
+        return self.pushed
+
+
+INDEXER = object()
+
+
+def _gather(weight, **kw):
+    return qkv_a.QkvAGather(
+        {7: weight},
+        {7: kw.pop("norms", None)},
+        latent_widths={7: LATENT},
+        indexers={id(INDEXER): 7},
+        **kw,
     )
 
 
-def test_the_projection_pushes_gathers_or_projects_its_rows(sg):
-    w = torch.ones(5, 3)
-    attn = SimpleNamespace(layer_id=7)
-    plain = qkv_a.QkvAGather({7: w}, {7: None})
-    # the stack's first layer: its own rows
-    out = plain.project(attn, torch.ones(4, 3), _step(False))
-    assert out.shape == (4, 5) and sg == [("gemm", 4)]
-    sg.clear()
-    # a slice: the GEMM on the slice, then SGLang's gather
-    out = plain.project(attn, torch.ones(2, 3), _step(True))
-    assert out.shape == (4, 5) and sg == [("gemm", 2), "nccl_ag"]
+ATTN = SimpleNamespace(layer_id=7)
 
-    class Push:
-        def __init__(self, pushed):
-            self.pushed = pushed
 
-        def projection_all_gather_pushed(self, x, weight, norms):
-            sg.append(("push", norms))
-            return self.pushed
+def test_a_layer_on_all_rows_runs_sglangs_projection(sg):
+    sg.on_slices = False
+    g = _gather(torch.ones(6, 3))
+    assert g.latent(ATTN, torch.ones(4, 3), None) is None
+    assert g.key_gate(INDEXER, None) is None and sg.log == []
+    # a layer the build did not merge
+    sg.on_slices = True
+    assert g.latent(SimpleNamespace(layer_id=8), torch.ones(2, 3), None) is None
 
-        def all_gather(self, out, y):
-            sg.append("push_ag")
-            out.copy_(torch.cat([y] * T))
-            return True
 
-    sg.clear()
-    got = SimpleNamespace(gathered="g", normed=("q", "k"))
-    step = _step(True)
-    pushed = qkv_a.QkvAGather({7: w}, {7: "norms"}, Push(got))
-    assert pushed.project(attn, torch.ones(2, 3), step) == "g"
-    assert step.pre_normed == ("q", "k") and sg == [("push", "norms")]
-    # a declined push: the GEMM and the push all-gather
-    sg.clear()
-    declined = qkv_a.QkvAGather({7: w}, {7: None}, Push(None))
-    out = declined.project(attn, torch.ones(2, 3), _step(True))
-    assert out.shape == (4, 5) and sg == [("push", None), ("gemm", 2), "push_ag"]
+def test_a_slice_runs_the_gemm_and_sglangs_gather(sg):
+    w = torch.arange(18, dtype=torch.float32).view(6, 3)
+    g = _gather(w)
+    x = torch.ones(2, 3)
+    latent = g.latent(ATTN, x, None)
+    assert sg.log == [("gemm", 2), "nccl_ag"]
+    full = torch.cat([x @ w.t()] * T)
+    assert torch.equal(latent, full[:, :LATENT])
+    # the indexer of this layer reads the rest; another indexer reads nothing
+    assert torch.equal(g.key_gate(INDEXER, None), full[:, LATENT:])
+    assert g.key_gate(object(), None) is None
+    # no norms were written
+    assert g.qk_norms(ATTN, latent[:, :2], latent[:, 2:]) is None
+
+
+def test_the_push_collectives_gather_before_sglang(sg):
+    calls = []
+
+    def gather(out, y):
+        calls.append(tuple(out.shape))
+        out.copy_(torch.cat([y] * T))
+        return out
+
+    g = _gather(torch.ones(6, 3), gather=gather)
+    g.latent(ATTN, torch.ones(2, 3), None)
+    assert calls == [(4, 6)] and sg.log == [("gemm", 2)]
+    # declined: SGLang's
+    g = _gather(torch.ones(6, 3), gather=lambda out, y: None)
+    g.latent(ATTN, torch.ones(2, 3), None)
+    assert sg.log == [("gemm", 2), ("gemm", 2), "nccl_ag"]
+
+
+def test_a_pushed_projection_takes_its_norms(sg):
+    gathered = torch.arange(24, dtype=torch.float32).view(4, 6)
+    normed = (torch.zeros(4, 2), torch.zeros(4, 1))
+    pushed = SimpleNamespace(gathered=gathered, normed=normed)
+    g = _gather(torch.ones(6, 3), norms="norms", push=_Push(sg.log, pushed))
+    latent = g.latent(ATTN, torch.ones(2, 3), None)
+    assert sg.log == [("push", "norms")]
+    assert torch.equal(latent, gathered[:, :LATENT])
+    assert g.qk_norms(ATTN, latent[:, :2], latent[:, 2:3]) is normed
+    # another layer's call, or rows that do not match, take SGLang's norms
+    assert g.qk_norms(SimpleNamespace(layer_id=9), latent, latent) is None
+    assert g.qk_norms(ATTN, latent[:3], latent[:3]) is None
+    assert torch.equal(g.key_gate(INDEXER, None), gathered[:, LATENT:])
+
+
+@pytest.mark.parametrize("rows, pushed", [((8,), "unused"), ((4,), None)])
+def test_a_push_that_does_not_take_the_call_falls_back(sg, rows, pushed):
+    g = _gather(torch.ones(6, 3), push=_Push(sg.log, pushed, rows=rows))
+    latent = g.latent(ATTN, torch.ones(2, 3), None)
+    assert latent.shape == (4, LATENT)
+    # rows the push was not built for: it is not asked
+    asked = [("push", None)] if pushed is None else []
+    assert sg.log == [*asked, ("gemm", 2), "nccl_ag"]
+
+
+def test_a_skip_topk_layer_has_no_key_gate(sg):
+    g = _gather(torch.ones(LATENT, 3))
+    g.latent(ATTN, torch.ones(2, 3), None)
+    assert g.key_gate(INDEXER, None) is None
 
 
 def test_the_relayout_merges_the_indexed_layers_weights(monkeypatch):
@@ -146,34 +224,31 @@ def test_the_relayout_merges_the_indexed_layers_weights(monkeypatch):
     ]
 
 
-def test_the_steps_split_the_gathered_projection_and_take_the_pushed_norms():
-    class Qkv:
-        layers = frozenset({3})
-
-        def project(self, attn, x, step):
-            step.pre_normed = ("qn", "kn")
-            return torch.arange(2 * 9, dtype=torch.float32).view(2, 9)
-
-    attn = SimpleNamespace(
-        layer_id=3, q_lora_rank=2, kv_lora_rank=3, qk_rope_head_dim=1
+def test_the_early_norm_compiles_and_chooses_the_listed_layers(monkeypatch):
+    compiled = []
+    mode = SimpleNamespace(FUSED_ADD="fused_add")
+    _module(
+        monkeypatch,
+        "sglang.kernels.ops.layernorm.norm",
+        RMSNormMode=mode,
+        precompile_rmsnorm=lambda *a, **kw: compiled.append((a, kw)),
     )
-    steps = attention.KernelSteps(qkv=Qkv())
-    step = _step(True)
-    latent = steps.qkv_a(attn, None, step)
-    assert latent.shape == (2, 6) and step.index_kw.shape == (2, 3)
-    assert step.pre_normed == ("qn", "kn")
-    # a layer without the merged projection cannot take a slice input
-    other = SimpleNamespace(layer_id=4)
-    with pytest.raises(RuntimeError, match="no gathered projection"):
-        steps.qkv_a(other, None, _step(True))
-    # the prologue takes the pushed norms instead of the q_a / kv_a norms
-    calls = []
-    attn.q_b_proj_forward = lambda q: calls.append(("q_b", q)) or "qb"
-    attn._split_q_nope_pe = lambda q, latent_cache: (
-        calls.append(("split", q, tuple(latent_cache.shape))) or ("qn_", "qp", "kp")
+    norms = [object() for _ in range(3)]
+    model = SimpleNamespace(
+        model=SimpleNamespace(
+            start_layer=0,
+            end_layer=3,
+            layers=[
+                SimpleNamespace(
+                    input_layernorm=norms[i], self_attn=SimpleNamespace(layer_id=i)
+                )
+                for i in range(3)
+            ],
+        )
     )
-    k_nope = torch.zeros(2, 3)
-    step.pre_normed = ("q_normed", k_nope)
-    out = steps.prologue(attn, latent, step)
-    assert out.q_lora == "q_normed" and out.k_nope.shape == (2, 1, 3)
-    assert calls == [("q_b", "q_normed"), ("split", "qb", (2, 4))]
+    early = qkv_a.build_early_norm(model, frozenset({1, 2}), 6144)
+    # positional, as SGLang's fused_add_rmsnorm calls it
+    assert compiled == [((6144, torch.bfloat16, "fused_add", False, True), {})]
+    assert len(early) == 2
+    assert [early(n) for n in norms] == [False, True, True]
+    assert not early(object())

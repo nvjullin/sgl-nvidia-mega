@@ -28,8 +28,10 @@ Changes:
   owner ranks; there is no local output store.
 
 Numerics: bitwise identical to the stock path it replaces, SGLang's BF16 GEMM on TGV
-at ``_pick_tactic``'s tactic followed by the reduce-scatter. It serves only rows where
-SGLang's dispatch runs TGV (``stock_runs_tgv``), so the receive sums the values the
+at the TGV GEMM's own tactic followed by the reduce-scatter
+(``test_glm5_3_oproj_push_bitwise.py`` checks the pushed rows against SGLang's TGV GEMM
+on an SM100-family GPU). It serves only rows where SGLang's dispatch runs TGV
+(``stock_tgv_tactic``: SGLang's ``bf16_gemm_route``), so the receive sums the values the
 stock GEMM would have produced.
 
 ``build`` compiles the kernel for the row counts it serves (``serves``);
@@ -55,7 +57,6 @@ from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import (
     _TGV_CUTE_EXT_CTA_K,
     TgvGemmCuteExtKernel,
     _make_compile_repr_tensors,
-    _pick_tactic,
     _resolve_tactic,
     _tcgen05_fence,
     _to_cute_swap,
@@ -78,7 +79,6 @@ SGLANG_READS = {
         "_make_compile_repr_tensors",
         "_to_cute_swap",
         "_resolve_tactic",
-        "_pick_tactic",
         "__init__(acc_dtype)",
         "__init__(cta_m)",
         "__init__(cta_n)",
@@ -105,59 +105,12 @@ SGLANG_READS = {
         "mma_warp",
     ),
     "srt/layers/quantization/unquant.py": (
-        "_BF16_LOW_M_AUTOTUNE_MAX_M",
-        "_enable_bf16_splitk_gemm",
-        "_mm_bf16",
-        "_use_cutedsl_bf16_gemm",
-        "_use_hopper_bf16_gemv",
-        "_use_hopper_bf16_tiny_gemv",
-        "use_bf16_splitk_gemm",
+        "bf16_gemm_route",
+        "Bf16GemmKind",
+        "TGV",
+        "kind",
+        "tgv_tactic",
     ),
-}
-
-# The SGLang function bodies this module copies or reproduces, by the digest of their
-# code (test/unit/test_contract.py pins them)
-SGLANG_MIRRORS = {
-    # The TGV GEMM the push reproduces bit for bit: the launch, kernel body, B-DMA and
-    # epilogue warps it copies, the A-DMA and MMA warps it inherits, and the stock call
-    # chain (no bias, PDL on, _pick_tactic's tactic, the compile-time stand-ins).
-    "kernels/ops/gemm/cutedsl_bf16_gemm.py:TgvGemmCuteExtKernel.__init__": (
-        "019e3af106e918ca"
-    ),
-    "kernels/ops/gemm/cutedsl_bf16_gemm.py:TgvGemmCuteExtKernel.__call__": (
-        "860fd69d16e7e988"
-    ),
-    "kernels/ops/gemm/cutedsl_bf16_gemm.py:TgvGemmCuteExtKernel.kernel": (
-        "7f34ee81e7324ef5"
-    ),
-    "kernels/ops/gemm/cutedsl_bf16_gemm.py:TgvGemmCuteExtKernel.dma_a_warp": (
-        "1b81ca489a92b341"
-    ),
-    "kernels/ops/gemm/cutedsl_bf16_gemm.py:TgvGemmCuteExtKernel.dma_b_warp": (
-        "152d86177dc07a05"
-    ),
-    "kernels/ops/gemm/cutedsl_bf16_gemm.py:TgvGemmCuteExtKernel.mma_warp": (
-        "01400beb854f2b4c"
-    ),
-    "kernels/ops/gemm/cutedsl_bf16_gemm.py:TgvGemmCuteExtKernel.epilog_warp": (
-        "ada202e7b4836ffc"
-    ),
-    "kernels/ops/gemm/cutedsl_bf16_gemm.py:_bmm_no_bias": "715d82f994cd20fc",
-    "kernels/ops/gemm/cutedsl_bf16_gemm.py:_get_compiled_cute_ext_kernel": (
-        "d90d331601bb81b2"
-    ),
-    "kernels/ops/gemm/cutedsl_bf16_gemm.py:_run_tgv": "8ed66371ac35430d",
-    "kernels/ops/gemm/cutedsl_bf16_gemm.py:_tgv_bf16_gemm_run": "1eda27eed13bad76",
-    "kernels/ops/gemm/cutedsl_bf16_gemm.py:cutedsl_bf16_gemm": "2f9b73c90c735899",
-    # The dispatch stock_runs_tgv reproduces: on CUDA with the cutedsl backend, apply
-    # runs _bf16_gemm_dispatch_impl, whose branches stock_runs_tgv follows in order
-    # (the first one, the low-M autotuner, takes bias-free calls up to
-    # _BF16_LOW_M_AUTOTUNE_MAX_M rows under capture).
-    "srt/layers/quantization/unquant.py:UnquantizedLinearMethod.apply": (
-        "84e3646775f24579"
-    ),
-    "srt/layers/quantization/unquant.py:_bf16_gemm_dispatch_impl": "7f678770cd557687",
-    "srt/layers/quantization/unquant.py:_bf16_low_m_autotune": "a9ac9d38b2056c34",
 }
 
 _EPILOG_THREADS = 128
@@ -570,12 +523,10 @@ def _fits_smem(cta_m: int, cta_n: int, stages: int, use_2cta: bool) -> bool:
     return need <= cutlass_utils.get_smem_capacity_in_bytes("sm_100")
 
 
-def push_tactic(m: int, n: int, k: int) -> Optional[int]:
-    """The TGV tactic SGLang's TGV GEMM picks for (m, n, k) (``_pick_tactic``) when
-    this kernel can run it, else None."""
-    if m <= 0 or n % 8 or k % 8:
-        return None
-    tactic = _pick_tactic(m, n, k)
+def push_tactic(tactic: int) -> Optional[int]:
+    """``tactic`` (a tactic id of SGLang's TGV GEMM) when this kernel can run it, else
+    None: whole 8-row packs per CTA tile and the BF16 staging tile beside the stages in
+    shared memory."""
     cta_m, cta_n, stages, use_2cta = _resolve_tactic(tactic)
     return (
         tactic
@@ -584,43 +535,25 @@ def push_tactic(m: int, n: int, k: int) -> Optional[int]:
     )
 
 
-def stock_runs_tgv(m: int, n: int, k: int) -> bool:
-    """Whether SGLang's BF16 GEMM runs a bias-free, contiguous BF16 [m, k] x [n, k]^T on
-    TGV inside CUDA graphs: ``_bf16_gemm_dispatch_impl``'s branches in order, read from
-    the dispatch configuration ``initialize_bf16_gemm_config`` fixed before the model
-    loaded, never from an autotune pick. With the low-M autotuned ``mm_bf16`` on, it
-    takes every such call of at most ``_BF16_LOW_M_AUTOTUNE_MAX_M`` rows under capture,
-    so those rows answer False whatever it picks."""
-    from sglang.srt.layers.quantization.unquant import (
-        _BF16_LOW_M_AUTOTUNE_MAX_M,
-        _enable_bf16_splitk_gemm,
-        _mm_bf16,
-        _use_cutedsl_bf16_gemm,
-        _use_hopper_bf16_gemv,
-        _use_hopper_bf16_tiny_gemv,
-        use_bf16_splitk_gemm,
-    )
+def stock_tgv_tactic(m: int, n: int, k: int) -> Optional[int]:
+    """The TGV tactic SGLang's BF16 GEMM runs a bias-free, contiguous BF16 [m, k] x
+    [n, k]^T on inside CUDA graphs (its ``bf16_gemm_route``), or None when it runs
+    another kernel."""
+    from sglang.srt.layers.quantization.unquant import Bf16GemmKind, bf16_gemm_route
 
-    return (
-        (_mm_bf16 is None or m > _BF16_LOW_M_AUTOTUNE_MAX_M)
-        and not (_enable_bf16_splitk_gemm and use_bf16_splitk_gemm(m, n, k))
-        and _use_hopper_bf16_tiny_gemv is None
-        and _use_hopper_bf16_gemv is None
-        and _use_cutedsl_bf16_gemm is not None
-        and _use_cutedsl_bf16_gemm(m, n, k)
-    )
+    route = bf16_gemm_route(m, n, k)
+    return route.tgv_tactic if route.kind is Bf16GemmKind.TGV else None
 
 
 def serves(m: int, n: int, k: int, world_size: int) -> Optional[int]:
     """The TGV tactic the push runs for the group's m rows of an [n, k] weight over
     ``world_size`` attention-TP ranks, or None: m splits evenly over the ranks, SGLang's
-    GEMM runs TGV there (``stock_runs_tgv``) and this kernel can run its tactic
+    GEMM runs TGV there (``stock_tgv_tactic``) and this kernel can run its tactic
     (``push_tactic``). Depends on host facts every rank shares."""
-    if world_size < 1 or m <= 0 or m % world_size:
+    if world_size < 1 or m <= 0 or m % world_size or n % 8 or k % 8:
         return None
-    if not stock_runs_tgv(m, n, k):
-        return None
-    return push_tactic(m, n, k)
+    tactic = stock_tgv_tactic(m, n, k)
+    return None if tactic is None else push_tactic(tactic)
 
 
 @cute.experimental.jit
@@ -803,5 +736,5 @@ __all__ = [
     "gemm_reduce_scatter_push",
     "push_tactic",
     "serves",
-    "stock_runs_tgv",
+    "stock_tgv_tactic",
 ]

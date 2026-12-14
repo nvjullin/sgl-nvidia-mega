@@ -2,30 +2,41 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """The qkv_a projection of a DP-attention verify step at attention TP > 1, gathered
 after the GEMM (slot ``dp.attn_tp_qkv_a_gather``) and pushed from its epilogue (slot
-``dp.attn_tp_qkv_a_push``).
+``dp.attn_tp_qkv_a_push``), and the input norm that lets the push GEMM launch at its
+start (slot ``dp.attn_tp_input_norm_early``).
 
 SGLang gathers each layer's 6144-wide attention input over the attention-TP group, then
 projects all of the group's rows ([q_lora | kv_lora + rope], and the indexer's
-[key | head gate] in a second GEMM). With the gather slot, a layer whose input is on
-this rank's slice of the rows projects only its slice with one merged weight
-``[fused_qkv_a | indexer wk_weights_proj]`` (2784 rows; 2624 on a skip-top-k layer, which
-has no indexer) and gathers the 2784-wide projection instead. The merged weight is
-SGLang's own parameters moved into one storage at build (``relayout_weights``); the
-modules keep views of it. The stack's first layer (its input on all rows) projects its
-rows with the merged weight and gathers nothing. With the push slot, the GEMM (warp
-split-K) stores its rows into every rank's all-gather slot from its epilogue and the
-receive also writes the q_a / kv_a RMSNorms (``dp.attn_tp``).
+[key | head gate] in a second GEMM). With the gather slot the target's verify table sets
+``attn_input_on_slices``: a layer whose entry would gather its input leaves it on this
+rank's slice of the rows, and ``QkvAGather`` projects the slice with one merged weight
+``[fused_qkv_a | indexer wk_weights_proj]`` (2784 rows; 2624 on a skip-top-k layer,
+which has no indexer) and gathers the 2784-wide projection instead
+(``mla_qkv_latent``). The indexer then reads its gathered [key | head gate] columns
+(``indexer_key_gate``). The merged weight is SGLang's own parameters moved into one
+storage at build (``MegakernelBinding.relayout_weights``); the modules keep views of
+it, so a layer whose input is on all rows (the stack's first) runs SGLang's own
+projection on the same values. With the push slot, the GEMM (warp split-K) stores its
+rows into every rank's all-gather slot from its epilogue, and the receive also writes
+the q_a / kv_a RMSNorms (``mla_qk_norms``; ``dp.attn_tp``). With the early-norm slot,
+those layers' input add + RMSNorm let the push GEMM launch when the norm starts
+(``rmsnorm_pdl_trigger_at_start``); the GEMM loads its weights before its PDL wait.
 
-Numerics: changes the arithmetic on purpose. The merged GEMM's tactic depends on its
-row count and width, so the projection may round differently from SGLang's two GEMMs on
-all rows; the push GEMM is bit for bit its warp split-K tactic, and the receive's norms
-are within 1 bf16 ulp of SGLang's RMSNorm.
+A slice layer's projection cannot decline (SGLang raises where its own code would read
+the slice): where the push does not take a call (a row count it was not built for, a
+shape its tactic table lacks), the slice runs SGLang's BF16 GEMM dispatch on the merged
+weight and the attention-TP all-gather (the push collectives' or SGLang's).
+
+Numerics: changes the arithmetic on purpose. The merged GEMM's tactic depends on its row
+count and width, so the projection may round differently from SGLang's two GEMMs on all
+rows; the push GEMM is bit for bit its warp split-K tactic, and the receive's norms are
+within 1 bf16 ulp of SGLang's RMSNorm. The early trigger moves only the PDL trigger.
 """
 
 from __future__ import annotations
 
 import logging
-from typing import Dict, Optional
+from typing import Dict, NamedTuple, Optional, Tuple
 
 import torch
 
@@ -33,13 +44,21 @@ logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": ("WeightRelayout", "params", "row_pad"),
+    "kernels/plugin_kernels/nvidia/spec.py": ("WeightRelayout", "params"),
     "srt/kernel_plugins/nvidia/binding.py": ("relayout_weights",),
     "srt/layers/quantization/unquant.py": (
         "bf16_gemm_dispatch",
         "UnquantizedLinearMethod",
     ),
     "srt/layers/dp_attention.py": ("attn_tp_all_gather_into_tensor",),
+    "srt/layers/layer_boundary/__init__.py": ("get_attn_tp_context",),
+    "srt/layers/layer_boundary/adapters/attention.py": ("attn_input_on_slices",),
+    "kernels/ops/layernorm/norm.py": (
+        "precompile_rmsnorm",
+        "precompile_rmsnorm(pdl_trigger_at_start)",
+        "RMSNormMode",
+        "FUSED_ADD",
+    ),
     "srt/runtime_context.py": (
         "get_parallel",
         '"attn_tp_size"',
@@ -67,6 +86,7 @@ SGLANG_READS = {
         "start_layer",
         "end_layer",
         "self_attn",
+        "input_layernorm",
         "fused_qkv_a_proj_with_mqa",
         "indexer",
         "skip_topk",
@@ -86,6 +106,7 @@ SGLANG_READS = {
 
 GATHER_SLOT = "dp.attn_tp_qkv_a_gather"
 PUSH_SLOT = "dp.attn_tp_qkv_a_push"
+EARLY_NORM_SLOT = "dp.attn_tp_input_norm_early"
 
 
 def setup_reasons(parallel, config) -> list[str]:
@@ -150,50 +171,125 @@ def layer_reasons(model) -> list[str]:
     return why
 
 
-class QkvAGather:
-    """The merged qkv_a weights of the target's layers (by layer id) and how a layer's
-    projection is gathered (see the module docstring)."""
+class _Projected(NamedTuple):
+    """The current layer's gathered projection [rows, latent (+ key + gate)] and the
+    q_a / kv_a norms its receive wrote, or None."""
 
-    def __init__(self, weights: Dict[int, torch.Tensor], norms: Dict, collectives=None):
+    layer_id: int
+    gathered: torch.Tensor
+    normed: Optional[Tuple[torch.Tensor, torch.Tensor]]
+
+
+class QkvAGather:
+    """The merged qkv_a weights of the target's layers (by layer id) and the slots that
+    project a layer's slice and gather it (see the module docstring). ``gather``:
+    the attention-TP all-gather ``gather(out, x) -> out or None`` (None: SGLang's);
+    ``push``: ``dp.attn_tp.AttnTpPush`` with its qkv_a push built, or None."""
+
+    def __init__(
+        self,
+        weights: Dict[int, torch.Tensor],
+        norms: Dict,
+        *,
+        latent_widths: Dict[int, int],
+        indexers: Dict[int, int],
+        gather=None,
+        push=None,
+    ) -> None:
         self.weights = weights
         # layer id -> (q_a, kv_a) SegmentNorms for the pushed receive, or None
         self.norms = norms
-        # dp.attn_tp.AttnTpPush, or None (SGLang's all-gather); with its qkv_a push
-        # built (dp.attn_tp_qkv_a_push) the GEMM pushes its rows
-        self.collectives = collectives
+        # layer id -> q_lora + kv_lora + rope (the latent's columns of the projection)
+        self.latent_widths = latent_widths
+        # id(indexer module) -> its attention's layer id
+        self.indexers = indexers
+        self.gather = gather
+        self.push = push
         self.layers = frozenset(weights)
+        self._current: Optional[_Projected] = None
 
-    def project(self, attn, x: torch.Tensor, step) -> torch.Tensor:
-        """``prepare_qkv_latent`` with the merged weight: [R, q_lora + kv_lora + rope
-        (+ index key + gate)] for the group's R rows; ``step.input_on_slices``: ``x``
-        is this rank's slice (gathered after the GEMM). Sets ``step.pre_normed`` when
-        the pushed receive wrote the q_a / kv_a norms."""
-        from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+    # MegakernelSlots.mla_qkv_latent
+    def latent(self, module, hidden_states, forward_batch) -> Optional[torch.Tensor]:
+        """The latent [rows, q_lora + kv_lora + rope] of every row of the attention for
+        a layer whose input is on this rank's slice; None (SGLang's projection) for a
+        layer whose input is on all rows."""
+        from sglang.srt.layers.layer_boundary import get_attn_tp_context
 
-        weight = self.weights[attn.layer_id]
-        if not step.input_on_slices:
-            # the stack's first layer: its own rows, nothing to gather
-            return bf16_gemm_dispatch(x, weight, None)
-        if self.collectives is not None:
-            pushed = self.collectives.projection_all_gather_pushed(
-                x, weight, norms=self.norms.get(attn.layer_id)
+        self._current = None
+        layer_id = module.layer_id
+        if (
+            layer_id not in self.layers
+            or not get_attn_tp_context().attn_input_on_slices
+        ):
+            return None
+        x = hidden_states
+        weight = self.weights[layer_id]
+        pushed = None
+        if self.push is not None and self.push.serves(
+            x.shape[0] * self.push.world_size
+        ):
+            pushed = self.push.projection_all_gather_pushed(
+                x, weight, norms=self.norms.get(layer_id)
             )
-            if pushed is not None:
-                step.pre_normed = pushed.normed
-                return pushed.gathered
-        y = bf16_gemm_dispatch(x, weight, None)
-        return self._gather(y)
+        if pushed is not None:
+            gathered, normed = pushed.gathered, pushed.normed
+        else:
+            from sglang.srt.layers.quantization.unquant import bf16_gemm_dispatch
+
+            gathered, normed = self._gather(bf16_gemm_dispatch(x, weight, None)), None
+        self._current = _Projected(layer_id, gathered, normed)
+        return gathered[:, : self.latent_widths[layer_id]]
+
+    # MegakernelSlots.mla_qk_norms
+    def qk_norms(
+        self, module, q, k_nope
+    ) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+        """The q_a / kv_a norms of this layer's latent when the push receive wrote
+        them, else None (SGLang's norms)."""
+        cur = self._current
+        if cur is None or cur.layer_id != module.layer_id or cur.normed is None:
+            return None
+        if cur.normed[0].shape[0] != q.shape[0]:
+            return None
+        return cur.normed
+
+    # MegakernelSlots.indexer_key_gate
+    def key_gate(self, indexer, x) -> Optional[torch.Tensor]:
+        """The gathered [key | head gate] columns of this layer's projection, or None
+        (SGLang's GEMM) for a layer whose latent this object did not project."""
+        cur = self._current
+        layer_id = self.indexers.get(id(indexer))
+        if cur is None or layer_id is None or cur.layer_id != layer_id:
+            return None
+        width = self.latent_widths[layer_id]
+        if cur.gathered.shape[1] <= width:
+            return None
+        return cur.gathered[:, width:]
 
     def _gather(self, y: torch.Tensor) -> torch.Tensor:
-        """``attn_tp_gather(y, owned=True)``: the slice's projection gathered over the
-        group into a buffer of its own."""
+        """The slice's projection gathered over the attention-TP group into a buffer of
+        its own."""
         from sglang.srt.layers.dp_attention import attn_tp_all_gather_into_tensor
         from sglang.srt.runtime_context import get_parallel
 
         out = y.new_empty((y.shape[0] * get_parallel().attn_tp_size, y.shape[-1]))
-        if self.collectives is None or not self.collectives.all_gather(out, y):
+        if self.gather is None or self.gather(out, y) is None:
             attn_tp_all_gather_into_tensor(out, y)
         return out
+
+
+class EarlyNorm:
+    """``MegakernelSlots.rmsnorm_pdl_trigger_at_start``: the input add + RMSNorms of the
+    qkv_a push layers let the next kernel (the push GEMM) launch at their start."""
+
+    def __init__(self, norms) -> None:
+        self._ids = frozenset(id(norm) for norm in norms)
+
+    def __len__(self) -> int:
+        return len(self._ids)
+
+    def __call__(self, norm) -> bool:
+        return id(norm) in self._ids
 
 
 def relayout(model, binding) -> Dict[int, torch.Tensor]:
@@ -226,20 +322,25 @@ def relayout(model, binding) -> Dict[int, torch.Tensor]:
     return weights
 
 
-def build(model, binding, *, collectives=None, push_rows=None) -> QkvAGather:
+def build(model, binding, *, gather=None, push=None, push_rows=None) -> QkvAGather:
     """The merged projection of the target's layers (``relayout``); with ``push_rows``
     (this rank's rows per call) also the qkv_a push GEMM compiled for every merged
-    width (``collectives`` must carry the push)."""
+    width (``push`` must carry it)."""
     from sgl_nvidia_mega.glm5_3.dp.attn_tp import qkv_a_segment_norms
 
     weights = relayout(model, binding)
     mm = model.model
-    norms = {}
+    norms, latent_widths, indexers = {}, {}, {}
     for i in range(mm.start_layer, mm.end_layer):
         attn = mm.layers[i].self_attn
         norms[attn.layer_id] = qkv_a_segment_norms(
             attn.q_a_layernorm, attn.kv_a_layernorm, attn.q_lora_rank
         )
+        latent_widths[attn.layer_id] = (
+            attn.q_lora_rank + attn.kv_lora_rank + attn.qk_rope_head_dim
+        )
+        if not attn.skip_topk:
+            indexers[id(attn.indexer)] = attn.layer_id
     if push_rows:
         from sgl_nvidia_mega.glm5_3.sm103.attn_tp import qa_push
 
@@ -248,7 +349,30 @@ def build(model, binding, *, collectives=None, push_rows=None) -> QkvAGather:
             widths.setdefault(tuple(w.shape), w)
         for w in widths.values():
             qa_push.build(w, push_rows)
-    return QkvAGather(weights, norms, collectives)
+    return QkvAGather(
+        weights,
+        norms,
+        latent_widths=latent_widths,
+        indexers=indexers,
+        gather=gather,
+        push=push if push_rows else None,
+    )
+
+
+def build_early_norm(model, layers, hidden_size: int) -> EarlyNorm:
+    """The early trigger for ``layers``' input norms, with SGLang's early-trigger fused
+    add + RMSNorm compiled now (both schedules), not inside a step."""
+    from sglang.kernels.ops.layernorm.norm import RMSNormMode, precompile_rmsnorm
+
+    # positional, as fused_add_rmsnorm calls it (the cache keys on the arguments):
+    # (dim, dtype, mode, cast_x_before_out_mul, pdl_trigger_at_start)
+    precompile_rmsnorm(hidden_size, torch.bfloat16, RMSNormMode.FUSED_ADD, False, True)
+    mm = model.model
+    return EarlyNorm(
+        mm.layers[i].input_layernorm
+        for i in range(mm.start_layer, mm.end_layer)
+        if mm.layers[i].self_attn.layer_id in layers
+    )
 
 
 def push_gemm(device: torch.device):
