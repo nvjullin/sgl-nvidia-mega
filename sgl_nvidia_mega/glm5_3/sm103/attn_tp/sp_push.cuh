@@ -2,23 +2,21 @@
 // SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 // Portions Copyright 2023-2024 SGLang Team (Apache-2.0)
 // Adapted from SGLang (Apache-2.0, SGLang Team): python/sglang/kernels/jit/csrc/kimi_k3/comm/sp_collective.cuh
-// (reduce_scatter_res_kernel, all_gather_kernel, all_gather_push_kernel, SPCollectiveKernel).
+// (reduce_scatter_res_kernel, all_gather_kernel, SPCollectiveKernel).
 //
-// Attention-TP collectives of the GLM-5.3 DP-attention step (BF16), one kernel and one round each, over the
-// attention-TP group's Lamport push plane: SGLang's shared symmetric workspace, whose every rank holds
-// [phase][src][slot_bytes] slots, plus a rank-local EpochCounter phase word (sgl_kernel/distributed/communicator.cuh).
+// Attention-TP collectives of the GLM-5.3 DP-attention step (BF16) that extend SGLang's SP collectives, one kernel
+// and one round each, over the attention-TP group's Lamport push plane: SGLang's shared symmetric workspace, whose
+// every rank holds [phase][src][slot_bytes] slots, plus a rank-local EpochCounter phase word
+// (sgl_kernel/distributed/communicator.cuh). The plain reduce-scatter and all-gathers are SGLang's own
+// (sp_collective.cuh) on the same plane.
 //
-//   reduce_scatter: [world * rows, width] partial sums -> this rank's [rows, width]. Every input vector is written
-//     once, to the rank that owns its row shard; the owner polls the world producer slots and sums them in fp32 in
-//     rank order.
-//   reduce_scatter_add_rmsnorm(_pushed): the same reduce-scatter, then the residual add and RMSNorm of each row in
+//   reduce_scatter_add_rmsnorm(_pushed): [world * rows, width] partial sums -> this rank's [rows, width] as SGLang's
+//     reduce_scatter_res computes it (every input vector written once, to the rank that owns its row shard; the
+//     owner sums the world producer slots in fp32 in rank order), then the residual add and RMSNorm of each row in
 //     the same launch: one CTA per row, or a 3-CTA cluster per 6144-wide row. _pushed: a fused GEMM epilogue already
 //     stored the partial rows in their owners' slots; only the receive runs.
-//   all_gather / all_gather_push: [rows, width] -> [world * rows, width] in rank order. Every rank stores its shard
-//     into its slot on every rank (one multicast store, or unicast stores without multicast), then polls the world
-//     slots.
-//   all_gather_pushed(_seg_rmsnorm): the receive half of all_gather for shards a fused GEMM epilogue stored;
-//     _seg_rmsnorm also writes the RMSNorms of two column segments of each gathered row.
+//   all_gather_pushed(_seg_rmsnorm): the receive half of SGLang's multicast all_gather for shards a fused GEMM
+//     epilogue stored; _seg_rmsnorm also writes the RMSNorms of two column segments of each gathered row.
 //
 // Every kernel reads the phase after its PDL wait, commits it once per grid on its way out and restores the empty
 // marker in every slot it read, so it stays protocol-compatible with every other kernel on the plane (SGLang's
@@ -87,59 +85,6 @@ SGL_DEVICE Vec empty_vec() {
   return vec;
 }
 
-/// reduce_scatter_res_kernel without a residual: rs = bf16(sum over ranks in rank order of fp32(partial)).
-template <uint32_t kWorldSize, bool kUsePDL>
-__global__ void reduce_scatter_kernel(const __grid_constant__ Params params) {
-  using vec_t = device::AlignedVector<bf16x2_t, 4>;  // 16 B
-
-  device::PDLWaitPrimary<kUsePDL>();
-
-  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const uint32_t num_threads = gridDim.x * blockDim.x;
-  const uint32_t phase = params.counter->load();
-  const auto phase_offset = phase * kWorldSize * params.stride_bytes;
-  const auto producer_offset = phase_offset + params.rank * params.stride_bytes;
-
-  // Each vector goes only to the rank that owns its row shard.
-  for (uint32_t vid = tid; vid < kWorldSize * params.local_vecs; vid += num_threads) {
-    const uint32_t dst_rank = vid / params.local_vecs;
-    const uint32_t local_vid = vid - dst_rank * params.local_vecs;
-    vec_t vec;
-    device::ptx::ld_global_16B(vec, params.input, vid);
-    Lamport::clear_pos_zero(vec.data());
-    device::ptx::st_relaxed_16B(vec, params.push_workspaces[dst_rank] + producer_offset, local_vid);
-  }
-
-  device::PDLTriggerSecondary<kUsePDL>();
-
-  // Poll this rank's shard from all producer slots and reduce locally.
-  const auto poll_base = params.push_workspaces[params.rank] + phase_offset;
-  const auto zero = empty_vec<vec_t>();
-  for (uint32_t vid = tid; vid < params.local_vecs; vid += num_threads) {
-    vec_t vec[kWorldSize];
-    WaitClock clock;
-    do {
-      bool empty = false;
-#pragma unroll
-      for (uint32_t rank = 0; rank < kWorldSize; ++rank) {
-        device::ptx::ld_relaxed_16B(vec[rank], poll_base + rank * params.stride_bytes, vid);
-        empty |= Lamport::has_pos_zero(vec[rank].data());
-      }
-      if (!empty) break;
-      clock.tick();
-    } while (true);
-    const auto out = device::reduce_vec(vec);
-    device::ptx::st_global_16B(out, params.output, vid);
-#pragma unroll
-    for (uint32_t rank = 0; rank < kWorldSize; ++rank) {
-      device::ptx::st_global_16B(zero, poll_base + rank * params.stride_bytes, vid);
-    }
-  }
-
-  __syncthreads();
-  if (threadIdx.x == 0) params.counter->commit();
-}
-
 /// RMSNorm operands of the reduce_scatter_add_rmsnorm kernels: `residual` holds this rank's shard rows (read, then
 /// overwritten with the new residual); `gamma` holds one row of `row_vecs` 16 B vectors.
 struct NormParams {
@@ -149,7 +94,8 @@ struct NormParams {
   uint32_t row_vecs;
 };
 
-/// reduce_scatter_kernel, then the residual add and RMSNorm of each `row_vecs`-vector row in the same launch. One CTA
+/// SGLang's reduce_scatter_res_kernel without a residual (rs = bf16 of the fp32 sum over ranks in rank order),
+/// then the residual add and RMSNorm of each `row_vecs`-vector row in the same launch. One CTA
 /// per row (rows strided over the grid); a row's vectors are spread over the CTA's threads, at most kMaxVecsPerThread
 /// each. With rs the plain reduce-scatter's bf16 value and x = rs + residual in fp32, it writes bf16(x) to the
 /// residual and bf16(x * rsqrt(mean(x^2) + eps) * gamma) to the output, as an RS followed by a fused add + RMSNorm
@@ -376,13 +322,12 @@ __global__ __launch_bounds__(kRowVecs / kClusterSize)
   if (cluster_rank == 0 && threadIdx.x == 0) params.counter->commit(blockIdx.x / kClusterSize, num_clusters);
 }
 
-/// One multicast store per vector places this rank's shard in slot (phase, rank) on every rank; then every slot of
-/// the phase is polled and copied into rank-concatenated row order. kPushed: the producer (a fused GEMM epilogue)
-/// already stored its shard into slot (phase, rank) of every rank through the multicast alias, zero words rewritten
-/// as clear_pos_zero does; only poll / copy / clear / commit remain. The producer reads the phase after its PDL wait
-/// and never commits.
-template <uint32_t kWorldSize, bool kUsePDL, bool kPushed>
-__global__ void all_gather_kernel(const __grid_constant__ Params params) {
+/// The receive half of SGLang's multicast all_gather_kernel: the producer (a fused GEMM epilogue) already stored its
+/// shard into slot (phase, rank) of every rank through the multicast alias, zero words rewritten as clear_pos_zero
+/// does; every slot of the phase is polled, copied into rank-concatenated row order and cleared, and the phase
+/// committed. The producer reads the phase after its PDL wait and never commits.
+template <uint32_t kWorldSize, bool kUsePDL>
+__global__ void all_gather_pushed_kernel(const __grid_constant__ Params params) {
   using vec_t = device::AlignedVector<bf16x2_t, 4>;  // 16 B
 
   device::PDLWaitPrimary<kUsePDL>();
@@ -391,15 +336,6 @@ __global__ void all_gather_kernel(const __grid_constant__ Params params) {
   const uint32_t num_threads = gridDim.x * blockDim.x;
   const uint32_t phase = params.counter->load();
   const auto phase_offset = phase * kWorldSize * params.stride_bytes;
-  const auto producer_offset = phase_offset + params.rank * params.stride_bytes;
-
-  // One multicast store places this rank's shard in the same slot on peers.
-  for (uint32_t vid = tid; !kPushed && vid < params.local_vecs; vid += num_threads) {
-    vec_t vec;
-    device::ptx::ld_global_16B(vec, params.input, vid);
-    Lamport::clear_pos_zero(vec.data());
-    device::ptx::st_multimem_16B(vec, params.push_ws_mc + producer_offset, vid);
-  }
 
   device::PDLTriggerSecondary<kUsePDL>();
 
@@ -442,7 +378,7 @@ struct SegNormParams {
   bool early_trigger;
 };
 
-/// all_gather_kernel's kPushed receive fused with two RMSNorms per gathered row: `params.output` gets every rank's
+/// all_gather_pushed_kernel's receive fused with two RMSNorms per gathered row: `params.output` gets every rank's
 /// rows in rank order, `q_out` / `k_out` get bf16(x * rsqrt(mean(x^2) + eps) * gamma) over their column segment, as
 /// the receive followed by two RMSNorms would (the sum-of-squares order differs). One CTA per gathered row, rows
 /// strided over the grid; a row's vectors spread over the CTA, at most kMaxVecsPerThread each.
@@ -542,51 +478,6 @@ __global__ void all_gather_pushed_seg_rmsnorm_kernel(
   if (threadIdx.x == 0) params.counter->commit();
 }
 
-/// Unicast twin of all_gather_kernel for planes without multicast: every 16 B of the shard goes to each peer.
-template <uint32_t kWorldSize, bool kUsePDL>
-__global__ void all_gather_push_kernel(const __grid_constant__ Params params) {
-  using vec_t = device::AlignedVector<bf16x2_t, 4>;  // 16 B
-
-  device::PDLWaitPrimary<kUsePDL>();
-
-  const uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
-  const uint32_t num_threads = gridDim.x * blockDim.x;
-  const uint32_t phase = params.counter->load();
-  const auto phase_offset = phase * kWorldSize * params.stride_bytes;
-  const auto producer_offset = phase_offset + params.rank * params.stride_bytes;
-
-  for (uint32_t vid = tid; vid < kWorldSize * params.local_vecs; vid += num_threads) {
-    const uint32_t dst_rank = vid / params.local_vecs;
-    const uint32_t local_vid = vid - dst_rank * params.local_vecs;
-    vec_t vec;
-    device::ptx::ld_global_16B(vec, params.input, local_vid);
-    Lamport::clear_pos_zero(vec.data());
-    device::ptx::st_relaxed_16B(vec, params.push_workspaces[dst_rank] + producer_offset, local_vid);
-  }
-
-  device::PDLTriggerSecondary<kUsePDL>();
-
-  const auto poll_base = params.push_workspaces[params.rank] + phase_offset;
-  const auto zero = empty_vec<vec_t>();
-  for (uint32_t vid = tid; vid < kWorldSize * params.local_vecs; vid += num_threads) {
-    const uint32_t src_rank = vid / params.local_vecs;
-    const uint32_t local_vid = vid - src_rank * params.local_vecs;
-    const auto src = poll_base + src_rank * params.stride_bytes;
-    vec_t vec;
-    WaitClock clock;
-    do {
-      device::ptx::ld_relaxed_16B(vec, src, local_vid);
-      if (!Lamport::has_pos_zero(vec.data())) break;
-      clock.tick();
-    } while (true);
-    device::ptx::st_global_16B(vec, params.output, vid);
-    device::ptx::st_global_16B(zero, src, local_vid);
-  }
-
-  __syncthreads();
-  if (threadIdx.x == 0) params.counter->commit();
-}
-
 }  // namespace glm53_attn_tp
 
 /// Host launchers of the kernels above for kWorldSize ranks (one JIT module per world size). Every launcher takes
@@ -640,19 +531,6 @@ struct Glm53AttnTpPushKernel {
     // The RS reduction keeps one 16B vector per producer in registers.
     // 1024-thread CTAs exceed the GB300 launch resource limit.
     CHECK_HOST(block_size >= 32 && block_size <= 512 && block_size % 32 == 0);
-  }
-
-  /// `input` [world * shard] partial sums -> `output` [shard], this rank's rows.
-  static void
-  reduce_scatter(CommunicatorRef ref, TensorView input, TensorView output, int64_t num_blocks, int64_t block_size) {
-    const auto& push = ref.get()->get_push_obj();
-    check_push_launch(num_blocks, block_size);
-    auto params = make_params(*ref.get(), input, output);
-    bind_push(params, push);
-    params.input = static_cast<const uint8_t*>(input.data_ptr());
-    params.output = static_cast<uint8_t*>(output.data_ptr());
-    host::LaunchKernel(num_blocks, block_size, input.device())
-        .enable_pdl(kUsePDL)(glm53_attn_tp::reduce_scatter_kernel<kWorldSize, kUsePDL>, params);
   }
 
   /// Rows of up to kMaxNormVecsPerThread * block_size 16 B vectors (8192 bf16 at 256 threads).
@@ -750,35 +628,8 @@ struct Glm53AttnTpPushKernel {
     host::LaunchKernel(num_blocks, block_size, output.device()).enable_pdl(kUsePDL)(kernel, params, norm);
   }
 
-  /// Multicast all-gather of `input` [shard] into `output` [world * shard].
-  static void
-  all_gather(CommunicatorRef ref, TensorView input, TensorView output, int64_t num_blocks, int64_t block_size) {
-    const auto& push = ref.get()->get_push_obj();
-    check_push_launch(num_blocks, block_size);
-    auto params = make_params(*ref.get(), output, input);
-    bind_push(params, push);
-    CHECK_HOST(params.push_ws_mc != nullptr) << "all-gather requires a multicast-capable push plane";
-    params.input = static_cast<const uint8_t*>(input.data_ptr());
-    params.output = static_cast<uint8_t*>(output.data_ptr());
-    host::LaunchKernel(num_blocks, block_size, input.device())
-        .enable_pdl(kUsePDL)(glm53_attn_tp::all_gather_kernel<kWorldSize, kUsePDL, false>, params);
-  }
-
-  /// Unicast all-gather (push planes without multicast).
-  static void
-  all_gather_push(CommunicatorRef ref, TensorView input, TensorView output, int64_t num_blocks, int64_t block_size) {
-    const auto& push = ref.get()->get_push_obj();
-    check_push_launch(num_blocks, block_size);
-    auto params = make_params(*ref.get(), output, input);
-    bind_push(params, push);
-    params.input = static_cast<const uint8_t*>(input.data_ptr());
-    params.output = static_cast<uint8_t*>(output.data_ptr());
-    host::LaunchKernel(num_blocks, block_size, input.device())
-        .enable_pdl(kUsePDL)(glm53_attn_tp::all_gather_push_kernel<kWorldSize, kUsePDL>, params);
-  }
-
-  /// Receive half of all_gather for shards a fused producer pushed (all_gather_kernel's kPushed); `local` only
-  /// sizes this rank's shard and is not read.
+  /// Receive half of SGLang's multicast all_gather for shards a fused producer pushed (all_gather_pushed_kernel);
+  /// `local` only sizes this rank's shard and is not read.
   static void
   all_gather_pushed(CommunicatorRef ref, TensorView local, TensorView output, int64_t num_blocks, int64_t block_size) {
     const auto& push = ref.get()->get_push_obj();
@@ -789,7 +640,7 @@ struct Glm53AttnTpPushKernel {
     params.input = nullptr;
     params.output = static_cast<uint8_t*>(output.data_ptr());
     host::LaunchKernel(num_blocks, block_size, output.device())
-        .enable_pdl(kUsePDL)(glm53_attn_tp::all_gather_kernel<kWorldSize, kUsePDL, true>, params);
+        .enable_pdl(kUsePDL)(glm53_attn_tp::all_gather_pushed_kernel<kWorldSize, kUsePDL>, params);
   }
 
   /// all_gather_pushed fused with two RMSNorms per gathered row: `q_out` [rows, q_cols] normalizes columns

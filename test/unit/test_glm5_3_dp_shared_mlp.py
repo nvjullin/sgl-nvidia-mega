@@ -1,16 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """The DP-attention shared expert with its gate_up GEMM and SiLU-mul in one launch
-(glm5_3/dp/shared_mlp.py), on CPU with SGLang, FlashInfer and the kernel launcher faked:
+(glm5_3/dp/shared_mlp.py, SGLang's mlp_gate_up_act slot), on CPU with SGLang's BF16 GEMM
+route, FlashInfer and the kernel launcher faked:
 
-- each setup the fused launch cannot reproduce is refused, by name and layer;
-- the tactic lookup replays SGLang's low-M take and FlashInfer's pick: it names the
-  warp split-K tactic exactly when SGLang's GEMM would run that kernel;
-- a call runs the fused launch, then down_proj, when the lookup names warp split-K and
-  the widened tactic was compiled; else gate_up, the activation and down_proj;
+- each shared expert the fused launch cannot serve is refused, by name and layer;
+- the tactic follows SGLang's route: the tuned table's warp split-K tactic, or on the
+  low-M route FlashInfer's pick (replayed as bf16_gemm_sm100 picks); any other kernel
+  declines;
+- a call of a served shared expert runs the fused launch when the tactic is warp
+  split-K and its widened form was compiled; else it declines (SGLang's GEMM and
+  activation);
 - the widened tactic keeps k_tile and takes the deepest legal ring;
-- the build compiles every candidate tactic at every requested row count SGLang's
-  low-M path takes, and refuses a model with a refused layer.
+- the build compiles, per row count, the table's tactic or every candidate of
+  FlashInfer's low-M pick, and refuses a model with a refused layer.
 
 On an SM100 / SM103 GPU with CuTe DSL and a FlashInfer the slot serves (skipped
 elsewhere), with SGLang's and FlashInfer's own code:
@@ -80,16 +83,11 @@ def sg(monkeypatch):
     log = []
     state = SimpleNamespace(
         log=log,
-        capture=True,
-        capturing=False,
         # the fake kernel's deepest 32-wide ring per k_tile
         max_stages={256: 9, 128: 16},
         compiled=set(),
         tune={},
     )
-
-    class UnquantizedLinearMethod:
-        pass
 
     class MergedColumnParallelLinear(torch.nn.Module):
         def __init__(self, n=N, k=K, dtype=BF16):
@@ -98,39 +96,13 @@ def sg(monkeypatch):
                 torch.zeros(n, k, dtype=dtype), requires_grad=False
             )
             self.bias = None
-            self.quant_method = UnquantizedLinearMethod()
-
-        def forward(self, x):
-            log.append(("gate_up", x.shape[0]))
-            return torch.ones(x.shape[0], self.weight.shape[0], dtype=BF16), None
-
-    class SiluAndMul:
-        def __init__(self):
-            self._forward_method = None
-
-        def forward_cuda(self, x):
-            raise AssertionError("called through __call__")
-
-        def forward_native(self, x):
-            raise AssertionError("called through __call__")
-
-        def __call__(self, x):
-            log.append(("act", tuple(x.shape)))
-            return torch.full((x.shape[0], x.shape[1] // 2), 2.0, dtype=BF16)
 
     class DeepseekV2MoE:
         pass
 
     def moe(n=N, k=K):
         mlp = SimpleNamespace(
-            is_replicated=True,
-            gate_up_proj=MergedColumnParallelLinear(n, k),
-            down_proj=lambda x: (log.append(("down", tuple(x.shape))), (x + 1, None))[
-                1
-            ],
-            act_fn=SiluAndMul(),
-            swiglu_limit=None,
-            use_fused_clamp_act_mul=False,
+            is_replicated=True, gate_up_proj=MergedColumnParallelLinear(n, k)
         )
         layer = DeepseekV2MoE()
         layer.shared_experts = mlp
@@ -166,32 +138,36 @@ def sg(monkeypatch):
             return self.pick
 
     tuner = Tuner()
+
+    class Kind:
+        LOW_M_AUTOTUNE, WARP_SPLITK, CUBLAS = "low_m", "warp_splitk", "cublas"
+
+    def bf16_gemm_route(m, n, k, *, has_bias=False):
+        log.append(("route", m, n, k))
+        return state.route(m)
+
+    # SGLang's route: the low-M mm_bf16 up to 16 rows, the tuned warp split-K table at
+    # 20 rows, cuBLAS elsewhere
+    state.table = {20: (32, 16, 256, 9, 2)}
+    state.route = lambda m: (
+        SimpleNamespace(kind=Kind.LOW_M_AUTOTUNE, warp_splitk_tactic=None)
+        if 0 < m <= 16
+        else SimpleNamespace(kind=Kind.WARP_SPLITK, warp_splitk_tactic=state.table[m])
+        if m in state.table
+        else SimpleNamespace(kind=Kind.CUBLAS, warp_splitk_tactic=None)
+    )
     unquant = _module(
         monkeypatch,
         "sglang.srt.layers.quantization.unquant",
-        UnquantizedLinearMethod=UnquantizedLinearMethod,
-        _mm_bf16=object(),
-        _flashinfer_autotuner=tuner,
-        _BF16_LOW_M_AUTOTUNE_MAX_M=16,
-        _CUTE_DSL_BF16_CTA_K=128,
+        Bf16GemmKind=Kind,
+        bf16_gemm_route=bf16_gemm_route,
     )
     _module(
         monkeypatch,
         "sglang.srt.layers.linear",
         MergedColumnParallelLinear=MergedColumnParallelLinear,
     )
-    _module(monkeypatch, "sglang.srt.layers.activation", SiluAndMul=SiluAndMul)
     _module(monkeypatch, "sglang.srt.models.deepseek_v2", DeepseekV2MoE=DeepseekV2MoE)
-    _module(
-        monkeypatch,
-        "sglang.srt.model_executor.runner_utils.capture_mode",
-        get_is_capture_mode=lambda: state.capture,
-    )
-    _module(
-        monkeypatch,
-        "sglang.srt.model_executor.runner_utils.prefill_graph",
-        is_in_prefill_graph_scope=lambda: False,
-    )
     _module(
         monkeypatch,
         "sglang.srt.runtime_context",
@@ -214,6 +190,11 @@ def sg(monkeypatch):
     )
     flashinfer = _module(monkeypatch, "flashinfer", __version__="0.7.4+cu130")
     flashinfer.gemm = _module(monkeypatch, "flashinfer.gemm", gemm_base=gemm_base)
+    flashinfer.autotuner = _module(
+        monkeypatch,
+        "flashinfer.autotuner",
+        AutoTuner=SimpleNamespace(get=lambda: tuner),
+    )
 
     def default_tactic(m, n, k):
         return _FiTactic(32, 8 if m <= 8 else 16, 256, 9, 2)
@@ -254,16 +235,13 @@ def sg(monkeypatch):
     monkeypatch.setattr(
         torch.cuda, "get_device_capability", lambda device=None: (10, 3)
     )
-    monkeypatch.setattr(
-        torch.cuda, "is_current_stream_capturing", lambda: state.capturing
-    )
     monkeypatch.setattr(torch.cuda, "device", lambda device: contextlib.nullcontext())
     for cached in (shared_mlp.widen, shared_mlp._log_fused, shared_mlp._log_stock):
         cached.cache_clear()
 
     state.unquant, state.tuner, state.flashinfer = unquant, tuner, flashinfer
-    state.moe, state.linear, state.act_cls = moe, MergedColumnParallelLinear, SiluAndMul
-    state.moe_cls = DeepseekV2MoE
+    state.moe, state.linear = moe, MergedColumnParallelLinear
+    state.moe_cls, state.kind = DeepseekV2MoE, Kind
     yield state
     for cached in (shared_mlp.widen, shared_mlp._log_fused, shared_mlp._log_stock):
         cached.cache_clear()
@@ -284,9 +262,11 @@ def _model(sg, mlps):
     )
 
 
-def _built(rows=(5,), compiled=()):
+def _built(mlps=(), rows=(5,), compiled=()):
     probes = {(CPU, N): torch.empty(16, N, dtype=BF16)}
-    return shared_mlp.SharedGateUpSilu(probes, ((N, K),), tuple(rows), len(compiled))
+    return shared_mlp.SharedGateUpSilu(
+        frozenset(id(m) for m in mlps), probes, ((N, K),), tuple(rows), len(compiled)
+    )
 
 
 def _calls(sg, *kinds):
@@ -311,10 +291,6 @@ def _set(path, value):
     return apply
 
 
-def _unquant(name, value):
-    return lambda sg, moe, mp: mp.setattr(sg.unquant, name, value)
-
-
 def _wrapped(sg, moe, monkeypatch):
     class LoRAWrapper(sg.linear):
         pass
@@ -330,11 +306,6 @@ def _rows(sg, moe, monkeypatch):
     moe.shared_experts.gate_up_proj = sg.linear(n=48)
 
 
-def _native(sg, moe, monkeypatch):
-    act = moe.shared_experts.act_fn
-    act._forward_method = act.forward_native
-
-
 @pytest.mark.parametrize(
     "words, setup",
     [
@@ -342,14 +313,9 @@ def _native(sg, moe, monkeypatch):
         ("no separate shared expert", _set("num_fused_shared_experts", 1)),
         ("tensor-parallel", _set("shared_experts.is_replicated", False)),
         ("LoRAWrapper", _wrapped),
-        ("unquantized BF16", _set("shared_experts.gate_up_proj.quant_method", 0)),
-        ("unquantized BF16", _fp16),
+        ("not BF16", _fp16),
         ("bias", _set("shared_experts.gate_up_proj.bias", torch.zeros(N))),
         ("rows (48) are not a multiple of 32", _rows),
-        ("swiglu_limit", _set("shared_experts.swiglu_limit", 7.0)),
-        ("ROCm", _set("shared_experts.use_fused_clamp_act_mul", True)),
-        ("SiluAndMul's CUDA kernel", _native),
-        ("SiluAndMul's CUDA kernel", _set("shared_experts.act_fn", lambda x: x)),
     ],
 )
 def test_each_setup_the_fused_launch_cannot_reproduce_is_refused(
@@ -379,13 +345,6 @@ def test_another_flashinfer_declines_the_slot_without_refusing_the_layer(
     assert "validated on 0.7.4, 0.7.5.post1, 0.7.6" in why
     # the version is the install's, not the layer's: the model is not refused for it
     assert shared_mlp.refusal(sg.moe()) is None
-
-
-def test_no_autotuned_low_m_mm_bf16_declines_the_slot(sg, monkeypatch):
-    moe = sg.moe()
-    _unquant("_mm_bf16", None)(sg, moe, monkeypatch)
-    assert "no autotuned low-M mm_bf16" in shared_mlp.declined()
-    assert shared_mlp.refusal(moe) is None
 
 
 def test_the_refusals_name_each_reason_with_its_layers(sg, monkeypatch):
@@ -457,34 +416,9 @@ def test_a_pick_on_another_runner_is_not_warp_splitk(sg):
     assert _lookup(sg)[0] is None
 
 
-@pytest.mark.parametrize("taken", ["capture mode", "stream capture"])
-def test_the_lookup_follows_sglangs_low_m_take(sg, taken):
-    sg.capture = taken == "capture mode"
-    sg.capturing = taken == "stream capture"
-    assert _lookup(sg)[0] == (16, 8, 256, 16, 2)
-
-
-@pytest.mark.parametrize(
-    "case",
-    ["no mm_bf16", "autotuning", "eager", "17 rows", "K % 128", "strided", "grad"],
-)
-def test_the_lookup_names_nothing_where_sglang_does_not_take_mm_bf16(sg, case):
-    weight, x, rows = None, None, 5
-    if case == "no mm_bf16":
-        sg.unquant._mm_bf16 = None
-    elif case == "autotuning":
-        sg.tuner.is_tuning_mode = True
-    elif case == "eager":
-        sg.capture = False
-    elif case == "17 rows":
-        rows = 17
-    elif case == "K % 128":
-        weight, x = torch.zeros(N, 192, dtype=BF16), _x(5, k=192)
-    elif case == "strided":
-        x = torch.zeros(K, 5, dtype=BF16).as_subclass(_Cuda).T
-    elif case == "grad":
-        weight = torch.zeros(N, K, dtype=BF16, requires_grad=True)
-    assert _lookup(sg, rows, weight, x)[0] is None
+def test_the_lookup_names_nothing_while_flashinfer_autotunes(sg):
+    sg.tuner.is_tuning_mode = True
+    assert _lookup(sg)[0] is None
     assert _calls(sg, "choose_one") == []
 
 
@@ -493,56 +427,76 @@ def test_the_lookup_names_nothing_where_sglang_does_not_take_mm_bf16(sg, case):
 FUSED = _Tactic(32, 8, 256, 9, 2)  # (16, 8, 256, 16, 2) widened (fake ring cap 9)
 
 
-def test_a_warp_splitk_call_runs_the_fused_launch_then_down_proj(sg, caplog):
+def _call(sg, rows=5, mlp=None, x=None):
+    mlp = sg.moe().shared_experts if mlp is None else mlp
+    return _built([mlp]), mlp
+
+
+def test_a_low_m_warp_splitk_call_runs_the_fused_launch(sg, caplog):
     sg.compiled.add((None, 5, N, K, FUSED, True))
     caplog.set_level(logging.INFO, logger=shared_mlp.__name__)
-    built = _built()
-    out = built.shared_experts(sg.moe(), _x(5))
-    kinds = [c[0] for c in _calls(sg, "choose_one", "gate_up", "act", "fused", "down")]
-    assert kinds == ["choose_one", "fused", "down"]
+    built, mlp = _call(sg)
+    out = built(mlp, _x(5))
+    kinds = [c[0] for c in _calls(sg, "route", "choose_one", "fused")]
+    assert kinds == ["route", "choose_one", "fused"]
+    assert _calls(sg, "route") == [("route", 5, N, K)]
     assert _calls(sg, "fused") == [("fused", 5, (K, N), (5, N // 2), True, FUSED)]
     # the lookup's out operand is the probe's rows
     probe = built.probes[(CPU, N)]
     assert _calls(sg, "choose_one")[0][4][4].data_ptr() == probe.data_ptr()
-    assert out.shape == (5, N // 2) and bool((out == 8).all())
+    assert out.shape == (5, N // 2) and bool((out == 7).all())
     assert "runs SiLU-mul in the warp split-K epilogue" in caplog.text
 
 
-def test_another_kernel_runs_gate_up_the_activation_and_down_proj(sg):
-    sg.tuner.pick = (sg.direct, (64, 1, 1))
-    out = _built().shared_experts(sg.moe(), _x(5))
-    kinds = [c[0] for c in _calls(sg, "gate_up", "act", "fused", "down")]
-    assert kinds == ["gate_up", "act", "down"]
-    assert out.shape == (5, N // 2) and bool((out == 3).all())
+def test_a_tuned_table_call_runs_the_fused_launch_at_the_tables_tactic(sg):
+    tactic = _Tactic(32, 16, 256, 9, 2)
+    sg.compiled.add((None, 20, N, K, tactic, True))
+    built, mlp = _call(sg)
+    assert built(mlp, _x(20)) is not None
+    # no FlashInfer pick: the table names the tactic
+    assert _calls(sg, "choose_one") == []
+    assert _calls(sg, "fused") == [("fused", 20, (K, N), (20, N // 2), True, tactic)]
 
 
-def test_a_pick_not_compiled_at_build_runs_the_stock_path_and_warns(sg, caplog):
-    out = _built().shared_experts(sg.moe(), _x(5))
-    kinds = [c[0] for c in _calls(sg, "gate_up", "act", "fused", "down")]
-    assert kinds == ["gate_up", "act", "down"] and bool((out == 3).all())
-    assert "was not compiled at build" in caplog.text
-
-
-def test_a_pick_without_a_legal_32_wide_ring_runs_the_stock_path_and_warns(sg, caplog):
-    sg.max_stages[256] = 1
-    _built().shared_experts(sg.moe(), _x(5))
-    assert [c[0] for c in _calls(sg, "gate_up", "fused")] == ["gate_up"]
-    assert "no legal 32-feature variant" in caplog.text
-
-
-def test_torch_compile_tracing_runs_the_stock_path(sg, monkeypatch):
+@pytest.mark.parametrize(
+    "case", ["another runner", "cublas", "not compiled", "no ring", "compiling"]
+)
+def test_every_other_call_declines(sg, monkeypatch, caplog, case):
     sg.compiled.add((None, 5, N, K, FUSED, True))
-    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    _built().shared_experts(sg.moe(), _x(5))
-    assert [c[0] for c in _calls(sg, "choose_one", "gate_up", "fused")] == ["gate_up"]
+    rows = 5
+    if case == "another runner":
+        sg.tuner.pick = (sg.direct, (64, 1, 1))
+    elif case == "cublas":
+        rows = 24
+    elif case == "not compiled":
+        sg.compiled.clear()
+    elif case == "no ring":
+        sg.max_stages[256] = 1
+    elif case == "compiling":
+        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    built, mlp = _call(sg)
+    assert built(mlp, _x(rows)) is None
+    assert _calls(sg, "fused") == []
+    if case == "not compiled":
+        assert "was not compiled at build" in caplog.text
+    if case == "no ring":
+        assert "no legal 32-feature variant" in caplog.text
 
 
-def test_no_rows_or_fused_shared_experts_run_nothing(sg):
-    assert _built().shared_experts(sg.moe(), _x(0)) is None
-    moe = sg.moe()
-    moe.num_fused_shared_experts = 1
-    assert _built().shared_experts(moe, _x(5)) is None
-    assert sg.log == []
+@pytest.mark.parametrize("case", ["other mlp", "3-d", "strided", "fp32"])
+def test_a_call_the_route_does_not_describe_declines_before_the_route(sg, case):
+    built, mlp = _call(sg)
+    x = _x(5)
+    if case == "other mlp":
+        mlp = sg.moe().shared_experts
+    elif case == "3-d":
+        x = torch.zeros(1, 5, K, dtype=BF16).as_subclass(_Cuda)
+    elif case == "strided":
+        x = torch.zeros(K, 5, dtype=BF16).as_subclass(_Cuda).T
+    elif case == "fp32":
+        x = torch.zeros(5, K).as_subclass(_Cuda)
+    assert built(mlp, x) is None
+    assert _calls(sg, "route", "choose_one", "fused") == []
 
 
 # -- widening -------------------------------------------------------------------------
@@ -560,15 +514,17 @@ def test_the_widened_tactic_keeps_k_tile_and_takes_the_deepest_legal_ring(sg):
 # -- the build ------------------------------------------------------------------------
 
 
-def test_the_build_compiles_every_candidate_at_every_low_m_row_count(sg):
+def test_the_build_compiles_the_routes_tactics_at_every_row_count(sg):
     sg.tune = {
         4: [_FiTactic(16, 8, 256, 16, 2), _FiTactic(32, 8, 128, 12, 1)],
         12: [_FiTactic(32, 8, 128, 12, 1)],
         16: [_FiTactic(16, 8, 256, 16, 2), _FiTactic(32, 16, 256, 9, 2)],
     }
-    model = _model(sg, [None, sg.moe(), sg.moe()])
-    built = shared_mlp.build(model, [16, 4, 20, 12, 4])
-    # FlashInfer's tactics at each row count's buckets: itself and the next power of two
+    shared = [sg.moe(), sg.moe()]
+    model = _model(sg, [None, *shared])
+    built = shared_mlp.build(model, [16, 4, 20, 24, 12, 4])
+    # FlashInfer's tactics at each low-M row count's buckets: itself and the next
+    # power of two
     assert [c[1] for c in _calls(sg, "autotune_tactics")] == [4, 12, 16, 16]
     compiled = {(c[2], c[5]) for c in _calls(sg, "compile")}
     assert compiled == {
@@ -579,19 +535,22 @@ def test_the_build_compiles_every_candidate_at_every_low_m_row_count(sg):
         (12, _Tactic(32, 8, 256, 9, 2)),
         (16, _Tactic(32, 16, 256, 9, 2)),
         (16, _Tactic(32, 8, 256, 9, 2)),
+        (20, _Tactic(32, 16, 256, 9, 2)),  # the tuned table's
     }
     # one gate_up shape, each kernel once, all at PDL on the weight's device
-    assert len(_calls(sg, "compile")) == 7
+    assert len(_calls(sg, "compile")) == 8
     assert {(c[1], c[3], c[4], c[6]) for c in _calls(sg, "compile")} == {
         (None, N, K, True)
     }
-    assert built.rows == (4, 12, 16) and built.kernels == 7
+    # 24 rows run cuBLAS: nothing to build
+    assert built.rows == (4, 12, 16, 20) and built.kernels == 8
     assert built.probes[(CPU, N)].shape == (16, N)
-    assert "[64, 256]" in built.summary() and "[4, 12, 16] rows" in built.summary()
+    assert "[64, 256]" in built.summary() and "[4, 12, 16, 20] rows" in built.summary()
+    assert built.mlps == frozenset(id(m.shared_experts) for m in shared)
     # a built row count then fuses without compiling
     sg.log.clear()
-    built.shared_experts(sg.moe(), _x(4))
-    assert [c[0] for c in _calls(sg, "compile", "fused", "gate_up")] == ["fused"]
+    assert built(shared[0].shared_experts, _x(4)) is not None
+    assert [c[0] for c in _calls(sg, "compile", "fused")] == ["fused"]
 
 
 def test_the_build_refuses_a_model_with_a_refused_layer(sg):
@@ -707,7 +666,7 @@ def test_on_gpu_the_kernel_is_flashinfers_warp_splitk_then_silu_and_mul(m):
 
 def test_on_gpu_the_shared_gate_up_is_sglangs_low_m_gemm_and_activation(monkeypatch):
     """Under CUDA graph capture, as SGLang runs a decode step: at every row count of
-    SGLang's low-M path, before and after FlashInfer's autotune, the fused call writes
+    SGLang's low-M route, before and after FlashInfer's autotune, the fused call writes
     what SGLang's BF16 GEMM (mm_bf16 at FlashInfer's pick) and silu_and_mul write, bit
     for bit, and runs the fused kernel wherever that pick is warp split-K."""
     unquant = _gpu()
@@ -724,7 +683,13 @@ def test_on_gpu_the_shared_gate_up_is_sglangs_low_m_gemm_and_activation(monkeypa
     monkeypatch.setattr(shared_mlp, "_rank0", lambda: False)
     stock_calls = []
     monkeypatch.setattr(shared_mlp, "_log_stock", lambda *a: stock_calls.append(a))
-    rows = range(1, unquant._BF16_LOW_M_AUTOTUNE_MAX_M + 1)
+    rows = [
+        m
+        for m in range(1, 33)
+        if unquant.bf16_gemm_route(m, GLM_N, GLM_K).kind
+        is unquant.Bf16GemmKind.LOW_M_AUTOTUNE
+    ]
+    assert rows
     _, weight = _glm_operands(1, seed=0)
     device = weight.device
 
@@ -735,17 +700,15 @@ def test_on_gpu_the_shared_gate_up_is_sglangs_low_m_gemm_and_activation(monkeypa
         def __call__(self, x):
             return unquant._bf16_gemm_dispatch_impl(x, weight, None), None
 
-    mlp = SimpleNamespace(gate_up_proj=GateUp(), act_fn=silu_and_mul)
+    mlp = SimpleNamespace(gate_up_proj=GateUp())
     # the build: every candidate tactic at every row count, before any autotune
     for m in rows:
         for tactic in shared_mlp.candidate_tactics(m, GLM_N, GLM_K, device):
             ws.compile_silu_mul(device.index, m, GLM_N, GLM_K, tactic, shared_mlp.PDL)
-    probes = {
-        (device, GLM_N): torch.empty(
-            unquant._BF16_LOW_M_AUTOTUNE_MAX_M, GLM_N, dtype=BF16, device=device
-        )
-    }
-    fused = shared_mlp.SharedGateUpSilu(probes, ((GLM_N, GLM_K),), tuple(rows), 0)
+    probes = {(device, GLM_N): torch.empty(max(rows), GLM_N, dtype=BF16, device=device)}
+    fused = shared_mlp.SharedGateUpSilu(
+        frozenset({id(mlp)}), probes, ((GLM_N, GLM_K),), tuple(rows), 0
+    )
     taken = []
     lookup = shared_mlp.SharedGateUpSilu._fused_tactic
 
@@ -763,10 +726,11 @@ def test_on_gpu_the_shared_gate_up_is_sglangs_low_m_gemm_and_activation(monkeypa
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph):
             want = silu_and_mul(mlp.gate_up_proj(x)[0])
-            got = fused._gate_up_silu(mlp, x)
+            got = fused(mlp, x)
         graph.replay()
         torch.cuda.synchronize()
-        assert torch.equal(got, want), m
+        if got is not None:
+            assert torch.equal(got, want), m
 
     for m in rows:
         check(m)

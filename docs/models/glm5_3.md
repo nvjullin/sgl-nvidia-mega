@@ -74,11 +74,11 @@ When the server runs DP attention (`--attn-dp-size` > 1), the GLM-5.3 specs take
 DP-attention branch (`glm5_3/dp/`) before any TP-size branch. It serves the decode of
 an aggregated server or of the decode role of a PD-disaggregated deployment: each
 captured target verify step and each captured NextN draft-decode and draft-extend step
-runs as step groups (`dp/executor.py`: hops, attention, MLP) whose stock bodies copy
-SGLang's DP-attention forward bit for bit, with kernels in place of a group where a
-slot serves its width. Prefill, extend and eager steps run SGLang's path, apart from
-the decode graph runner's warm-up runs before each capture, which run the step groups
-too (every rank runs them alike).
+runs SGLang's own forward with this package's kernels in SGLang's slots
+(`MegakernelSlots`: each slot is a named point in SGLang's code, active only for the
+covered step). Prefill, extend and eager steps run SGLang's path with no slot, apart
+from the decode graph runner's warm-up runs before each target-verify capture, which
+take the slots too (every rank runs them alike).
 
 It needs GB300 (SM103); TP 4, 8, 16 or 32 with `--ep-size` equal to the TP size and an
 attention DP size that divides it; `--kv-cache-dtype fp8_e4m3 --page-size 64
@@ -93,50 +93,50 @@ TP > 1 SGLang itself must admit the FlashInfer all-to-all with attention TP insi
 attention, which SGLang before that change refuses at startup.
 
 The slots (`runtime.DP_SLOTS` ship; `runtime.DP_OPT_IN_SLOTS` run only when listed in
-`SGLANG_NVIDIA_MEGAKERNEL_SLOTS`):
+`SGLANG_NVIDIA_MEGAKERNEL_SLOTS`) and the SGLang slot each fills:
 
-| Slot | Where | Kernel |
-| --- | --- | --- |
-| `dp.push_a2a`, `dp.push_fused_quant`, `dp.push_fused_recv`, `dp.push_fused_tail`, `dp.push_fused_shared_add` | MoE layers | The expert-parallel NVFP4 dispatch and the combine as push kernels into a symmetric inbox on the EP group, the dispatch quantizing the MoE input and writing the expert body's routing, and the CuTe DSL MoE's finalize, the combine and the shared experts' add in one kernel |
-| `dp.shared_gate_up_silu` | MoE layers | The shared expert's gate_up GEMM and SiLU-mul in one launch |
-| `dp.router_tiny_gemm`, `dp.router_mask_padded_rows` | MoE layers, target and draft | The router GEMM on the tiny-GEMM kernel, and the router masking the graph's padded rows in its own launch |
-| `dp.attn_tp_push`, `dp.attn_tp_fused_rs_norm` | attention TP > 1 | The attention-TP all-gathers and reduce-scatters as push kernels over the group's symmetric workspace, and the MLP input's reduce-scatter, residual add and RMSNorm in one kernel |
-| `dp.attn_tp_qkv_a_gather`, `dp.attn_tp_qkv_a_push`, `dp.attn_tp_input_norm_early` (opt-in) | attention TP > 1 | Each rank projects its slice of the rows with `[fused_qkv_a \| indexer wk + gate]` (one weight storage per layer, laid out at build) and gathers the projection, the GEMM pushing its rows into the gather with the q_a / kv_a norms in the receive; the layer's input add + RMSNorm lets that GEMM launch at its start |
-| `dp.attn_tp_oproj_push` | attention TP > 1 | The o_proj GEMM pushing its rows into the fused reduce-scatter, where SGLang's own o_proj GEMM runs TGV |
-| `dp.attn_tp_uk_qpack`, `dp.attn_tp_kmla` | attention TP > 1, target and draft, at most 16 attention heads a rank (above that, each only when listed in `SGLANG_NVIDIA_MEGAKERNEL_SLOTS`) | The W_UK absorb, RoPE, FP8 query and KV write in one kernel, and the sparse MLA over 8 or 4 KV splits |
-| `dp.attn_tp_indexer_split` (opt-in) | attention TP > 1 | The indexer's top-k on each rank's share of the verify rows, gathered |
-| `dp.attn_tp_topk_discard` | attention TP > 1, target and draft | The top-k build dropping the indexer's scores from L2 after their last read |
-| `dp.draft_top1_vocab_shards` | NextN draft decode | Each rank reduces its LM-head vocabulary shard to top-1 keys, which are exchanged over TP instead of all-gathering the logits; the token reaches the EAGLE worker through the draft's `draft_step_fold` entry |
+| Slot | SGLang slot | Where | Kernel |
+| --- | --- | --- | --- |
+| `dp.push_a2a`, `dp.push_fused_quant` | `moe_a2a_transport` | MoE layers of the target | The expert-parallel NVFP4 dispatch and the combine as push kernels into a symmetric inbox on the EP group, the dispatch quantizing the MoE input |
+| `dp.push_fused_tail`, `dp.push_fused_shared_add`, `dp.push_fused_recv` | `moe_a2a_transport`, `moe_shared_output_fold` | MoE layers of the target, on a FlashInfer whose CuTe DSL MoE has the hook points | The CuTe DSL MoE's finalize and the push combine as one kernel, which also adds the shared experts' output, and the push dispatch writing the expert body's routing (`moe_sort`'s outputs) |
+| `dp.router_tiny_gemm` | `router_tiny_gemm_max_rows` | MoE layers, target and draft | The router GEMM on the tiny-GEMM kernel up to 160 rows |
+| `dp.router_mask_padded_rows` | `moe_router_masks_padded_rows` | MoE layers, target and draft | SGLang's router masks the CUDA graph's padded rows in its own launch instead of a separate mask launch |
+| `dp.shared_gate_up_silu` | `mlp_gate_up_act` | MoE layers' shared experts of the target, where SGLang's BF16 GEMM runs FlashInfer's warp split-K | The shared expert's gate_up GEMM and SiLU-mul in one launch |
+| `dp.attn_tp_push`, `dp.attn_tp_fused_rs_norm` | `attn_tp_collectives` | attention TP > 1, target and draft | The attention-TP all-gathers and reduce-scatters as SGLang's one-round push kernels (`sp_collective`, with a bounded wait) over the group's symmetric workspace, and the MLP input's reduce-scatter, residual add and RMSNorm in one kernel |
+| `dp.attn_tp_oproj_push` | `attention_output_projection` | attention TP > 1, target, where SGLang's own o_proj GEMM runs TGV | The o_proj GEMM pushing its rows into the fused reduce-scatter + add + RMSNorm, which only receives |
+| `dp.attn_tp_qkv_a_gather`, `dp.attn_tp_qkv_a_push`, `dp.attn_tp_input_norm_early` (opt-in) | `attn_input_on_slices`, `mla_qkv_latent`, `indexer_key_gate`, `mla_qk_norms`, `rmsnorm_pdl_trigger_at_start` | attention TP > 1, target | Each rank projects its slice of the rows with `[fused_qkv_a \| indexer wk + gate]` (one weight storage per layer, laid out at build through SGLang's `relayout_weights`) and gathers the projection, the GEMM pushing its rows into the gather with the q_a / kv_a norms in the receive; the layer's input add + RMSNorm lets that GEMM launch at its start |
+| `dp.attn_tp_uk_qpack` | `mla_query_kv_write` | target verify and draft decode, at most 16 attention heads a rank (above that, only when listed in `SGLANG_NVIDIA_MEGAKERNEL_SLOTS`) | The W_UK absorb, RoPE, FP8 query and KV write in one kernel |
+| `dp.attn_tp_kmla` | `sparse_mla_decode` | target and draft, at most 16 attention heads a rank (above that, only when listed) | The sparse MLA over 8 or 4 KV splits |
+| `dp.attn_tp_topk_discard` | `topk_v2_paged_kernel` | target and draft | The top-k build dropping the indexer's scores from L2 after their last read |
+| `dp.attn_tp_indexer_split` (opt-in) | `indexer_paged_topk` | attention TP > 1, target, from 28 rows a DP group | The indexer's top-k on each rank's share of the verify requests (SGLang's paged top-k on its `select_requests` metadata), gathered |
+| `dp.draft_top1_vocab_shards` | `lm_head_vocab_reduce` | NextN draft decode | Each rank reduces its LM-head vocabulary shard to top-1 keys, which are exchanged over TP instead of all-gathering the logits; the token reaches the EAGLE worker through the draft's `draft_step_fold` entry |
 
-Each kernel serves the row counts it was built for and hands the others to its group's
-stock body, and each slot logs at startup what it serves or why not.
-`dp.attn_tp_qkv_a_gather` moves weights at build through SGLang's
-`MegakernelBinding.relayout_weights`, and `dp.attn_tp_uk_qpack` writes the KV rows
-where SGLang's `ForwardView.write` and `DsaView.kv_store_layout` place them; on an
-SGLang without these binding members those slots decline, naming each.
-The fused MoE tail (`dp.push_fused_tail` and the two slots that need it) hooks
-FlashInfer's CuTe DSL MoE internals (`moe_unpermute`, `moe_sort`); on a FlashInfer
-without them those slots decline, logged, and the push combine (or `moe_sort`) runs as
-its own kernel.
-`dp.shared_gate_up_silu` reproduces FlashInfer's warp split-K GEMM and replays its
-tactic pick, both validated on FlashInfer 0.7.4, 0.7.5.post1, 0.7.6 and 0.7.6.post1; with another
-FlashInfer the slot declines and the shared expert runs SGLang's GEMM and activation.
+Each slot serves the row counts it was built for and declines every other call before
+any launch, so SGLang's code runs there; each logs at startup what it serves or why
+not, and a declined call logs its reason once.
+The fused MoE tail swaps FlashInfer's CuTe DSL MoE internals (`moe_unpermute`,
+`moe_sort`) between a push round's dispatch and its combine; on a FlashInfer without
+those hook points the tail's slots decline, logged, and the push combine (or
+`moe_sort`) runs as its own kernel.
 Numerics: the push all-to-all's combine sums each row's expert outputs in fp32 in rank
-order, where FlashInfer's combine sums them in top-k order; the fused MoE tail is bit
-for bit the finalize, push combine and shared-expert add it replaces; the router GEMM
-on the tiny-GEMM kernel changes the router logits in the last bits, and the padded-row
-mask is bit for bit SGLang's; the attention-TP push reduce-scatter sums each
-element's partials in fp32 in rank order and rounds once, so it may differ from NCCL's
-reduce-scatter in the last bits (the push all-gathers are copies), and the fused
-reduce-scatter + add + RMSNorm writes the residual that reduce-scatter followed by
-SGLang's fused add would, while its normed output may differ from SGLang's RMSNorm in
-the last bits (the sum of squares is reduced in another order); uk_qpack's tcgen05
-path, the early-trigger norm and the draft top-1 are bit for bit SGLang's, and
-uk_qpack's Triton path, kmla and the merged qkv_a projection change the
-arithmetic. With
-`SGLANG_NVIDIA_MEGAKERNEL_SLOTS=draft` (no DP slot) every step runs the stock bodies,
-which the test-only parity switch (`SGLANG_NVIDIA_MEGAKERNEL_PARITY=1`) compares with
-SGLang's forward on the graph runners' warm-up steps.
+order, where FlashInfer's combine sums them in top-k order; the router GEMM on the
+tiny-GEMM kernel changes the router logits in the last bits, and the router's padded-row
+mask gives the padded rows weight 0 (their ids are -1 as before); the attention-TP push
+reduce-scatter sums each element's partials in fp32 in rank order and rounds once, so it
+may differ from NCCL's reduce-scatter in the last bits (the push all-gathers are copies),
+and the fused reduce-scatter + add + RMSNorm writes the residual that reduce-scatter
+followed by SGLang's fused add would, while its normed output may differ from SGLang's
+RMSNorm in the last bits (the sum of squares is reduced in another order); the fused
+MoE tail is bit for bit the push combine (and, with the shared add,
+`shared.add_(routed)`); uk_qpack's tcgen05 path, the shared gate_up + SiLU-mul, the
+o_proj push (its rows are SGLang's TGV GEMM's), the top-k discard and the draft top-1
+are bit for bit SGLang's; the indexer split selects each row's KV slots as SGLang's
+top-k does, up to what SGLang's top-k does not fix either (the order within a row, and
+which scores tied at the k-th value fill the last slots); and uk_qpack's Triton path,
+kmla and the qkv_a gather (its merged GEMM's tactic depends on the slice's rows; the
+push's norms are within 1 bf16 ulp of SGLang's RMSNorm) change the arithmetic. With
+`SGLANG_NVIDIA_MEGAKERNEL_SLOTS` listing no DP slot, no step is covered and every step
+is SGLang's own.
 
 ## TP16 on Rubin
 
@@ -171,5 +171,9 @@ checkpoint:
   checked for the kernel units and the armed NextN draft.
 - `test_glm5_3_switch.py`: with every slot off and the test-only parity switch, each
   eager verify step of 6 to 48 rows reproduces SGLang's logits bit for bit.
+- `test_glm5_3_dp_server.py`: DP attention at TP4 as attention DP 4 and as attention
+  DP 2 (EP4): the same GSM8K comparison and acceptance-length verdict, SGLang's own
+  path then `--enable-nvidia-megakernel`, and the candidate's log checked for the DP
+  slots of the target and the NextN draft on every rank.
 
 TP8 and TP16 have no end-to-end test in CI.

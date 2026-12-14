@@ -1,52 +1,40 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-# Portions Copyright 2023-2024 SGLang Team (Apache-2.0)
-# Adapted from SGLang (Apache-2.0, SGLang Team):
-# python/sglang/srt/models/deepseek_v2.py (MoEGate.forward, DeepseekV2MoE.forward_deepep),
-# python/sglang/srt/layers/moe/fused_moe_triton/layer.py (FusedMoE.forward_impl) and
-# python/sglang/srt/layers/moe/token_dispatcher/flashinfer.py (FlashinferDispatcher.dispatch and combine).
-"""The MoE layers of a DP-attention verify step on MK's kernels (step group ``mlp``).
+"""The MoE slots of a DP-attention step, filled into SGLang's own MoE layer.
 
-``PushMoe.forward`` runs a MoE layer as SGLang's ``DeepseekV2MoE.forward_deepep`` does
-on the FlashInfer all-to-all (decode rows, shared experts on the layer's side stream,
-no single-batch overlap), with these kernel slots:
-
-- ``dp.router_tiny_gemm``: the router GEMM runs on the tiny GEMM up to
-  ``ROUTER_TINY_GEMM_MAX_ROWS`` rows, where SGLang switches to cuBLAS earlier. The two
-  GEMMs sum the products in different orders: the router logits change in the last
-  bits (declared numerics change).
-- ``dp.push_a2a``: the dispatch and combine run on the push all-to-all
-  (``sm103/ep``) when each source's rows fit its inbox; otherwise on SGLang's
-  dispatcher. The receive rows, expert ids and weights the expert body reads are the
-  FlashInfer dispatch's, except that unrouted slots carry expert id -1, which the
-  CuTe DSL runner treats as non-local. The combine sums each row's expert outputs in
-  fp32 in rank order.
-- ``dp.push_fused_quant`` (with ``dp.push_a2a``): the push dispatch quantizes the
-  BF16 rows to NVFP4 itself, bit-identical to FlashInfer's ``fp4_quantize`` with
-  linear scales, instead of a separate quantize kernel before it.
-- ``dp.push_fused_tail`` (with ``dp.push_a2a``): the CuTe DSL MoE's finalize and the
-  push combine run as one kernel (``push_tail``), the push combine's output bit for
-  bit; with ``dp.push_fused_shared_add`` that kernel also adds the shared experts'
-  output (bit for bit ``shared.add_(routed)``), and with ``dp.push_fused_recv`` the
-  dispatch also writes the expert body's routing (``moe_sort``'s outputs) at the
-  routing tile learned from an earlier call of the same receive-row count.
-- ``dp.shared_gate_up_silu``: the shared expert's gate_up GEMM and SiLU-mul run in
-  one launch where SGLang's GEMM would take FlashInfer's warp split-K kernel
-  (``shared_mlp``), bit-identical to the GEMM and activation.
-
-Dense layers run the stock MLP body (``executor.DpMlp``).
+- ``dp.push_a2a`` (``MegakernelSlots.moe_a2a_transport``): SGLang's
+  ``FlashinferDispatcher`` runs a decode or verify round's dispatch and combine on the
+  push all-to-all (``sm103/ep``, ``transport.PushA2ATransport``) when each source's
+  rows fit its inbox and the payload is NVFP4; otherwise on FlashInfer's. The receive
+  rows, expert ids and weights the expert body reads are FlashInfer's dispatch's,
+  except that unrouted slots carry expert id -1, which the CuTe DSL runner treats as
+  non-local. The combine sums each row's expert outputs in fp32 in rank order
+  (declared numerics change).
+- ``dp.push_fused_quant``: the push dispatch quantizes the BF16 rows to NVFP4 itself,
+  bit-identical to FlashInfer's ``fp4_quantize`` with linear scales, in place of
+  SGLang's quantize before the dispatch (``MoeA2ATransport.quantizes_nvfp4``).
+- ``dp.push_fused_tail``: the CuTe DSL MoE's finalize and the push combine run as one
+  kernel (``push_tail``: the round's dispatch swaps FlashInfer's finalize for it and its
+  combine restores it), the push combine's output bit for bit; with
+  ``dp.push_fused_shared_add`` that kernel also adds the shared experts' output (bit for
+  bit ``shared.add_(routed)``; ``MegakernelSlots.moe_shared_output_fold``), and with
+  ``dp.push_fused_recv`` the dispatch also writes the expert body's routing
+  (``moe_sort``'s outputs) at the routing tile learned from an earlier call of the same
+  receive-row count.
+- ``dp.router_tiny_gemm`` (``MegakernelSlots.router_tiny_gemm_max_rows``): the router
+  GEMM runs on the tiny GEMM up to ``ROUTER_TINY_GEMM_MAX_ROWS`` rows, where SGLang
+  switches to cuBLAS earlier. The two GEMMs sum the products in different orders: the
+  router logits change in the last bits (declared numerics change).
 """
 
 from __future__ import annotations
 
+import functools
 import logging
-from contextlib import nullcontext
-from typing import Optional
+from typing import NamedTuple, Optional
 
 import torch
-import torch.nn.functional as F
 
-from sgl_nvidia_mega.glm5_3.dp.executor import DpMlp, LayerContext
 from sgl_nvidia_mega.glm5_3.dp.push_tail import (
     PushTail,
     SharedFold,
@@ -58,95 +46,32 @@ logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "srt/runtime_context.py": (
-        "get_parallel",
-        '"tp_group"',
-        '"attn_tp_size"',
-        '"tp_rank"',
-    ),
-    "srt/layers/dp_attention.py": (
-        "get_dp_global_num_tokens",
-        "is_allocation_symmetric",
-    ),
-    "srt/distributed/device_communicators/pynccl_allocator.py": (
-        "use_symmetric_memory",
-    ),
-    "srt/distributed/communication_op.py": ("tensor_model_parallel_all_reduce",),
-    "srt/model_executor/runner_backend_utils/breakable_cuda_graph/context.py": (
-        "is_in_breakable_cuda_graph",
-    ),
-    "kernels/ops/gemm/tiny_gemm.py": ("tiny_gemm_bf16",),
-    "kernels/ops/gemm/bf16_fp32.py": ("linear_bf16_fp32",),
-    "srt/layers/quantization/fp4_utils.py": ("fp4_quantize",),
-    "srt/layers/moe/topk.py": (
-        "StandardTopKOutput",
-        "TopKOutputChecker",
-        "format_is_bypassed",
-        "to_standard",
-        "topk_ids",
-        "topk_weights",
-        "router_logits",
-        "empty_topk_output",
-    ),
+    "srt/runtime_context.py": ("get_parallel", '"tp_rank"'),
     "srt/layers/moe/utils.py": ("FlashinferA2ADispatchType", "NVFP4"),
+    # the dispatcher SGLang hands moe_a2a_transport
     "srt/layers/moe/token_dispatcher/flashinfer.py": (
-        "FlashinferDispatchOutput",
         "dispatch_type",
+        "payload_in_workspace",
         '"input_global_scale"',
     ),
     "srt/layers/moe/token_dispatcher/base.py": ("quant_config",),
-    "srt/layers/moe/moe_runner/base.py": ("moe_output_buffer_ctx", "inplace"),
-    "srt/layers/moe/fused_moe_triton/layer.py": (
-        "moe_runner_config",
-        "dispatcher",
-        "run_moe_core",
-        "reduce_results",
-        "moe_tp_size",
-        "moe_ep_size",
-    ),
-    # DeepseekV2MoE and MoEGate, whose forward the layer runs
+    # the target's MoE layers (push_reasons)
     "srt/models/deepseek_v2.py": (
         "DeepseekV2MoE",
-        "_scale_routed_and_add_shared",
-        "_forward_shared_experts",
-        "gate",
-        "weight",
-        "tiny_router_gemm_max_tokens",
-        "topk",
-        "experts",
-        "alt_stream",
-        "routed_scaling_factor",
-        "routed_scaling_factor_fused_in_topk",
-        "num_fused_shared_experts",
-        "_fuse_shared_experts_inside_sbo",
-        "is_hash",
-        "ffn_boundary",
+        "model",
+        "layers",
+        "start_layer",
+        "end_layer",
+        "layer_id",
         "mlp",
+        "experts",
     ),
-}
-
-# The SGLang function bodies this module copies, by the digest of their code
-# (test/unit/test_contract.py pins them)
-SGLANG_MIRRORS = {
-    "srt/models/deepseek_v2.py:MoEGate.forward": "72e7c455167adfbf",
-    # forward hands a FlashInfer all-to-all layer to forward_deepep
-    "srt/models/deepseek_v2.py:DeepseekV2MoE.forward": "eaea0a36a01735ec",
-    "srt/models/deepseek_v2.py:DeepseekV2MoE.forward_deepep": "4e606d751d2ade2b",
-    # forward runs forward_impl outside piecewise prefill graphs
-    "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE.forward": "8f8872b5ee64da79",
-    "srt/layers/moe/fused_moe_triton/layer.py:FusedMoE.forward_impl": "0842f421bde04eed",
-    "srt/layers/moe/token_dispatcher/flashinfer.py:FlashinferDispatcher.dispatch": "09b5cb9211360996",
-    "srt/layers/moe/token_dispatcher/flashinfer.py:FlashinferDispatcher.combine": (
-        "6f5ba7281d294200"
-    ),
-    "srt/layers/moe/token_dispatcher/flashinfer.py:_max_tokens_per_scattered_source": (
-        "02a18aa19bcfdab7"
-    ),
+    "srt/layers/moe/fused_moe_triton/layer.py": ("dispatcher",),
 }
 
 # Rows up to which the tiny GEMM serves the router (GLM-5.3 on GB300: 256 experts x 6144)
 ROUTER_TINY_GEMM_MAX_ROWS = 160
-# Rows per source the push inbox holds; a call with more runs SGLang's dispatcher
+# Rows per source the push inbox holds; a round with more runs FlashInfer's all-to-all
 PUSH_MAX_ROWS = 128
 
 
@@ -158,335 +83,294 @@ def router_tiny_gemm_summary() -> str:
     )
 
 
-def rows_per_source() -> int:
-    """Rows each EP source sends in this forward, equal on every rank: the largest
-    DP group's tokens over the attention TP size, rounded up (DP attention always
-    has the per-group token counts)."""
-    from sglang.srt.layers.dp_attention import get_dp_global_num_tokens
+def _rank0() -> bool:
     from sglang.srt.runtime_context import get_parallel
 
-    tokens = get_dp_global_num_tokens()
-    attn_tp = get_parallel().attn_tp_size
-    return (max(tokens) + attn_tp - 1) // attn_tp
+    return get_parallel().tp_rank == 0
 
 
-class PushMoe:
-    """Step group ``mlp`` of a DP-attention verify width: the MoE layers on the slots
-    built (``transport``: the push all-to-all, or None; ``router_rows``: the router's
-    tiny-GEMM cutoff, or None for the layer's own)."""
+@functools.cache
+def _log_once(level: int, message: str) -> None:
+    if _rank0():
+        logger.log(level, "NVIDIA megakernel: GLM-5.3 " + message)
+
+
+def dispatch_reasons(dispatcher) -> list[str]:
+    """Why the push all-to-all cannot carry ``dispatcher``'s rounds (empty when it
+    can): an NVFP4 payload with its input global scale, and the expert output not
+    written into FlashInfer's workspace. Static facts of the layer, alike on every
+    rank."""
+    from sglang.srt.layers.moe.utils import FlashinferA2ADispatchType
+
+    why = []
+    if getattr(dispatcher, "dispatch_type", None) != FlashinferA2ADispatchType.NVFP4:
+        why.append("the dispatch payload is not NVFP4")
+    elif (dispatcher.quant_config or {}).get("input_global_scale") is None:
+        why.append("no NVFP4 input global scale")
+    if getattr(dispatcher, "payload_in_workspace", False):
+        why.append("the MoE runner writes its output into FlashInfer's workspace")
+    return why
+
+
+def push_reasons(model) -> list[str]:
+    """Why the target's MoE layers' all-to-all cannot run on the push transport (each
+    reason with its layers), or [] when every MoE layer's can."""
+    from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+
+    inner = model.model
+    layers: dict[str, list[int]] = {}
+    for layer in inner.layers[inner.start_layer : inner.end_layer]:
+        if isinstance(layer.mlp, DeepseekV2MoE):
+            for why in dispatch_reasons(layer.mlp.experts.dispatcher):
+                layers.setdefault(why, []).append(layer.layer_id)
+    return [f"MoE layers {ids}: {why}" for why, ids in layers.items()]
+
+
+def quant_reasons(dispatcher) -> list[str]:
+    """Why the push dispatch cannot quantize ``dispatcher``'s BF16 rows itself (empty
+    when it can): one fp32 input global scale, as ``fp4_quantize`` takes it."""
+    scale = (dispatcher.quant_config or {}).get("input_global_scale")
+    if scale is None or scale.dtype != torch.float32 or scale.numel() != 1:
+        return ["the NVFP4 input global scale is not one fp32 value"]
+    return []
+
+
+class Received(NamedTuple):
+    """A push dispatch's receive rows, as FlashInfer's dispatch returns them."""
+
+    hidden_states: torch.Tensor
+    hidden_states_scale: torch.Tensor
+    topk_weights: torch.Tensor
+    topk_ids: torch.Tensor
+
+
+class PushRound:
+    """One MoE all-to-all round on the push transport: SGLang's ``MoeA2ATransport``,
+    whose dispatch and then combine the dispatcher calls once each, around the expert
+    body. ``fused_tail``: the expert body's finalize runs the push combine
+    (``push_tail``), adding ``fold``'s shared output when given; ``fused_recv``: the
+    dispatch also writes the expert body's routing."""
 
     def __init__(
         self,
-        transport=None,
+        transport,
+        rows_per_src: int,
         *,
-        router_rows: Optional[int] = None,
-        fused_quant: bool = False,
+        quantizes_nvfp4: bool,
         fused_tail: bool = False,
-        shared_add: bool = False,
         fused_recv: bool = False,
-        shared_mlp=None,
-        mask_padded_rows: bool = False,
+        fold: Optional[SharedFold] = None,
     ) -> None:
         self.transport = transport
-        # the shared expert's gate_up + SiLU-mul in one launch (dp.shared_gate_up_silu:
-        # a shared_mlp.SharedGateUpSilu), or None for SGLang's
-        self.shared_mlp = shared_mlp
-        self.router_rows = router_rows
-        push = transport is not None
-        # the push dispatch quantizes (dp.push_fused_quant)
-        self.fused_quant = fused_quant and push
-        self._quant_logged: set = set()
-        # the finalize and the combine run as one kernel (dp.push_fused_tail), which
-        # also adds the shared experts' output (dp.push_fused_shared_add) and takes
-        # the dispatch's routing (dp.push_fused_recv)
-        self.fused_tail = fused_tail and push
-        self.shared_add = shared_add and self.fused_tail
-        self.fused_recv = fused_recv and self.fused_tail
-        # the router masks the graph's padded rows in its own launch
-        # (dp.router_mask_padded_rows: dp.router.route)
-        self.mask_padded_rows = mask_padded_rows
-        self._dense = DpMlp()
+        self.rows_per_src = rows_per_src
+        self.quantizes_nvfp4 = quantizes_nvfp4
+        self.fused_tail = fused_tail
+        self.fused_recv = fused_recv and fused_tail
+        self.fold = fold if fused_tail else None
+        # (ids_recv, topk_ids) of the dispatch, for the combine
+        self._sent = None
+        # the open push_tail.fused_push_tail block and its result, between the
+        # dispatch and the combine
+        self._tail = None
 
-    def forward(self, layer, x, buffer: Optional[torch.Tensor], step: LayerContext):
-        """As ``DpMlp.forward``, with the MoE on this group's kernels."""
-        from sglang.srt.layers.moe.moe_runner.base import moe_output_buffer_ctx
-        from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+    @property
+    def tail_open(self) -> bool:
+        return self._tail is not None
 
-        moe = layer.mlp
-        if not isinstance(moe, DeepseekV2MoE):
-            return self._dense.forward(layer, x, buffer, step)
-        if (
-            not moe.experts.moe_runner_config.inplace
-            and not torch.compiler.is_compiling()
-            and isinstance(buffer, torch.Tensor)
-        ):
-            buffer_ctx = moe_output_buffer_ctx(buffer)
-        else:
-            buffer_ctx = nullcontext()
-        with step.mlp_exit(layer) as ffn_exit, buffer_ctx:
-            out = self._moe(moe, x)
-        return ffn_exit.finish(out)
-
-    def _moe(self, moe, hidden_states: torch.Tensor) -> torch.Tensor:
-        """``DeepseekV2MoE.forward_deepep`` without single-batch overlap or fused
-        shared experts (``layer_reasons``)."""
-        from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph.context import (
-            is_in_breakable_cuda_graph,
-        )
-        from sglang.srt.models.deepseek_v2 import _scale_routed_and_add_shared
-
-        shared_output = None
-        if hidden_states.shape[0] > 0:
-            router_logits = self._gate(moe.gate, hidden_states)
-            if moe.alt_stream is not None:
-                moe.alt_stream.wait_stream(torch.cuda.current_stream())
-                with torch.cuda.stream(moe.alt_stream):
-                    shared_output = self._shared_experts(moe, hidden_states)
-                    shared_output.record_stream(moe.alt_stream)
-                    shared_event = moe.alt_stream.record_event()
-                if is_in_breakable_cuda_graph():
-                    torch.cuda.current_stream().wait_event(shared_event)
-            else:
-                shared_output = self._shared_experts(moe, hidden_states)
-            if self.mask_padded_rows:
-                from sgl_nvidia_mega.glm5_3.dp import router
-
-                topk_output = router.route(moe.topk, hidden_states, router_logits)
-            else:
-                topk_output = moe.topk(hidden_states, router_logits)
-        else:
-            topk_output = moe.topk.empty_topk_output(hidden_states.device)
-
-        shared_on_alt = (
-            hidden_states.shape[0] > 0
-            and moe.alt_stream is not None
-            and not is_in_breakable_cuda_graph()
-        )
-        fold = None
-        if (
-            self.shared_add
-            and shared_output is not None
-            and moe.routed_scaling_factor_fused_in_topk
-        ):
-            # the tail adds the combined routed output to shared_output in place, bit
-            # for bit shared_output.add_(routed); only the scale-in-top-k form folds
-            fold = SharedFold(
-                addend=shared_output, ready=shared_event if shared_on_alt else None
+    def dispatch(
+        self,
+        hidden_states: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        *,
+        hidden_states_scale: Optional[torch.Tensor],
+        runtime_max_tokens_per_rank: int,
+        input_global_scale: Optional[torch.Tensor] = None,
+    ) -> Received:
+        """Send this rank's rows: NVFP4 ``hidden_states`` [n, H/2] u8 with
+        ``hidden_states_scale`` [n, H/16] linear E4M3 scales, or (with
+        ``input_global_scale``) BF16 ``hidden_states`` [n, H] that the dispatch kernel
+        quantizes. With the fused tail, FlashInfer's finalize is swapped until the
+        combine."""
+        rows = self.rows_per_src
+        if runtime_max_tokens_per_rank != rows:
+            raise RuntimeError(
+                f"push all-to-all round of {rows} rows per source dispatched at "
+                f"{runtime_max_tokens_per_rank}"
             )
-        final_hidden_states = self._experts(
-            moe.experts, hidden_states, topk_output, fold
-        )
-
-        folded = fold is not None and fold.done
-        # A fold joined the shared stream before the tail read shared_output; a second
-        # join would give the next kernel a cross-stream parent and cost it its PDL edge.
-        if shared_on_alt and not folded:
-            torch.cuda.current_stream().wait_event(shared_event)
-        if folded:
-            return final_hidden_states
-
-        return _scale_routed_and_add_shared(
-            final_hidden_states,
-            shared_output,
-            routed_scaling_factor=moe.routed_scaling_factor,
-            fused_in_topk=moe.routed_scaling_factor_fused_in_topk,
-        )
-
-    def _shared_experts(self, moe, hidden_states: torch.Tensor):
-        """``moe._forward_shared_experts(hidden_states)``, on the fused gate_up when
-        the slot is built."""
-        if self.shared_mlp is not None:
-            return self.shared_mlp.shared_experts(moe, hidden_states)
-        return moe._forward_shared_experts(hidden_states)
-
-    def _gate(self, gate, hidden_states: torch.Tensor) -> torch.Tensor:
-        """``MoEGate.forward`` on CUDA without deterministic inference (refused at
-        admission), at this group's tiny-GEMM cutoff."""
-        from sglang.kernels.ops.gemm.bf16_fp32 import linear_bf16_fp32
-        from sglang.kernels.ops.gemm.tiny_gemm import tiny_gemm_bf16
-
-        if gate.weight.dtype == torch.float32:
-            return F.linear(hidden_states.float(), gate.weight)
-        rows = self.router_rows
-        if rows is None:
-            rows = gate.tiny_router_gemm_max_tokens
-        if hidden_states.shape[0] <= rows:
-            return tiny_gemm_bf16(hidden_states, gate.weight, out_dtype=torch.float32)
-        return linear_bf16_fp32(hidden_states, gate.weight)
-
-    def _experts(self, experts, hidden_states: torch.Tensor, topk_output, fold=None):
-        """``FusedMoE.forward_impl`` with the push dispatch and combine, when the push
-        takes this forward's rows per source; else SGLang's ``FusedMoE.forward``.
-        ``fold``: a ``SharedFold`` the fused tail may add."""
-        from sglang.srt.distributed.communication_op import (
-            tensor_model_parallel_all_reduce,
-        )
-        from sglang.srt.distributed.device_communicators.pynccl_allocator import (
-            use_symmetric_memory,
-        )
-        from sglang.srt.layers.dp_attention import is_allocation_symmetric
-        from sglang.srt.runtime_context import get_parallel
-
-        rows = rows_per_source()
-        if self.transport is None or not self.transport.takes(rows):
-            return experts(hidden_states=hidden_states, topk_output=topk_output)
-        origin_hidden_states_dim = hidden_states.shape[-1]
-        dispatch_output, sent = self._dispatch(
-            experts.dispatcher, hidden_states, topk_output, rows
-        )
-        combined = None
-        if self.fused_tail:
-            ids_recv, topk_ids, _, route = sent
-            tail = PushTail(
-                transport=self.transport,
-                ids_recv=ids_recv,
-                topk_ids=topk_ids,
-                rows_per_src=rows,
-                shared=fold,
-                route=route,
-                learn_route=self.fused_recv,
-            )
-            with fused_push_tail(tail) as result:
-                combine_input = experts.run_moe_core(dispatch_output=dispatch_output)
-            # the tail ran the push combine (and the shared add) inside the expert body
-            combined = result.out
-        else:
-            combine_input = experts.run_moe_core(dispatch_output=dispatch_output)
-        with use_symmetric_memory(
-            get_parallel().tp_group, disabled=not is_allocation_symmetric()
-        ):
-            if combined is None:
-                combined = self._combine(combine_input, sent)
-            final_hidden_states = combined[..., :origin_hidden_states_dim].contiguous()
-        if experts.reduce_results and (
-            experts.moe_tp_size > 1 or experts.moe_ep_size > 1
-        ):
-            # a folded shared output must not be summed again (SGLang builds these
-            # experts with reduce_results off)
-            assert fold is None or not fold.done
-            final_hidden_states = tensor_model_parallel_all_reduce(final_hidden_states)
-        return final_hidden_states
-
-    def _dispatch(
-        self, dispatcher, hidden_states: torch.Tensor, topk_output, rows: int
-    ):
-        """``FlashinferDispatcher.dispatch`` of a decode / verify forward with an NVFP4
-        payload (``layer_reasons``), on the push all-to-all. Returns the dispatch
-        output and what the combine needs."""
-        from sglang.srt.layers.moe.token_dispatcher.flashinfer import (
-            FlashinferDispatchOutput,
-        )
-        from sglang.srt.layers.moe.topk import StandardTopKOutput, TopKOutputChecker
-        from sglang.srt.layers.quantization.fp4_utils import fp4_quantize
-
-        output_dtype = hidden_states.dtype
-        hidden = hidden_states.shape[-1]
-        x = hidden_states
-        if TopKOutputChecker.format_is_bypassed(topk_output):
-            topk_output = topk_output.to_standard()
-        topk_ids = topk_output.topk_ids.to(torch.int32)
-        topk_weights = topk_output.topk_weights
-        global_scale = dispatcher.quant_config["input_global_scale"]
-        quant_scale = None
-        if x.shape[0] > 0 and self._quantizes_in_dispatch(x, global_scale):
-            quant_scale = global_scale.reshape(1)
-            x = x.contiguous()
-            x_sf = None
-        elif x.shape[0] > 0:
-            x, x_sf = fp4_quantize(x, global_scale, is_sf_swizzled_layout=False)
-        else:
-            x = torch.zeros(0, hidden // 2, dtype=torch.uint8, device=x.device)
-            x_sf = torch.zeros(0, hidden // 16, dtype=torch.uint8, device=x.device)
+        if self._sent is not None:
+            raise RuntimeError("push all-to-all round dispatched twice")
+        n = hidden_states.shape[0]
         # every source's own rows fit the receive slots it owns
-        assert rows >= x.shape[0], (rows, x.shape[0])
-        if x_sf is not None:
-            x_sf = x_sf.view(torch.uint8).reshape(x.shape[0], hidden // 16)
+        assert rows >= n, (rows, n)
+        weights = topk_weights.float()
+        quant_scale = None
+        if input_global_scale is not None and n > 0:
+            if hidden_states.dtype != torch.bfloat16:
+                raise TypeError(
+                    f"the push dispatch quantizes BF16 rows, got {hidden_states.dtype}"
+                )
+            x, x_sf = hidden_states.contiguous(), None
+            quant_scale = input_global_scale.reshape(1)
+        elif input_global_scale is not None:
+            # no rows to quantize: the packed NVFP4 form of none
+            hidden = hidden_states.shape[-1]
+            x = hidden_states.new_zeros((0, hidden // 2), dtype=torch.uint8)
+            x_sf = hidden_states.new_zeros((0, hidden // 16), dtype=torch.uint8)
+        else:
+            x = hidden_states
+            x_sf = hidden_states_scale.view(torch.uint8).reshape(n, -1)
         x, x_sf, ids_recv, weights_recv, route = push_dispatch(
             self.transport,
             x,
             x_sf,
             topk_ids,
-            topk_weights.float(),
+            weights,
             rows,
             quant_scale=quant_scale,
             early=False,
             route=self.fused_recv,
         )
-        output = FlashinferDispatchOutput(
-            x,
-            x_sf,
-            StandardTopKOutput(weights_recv, ids_recv, topk_output.router_logits),
-            None,
-            output_dtype,
-        )
-        return output, (ids_recv, topk_ids, rows, route)
-
-    def _quantizes_in_dispatch(self, x: torch.Tensor, global_scale) -> bool:
-        """Whether the push dispatch quantizes ``x`` (dp.push_fused_quant): BF16 rows
-        and one fp32 global scale, the same on every rank. Rank 0 logs each outcome
-        once."""
-        from sglang.srt.runtime_context import get_parallel
-
-        if not self.fused_quant:
-            return False
-        why = []
-        if x.dtype != torch.bfloat16:
-            why.append(f"the MoE input is {x.dtype}, not BF16")
-        if global_scale.dtype != torch.float32 or global_scale.numel() != 1:
-            why.append("the NVFP4 input global scale is not one fp32 value")
-        message = (
-            f"not applied: {'; '.join(why)}"
-            if why
-            else "engaged: the push dispatch quantizes the MoE input"
-        )
-        if message not in self._quant_logged:
-            self._quant_logged.add(message)
-            if get_parallel().tp_rank == 0:
-                logger.info(
-                    "NVIDIA megakernel: GLM-5.3 dp.push_fused_quant %s", message
+        self._sent = (ids_recv, topk_ids)
+        if self.fused_tail:
+            block = fused_push_tail(
+                PushTail(
+                    transport=self.transport,
+                    ids_recv=ids_recv,
+                    topk_ids=topk_ids,
+                    rows_per_src=rows,
+                    shared=self.fold,
+                    route=route,
+                    learn_route=self.fused_recv,
                 )
-        return not why
+            )
+            self._tail = (block, block.__enter__())
+        return Received(x, x_sf, weights_recv, ids_recv)
 
-    def _combine(self, combine_input, sent) -> torch.Tensor:
-        """The push combine of the expert body's output (``FlashinferDispatcher.combine``
-        after a push dispatch)."""
-        ids_recv, topk_ids, rows, _ = sent
-        hidden_states = combine_input.hidden_states
+    def close(self) -> None:
+        """Restore FlashInfer's finalize if the fused tail's block is open."""
+        if self._tail is not None:
+            (block, _), self._tail = self._tail, None
+            block.__exit__(None, None, None)
+
+    def combine(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        """This rank's rows: each row's expert outputs (``hidden_states``, the expert
+        body's BF16 output on the receive rows) summed in fp32 in rank order; with the
+        fused tail, the output its finalize already combined (``hidden_states`` then
+        unread)."""
+        if self._sent is None:
+            raise RuntimeError("push all-to-all combine without its dispatch")
+        tail, (ids_recv, topk_ids), self._sent = self._tail, self._sent, None
+        self.close()
+        if tail is not None and tail[1].out is not None:
+            return tail[1].out
         if hidden_states.dtype != torch.bfloat16:
             raise TypeError(
-                f"the push all-to-all combines BF16 expert output, got {hidden_states.dtype}"
+                "the push all-to-all combines BF16 expert output, got "
+                f"{hidden_states.dtype}"
             )
         return self.transport.combine(
-            hidden_states.contiguous(), ids_recv, topk_ids, rows
+            hidden_states.contiguous(), ids_recv, topk_ids, self.rows_per_src
+        )
+
+    def get_combine_input_buffer(self, dtype: torch.dtype) -> torch.Tensor:
+        raise RuntimeError(
+            "the push all-to-all has no combine input buffer (PushA2A declines a "
+            "runner that writes into FlashInfer's workspace)"
         )
 
 
-def layer_reasons(model) -> list[str]:
-    """This rank's reasons the MoE layers do not take the path ``PushMoe`` copies."""
-    from sglang.srt.layers.moe.utils import FlashinferA2ADispatchType
-    from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
+class PushA2A:
+    """``MegakernelSlots.moe_a2a_transport`` on the push transport (slot
+    ``dp.push_a2a``; ``fused_quant``: ``dp.push_fused_quant``; ``fused_tail``,
+    ``shared_add``, ``fused_recv``: ``dp.push_fused_tail``,
+    ``dp.push_fused_shared_add``, ``dp.push_fused_recv``). Decides from the round's
+    rows per source and the dispatcher's static facts, alike on every EP rank; a
+    declined round runs FlashInfer's all-to-all, its reason logged once. With
+    ``shared_add``, ``fold`` is ``MegakernelSlots.moe_shared_output_fold``."""
 
-    inner = model.model
-    reasons = []
-    for layer in inner.layers[inner.start_layer : inner.end_layer]:
-        moe = layer.mlp
-        if not isinstance(moe, DeepseekV2MoE):
-            continue
-        why = []
-        if moe.num_fused_shared_experts:
-            why.append("fused shared experts")
-        if moe._fuse_shared_experts_inside_sbo:
-            why.append("shared experts inside single-batch overlap")
-        if getattr(moe, "is_hash", False):
-            why.append("hash routing")
-        dispatcher = moe.experts.dispatcher
+    def __init__(
+        self,
+        transport,
+        *,
+        fused_quant: bool,
+        fused_tail: bool = False,
+        shared_add: bool = False,
+        fused_recv: bool = False,
+    ) -> None:
+        self.transport = transport
+        self.fused_quant = fused_quant
+        self.fused_tail = fused_tail
+        self.shared_add = shared_add and fused_tail
+        self.fused_recv = fused_recv and fused_tail
+        # the fold of the MoE call about to dispatch (moe_shared_output_fold runs
+        # right before it) and the last round, whose combine closes its tail
+        self._fold: Optional[SharedFold] = None
+        self._round: Optional[PushRound] = None
+
+    def fold(self, moe, shared_output, ready_event) -> Optional[SharedFold]:
+        """``MegakernelSlots.moe_shared_output_fold``: the fold of ``moe``'s next call
+        into its round's fused tail, or None (SGLang adds) for a shared output the
+        tail cannot add (BF16 [n, H] contiguous)."""
+        self._fold = None
         if (
-            getattr(dispatcher, "dispatch_type", None)
-            != FlashinferA2ADispatchType.NVFP4
+            shared_output.dtype != torch.bfloat16
+            or shared_output.dim() != 2
+            or not shared_output.is_contiguous()
         ):
-            why.append("the dispatch payload is not NVFP4")
-        elif (dispatcher.quant_config or {}).get("input_global_scale") is None:
-            why.append("no NVFP4 input global scale")
+            return None
+        self._fold = SharedFold(
+            addend=shared_output, ready=ready_event, dispatcher=moe.experts.dispatcher
+        )
+        return self._fold
+
+    def __call__(
+        self, dispatcher, runtime_max_tokens_per_rank: int
+    ) -> Optional[PushRound]:
+        # a fold belongs to the MoE call of its own dispatcher, whatever this round decides
+        fold, self._fold = self._fold, None
+        if fold is not None and fold.dispatcher is not dispatcher:
+            fold = None
+        last, self._round = self._round, None
+        if last is not None and last.tail_open:
+            last.close()
+            raise RuntimeError(
+                "a push all-to-all round's fused tail was left open (its combine never ran)"
+            )
+        rows = runtime_max_tokens_per_rank
+        if not self.transport.takes(rows):
+            _log_once(
+                logging.INFO,
+                f"dp.push_a2a: a round of {rows} rows per source runs FlashInfer's "
+                f"all-to-all (the push inbox holds 1-{self.transport.max_tokens})",
+            )
+            return None
+        why = dispatch_reasons(dispatcher)
         if why:
-            reasons.append(f"MoE layer {layer.layer_id}: {', '.join(why)}")
-    return reasons
+            _log_once(
+                logging.INFO,
+                "dp.push_a2a: a round runs FlashInfer's all-to-all: " + "; ".join(why),
+            )
+            return None
+        quantizes = False
+        if self.fused_quant:
+            why = quant_reasons(dispatcher)
+            quantizes = not why
+            _log_once(
+                logging.INFO,
+                "dp.push_fused_quant "
+                + (
+                    f"not applied: {'; '.join(why)}"
+                    if why
+                    else "engaged: the push dispatch quantizes the MoE input"
+                ),
+            )
+        self._round = PushRound(
+            self.transport,
+            rows,
+            quantizes_nvfp4=quantizes,
+            fused_tail=self.fused_tail,
+            fused_recv=self.fused_recv,
+            fold=fold,
+        )
+        return self._round

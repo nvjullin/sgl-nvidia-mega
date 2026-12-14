@@ -9,16 +9,14 @@ TP 1, or DP 8 x attention TP 4), the MoE expert-parallel over the whole TP group
 FlashInfer's one-sided NVLink all-to-all with the CuTe DSL runner (the NextN draft's MoE
 on TRT-LLM), MTP with top-1 drafts.
 
-The built object (``executor.DpVerify``) runs the target's captured verify steps as
-step groups whose stock bodies reproduce SGLang's forward bit for bit, each group on
-its kernels where a slot serves it. Admission names every reason a setup is refused.
+The built objects (``executor.DpVerify``, ``draft.DpDraft``) run SGLang's own target
+verify and draft forwards, with this package's kernels in SGLang's slots
+(``MegakernelSlots``, ``dp.slots``). Admission names every reason a setup is refused.
 """
 
 from __future__ import annotations
 
 import logging
-
-import torch
 
 logger = logging.getLogger(__name__)
 
@@ -27,27 +25,15 @@ SGLANG_READS = {
     "srt/runtime_context.py": (
         "get_parallel",
         "tp_rank",
+        '"tp_group"',
         '"attn_tp_size"',
         "get_exec",
     ),
     "srt/model_executor/cuda_graph_config.py": ("decode", "bs", "max_bs"),
-    "srt/kernel_plugins/nvidia/binding.py": (
-        "device_isa",
-        # binding_lacks: RELAYOUT and KV_WRITE
-        "MegakernelBinding",
-        "relayout_weights",
-        "WriteView",
-        "DsaView",
-        "kv_store_layout",
-    ),
+    "srt/kernel_plugins/nvidia/binding.py": ("device_isa",),
     # BuildContext
-    "kernels/plugin_kernels/nvidia/spec.py": (
-        "widths",
-        "binding",
-        "tokens_per_request",
-    ),
-    # the loaded target (model_reasons)
-    "srt/models/deepseek_v2.py": ("model", "llama_4_scaling_config"),
+    "kernels/plugin_kernels/nvidia/spec.py": ("widths", "tokens_per_request"),
+    "srt/models/deepseek_v2.py": ("config",),
     # the parallel state and the server arguments config_reasons checks (SERVER_ARGS)
     "srt/arg_groups/fields/*.py": (
         "attn_dp_enabled",
@@ -120,15 +106,14 @@ SERVER_ARGS = {
     "enable_dp_lm_head": frozenset(_OFF),
     "disable_cuda_graph": frozenset(_OFF),
     "disable_decode_cuda_graph": frozenset(_OFF),
-    # the MoE layer's copy (dp.moe) runs the router and the shared experts as the
-    # non-deterministic, non-overlapped decode path does
+    # the slots change the arithmetic (router GEMM, combine order, sparse MLA)
     "enable_deterministic_inference": frozenset(_OFF),
+    # the push all-to-all serves one MoE round at a time: two micro-batches would
+    # interleave their rounds
     "enable_two_batch_overlap": frozenset(_OFF),
     "enable_single_batch_overlap": frozenset(_OFF),
 }
 ENV = {"SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO": False}
-# the slots that put the NextN draft's MoE layer on dp.moe.PushMoe (dp.draft)
-DRAFT_MOE_SLOTS = frozenset({"dp.router_tiny_gemm", "dp.router_mask_padded_rows"})
 
 
 def attention_tp_size(cfg) -> int:
@@ -177,47 +162,6 @@ def config_reasons(cfg, hf_config) -> list[str]:
     return [f"glm5_3/dp: {r}" for r in reasons] + runtime.slot_reasons()
 
 
-def model_reasons(model) -> list[str]:
-    """This rank's reasons the loaded target or draft cannot run, at load."""
-    if type(model).__name__ == "GlmMoeDsaForCausalLMNextN":
-        from sgl_nvidia_mega.glm5_3.dp import draft, router
-        from sgl_nvidia_mega.glm5_3.runtime import SLOTS
-
-        reasons = []
-        if SLOTS & DRAFT_MOE_SLOTS:
-            reasons += draft.layer_reasons(model)
-        if router.SLOT in SLOTS:
-            reasons += [f"slot {router.SLOT}: {r}" for r in router.refusals(model)]
-        return [f"glm5_3/dp: {r}" for r in reasons]
-    inner = getattr(model, "model", None)
-    if type(inner).__name__ != "DeepseekV2Model":
-        return [
-            f"glm5_3/dp: the decoder is {type(inner).__name__}, not DeepseekV2Model"
-        ]
-    if getattr(inner, "llama_4_scaling_config", None) is not None:
-        # the step's copy of DeepseekV2Model.forward passes no attention scaling
-        return ["glm5_3/dp: Llama-4 attention scaling"]
-    from sgl_nvidia_mega.glm5_3.dp import moe
-    from sgl_nvidia_mega.glm5_3.runtime import DP_SLOTS, SLOTS
-
-    reasons = []
-    if SLOTS & set(DP_SLOTS):
-        reasons += moe.layer_reasons(model)
-    if "dp.shared_gate_up_silu" in SLOTS:
-        from sgl_nvidia_mega.glm5_3.dp import shared_mlp
-
-        # a declined slot (build_target logs why) runs no layer, so it refuses none
-        if shared_mlp.declined() is None:
-            reasons += [
-                f"slot dp.shared_gate_up_silu: {r}" for r in shared_mlp.refusals(model)
-            ]
-    from sgl_nvidia_mega.glm5_3.dp import router
-
-    if router.SLOT in SLOTS:
-        reasons += [f"slot {router.SLOT}: {r}" for r in router.refusals(model)]
-    return [f"glm5_3/dp: {r}" for r in reasons]
-
-
 def captured_widths(widths, tokens_per_request: int) -> tuple:
     """The ``widths`` SGLang's decode CUDA graphs capture: a decode batch size times
     ``tokens_per_request`` (the target verify graph of each decode batch size)."""
@@ -227,30 +171,6 @@ def captured_widths(widths, tokens_per_request: int) -> tuple:
     sizes = set(decode.bs or ()) or set(range(1, int(decode.max_bs or 0) + 1))
     captured = {bs * tokens_per_request for bs in sizes}
     return tuple(w for w in widths if w in captured)
-
-
-# SGLang's megakernel binding members that DP slots read beyond the DSA view: the
-# build's weight relayout (dp.qkv_a), and the forward's KV write slots and
-# KV row layout (dp.uk_qpack). On an SGLang without them, those slots decline (logged).
-RELAYOUT = ("MegakernelBinding.relayout_weights",)
-KV_WRITE = ("WriteView", "DsaView.kv_store_layout")
-
-
-def binding_lacks(members) -> list[str]:
-    """Why this SGLang's megakernel binding cannot serve a slot that reads ``members``
-    (``Owner.member``, or a name of the binding module), empty when it can; the same on
-    every rank."""
-    import importlib
-
-    binding = importlib.import_module("sglang.srt.kernel_plugins.nvidia.binding")
-    missing = []
-    for member in members:
-        owner, _, name = member.rpartition(".")
-        if not hasattr(getattr(binding, owner, None) if owner else binding, name):
-            missing.append(member)
-    if missing:
-        return [f"SGLang's megakernel binding has no {', '.join(missing)}"]
-    return []
 
 
 def is_dp_attention(cfg=None) -> bool:
@@ -263,241 +183,262 @@ def is_dp_attention(cfg=None) -> bool:
     return bool(get_parallel().attn_dp_enabled)
 
 
-def _attention_tp(model, ctx, widths, rank0):
-    """(hops, attention-TP collectives or None, attention group or None) of the target's
-    verify step: SGLang's boundary at attention TP 1; above it ``hops.TpHops``, with the
-    push collectives, the merged qkv_a projection and its push, the o_proj push and the
-    attention kernels of the requested slots that the setup takes (each not applied is
-    logged)."""
-    from sglang.srt.runtime_context import get_parallel
+def _log(rank0: bool, msg: str, *args) -> None:
+    if rank0:
+        logger.info("NVIDIA megakernel: GLM-5.3 " + msg, *args)
 
-    from sgl_nvidia_mega.glm5_3.dp import qkv_a
-    from sgl_nvidia_mega.glm5_3.dp.attention import build_attention, oproj_push_gemm
-    from sgl_nvidia_mega.glm5_3.dp.hops import build_hops, tp_hops_reason
+
+def moe_rows(widths, attn_tp: int) -> list:
+    """The MoE input's row counts of steps of ``widths`` group rows: a width's rows over
+    the attention TP ranks (rounded either way, as the boundary pads)."""
+    return sorted(
+        ({w // attn_tp for w in widths} | {-(-w // attn_tp) for w in widths}) - {0}
+    )
+
+
+def router_mask(model, rows, rank0) -> bool:
+    """With slot ``dp.router_mask_padded_rows``: SGLang's router masks the padded rows
+    in its own launch (``router.warm`` compiles it at the MoE input's ``rows``)."""
+    from sgl_nvidia_mega.glm5_3.dp import router
     from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
-    parallel = get_parallel()
-    if tp_hops_reason(parallel) is not None:
-        hops, _ = build_hops(parallel, SLOTS, widths)
-        return hops, None, None
+    if router.SLOT not in SLOTS:
+        return False
+    _log(rank0, "%s", router.warm(model, rows))
+    return True
+
+
+def _shared_gate_up(model, widths, parallel, rank0):
+    """The shared experts' fused gate_up + SiLU-mul (slot ``dp.shared_gate_up_silu``,
+    ``shared_mlp.SharedGateUpSilu``) at the MoE input's row counts, or None (logged)."""
+    from sgl_nvidia_mega.glm5_3.dp import shared_mlp
+    from sgl_nvidia_mega.glm5_3.runtime import SLOTS
+
+    if shared_mlp.SLOT not in SLOTS:
+        return None
+    why = shared_mlp.declined()
+    why = [why] if why is not None else shared_mlp.refusals(model)
+    if why:
+        _log(rank0, "%s not applied: %s", shared_mlp.SLOT, "; ".join(why))
+        return None
+    shared = shared_mlp.build(model, moe_rows(widths, parallel.attn_tp_size))
+    _log(rank0, "%s", shared.summary())
+    return shared
+
+
+def _qkv_a(model, ctx, parallel, slots, rank0):
+    """(gather, push GEMM flags) of the opt-in qkv_a slots (``dp.qkv_a``): whether the
+    target's layers project their slice and gather it, and the ``AttnTpPush`` flags of
+    its push GEMM ({}: none); each slot not applied is logged."""
+    from sgl_nvidia_mega.glm5_3.dp import collectives, qkv_a
+
+    if qkv_a.GATHER_SLOT not in slots:
+        return False, {}
+    why = [] if parallel.attn_tp_size > 1 else ["attention TP 1"]
+    if ctx.binding is None:
+        why.append("SGLang passed no binding (its relayout_weights moves the weights)")
+    why += qkv_a.setup_reasons(parallel, model.config) + qkv_a.layer_reasons(model)
+    if why:
+        _log(rank0, "%s not applied: %s", qkv_a.GATHER_SLOT, "; ".join(why))
+        return False, {}
+    if qkv_a.PUSH_SLOT not in slots:
+        return True, {}
+    why = collectives.tp_reason(parallel)
+    if why is not None:
+        _log(rank0, "%s not applied: %s", qkv_a.PUSH_SLOT, why)
+        return True, {}
+    import torch
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    return True, dict(
+        qkv_a_push=qkv_a.push_gemm(device), qkv_a_push_norms=True, early_pdl=True
+    )
+
+
+def _qkv_a_fields(model, ctx, parallel, widths, push, flags, slots, rank0) -> dict:
+    """The table fields of the qkv_a gather (and its push and early norms): the target's
+    layers project their slice with the merged weight and gather it."""
+    from sgl_nvidia_mega.glm5_3.dp import qkv_a
+
     world = parallel.attn_tp_size
-    gather = qkv_a.GATHER_SLOT in SLOTS
-    if gather:
-        why = (
-            qkv_a.setup_reasons(parallel, model.config)
-            + qkv_a.layer_reasons(model)
-            + binding_lacks(RELAYOUT)
-        )
-        if why:
-            gather = False
-            if rank0:
-                logger.info(
-                    "NVIDIA megakernel: GLM-5.3 %s not applied: %s",
-                    qkv_a.GATHER_SLOT,
-                    "; ".join(why),
-                )
-    pushes = "dp.attn_tp_push" in SLOTS
-    flags = {}
-    if gather and pushes and qkv_a.PUSH_SLOT in SLOTS:
-        flags.update(
-            qkv_a_push=qkv_a.push_gemm(
-                torch.device("cuda", torch.cuda.current_device())
-            ),
-            qkv_a_push_norms=True,
-            early_pdl=True,
-        )
-    if pushes and "dp.attn_tp_oproj_push" in SLOTS:
-        if "dp.attn_tp_fused_rs_norm" in SLOTS:
-            flags["oproj_push"] = oproj_push_gemm(model, widths, world, rank0=rank0)
-    slice_inputs = frozenset()
-    if gather:
-        mm = model.model
-        slice_inputs = frozenset(
-            mm.layers[i].self_attn.layer_id for i in range(mm.start_layer, mm.end_layer)
-        )
-    hops, collectives = build_hops(
-        parallel, SLOTS, widths, slice_inputs=slice_inputs, **flags
+    pushes = bool(flags) and push is not None
+    # the push GEMM projects this rank's rows of a width
+    push_rows = (
+        sorted({w // world for w in widths if w % world == 0} - {0}) if pushes else None
     )
-    if collectives is not None and rank0:
-        logger.info("NVIDIA megakernel: GLM-5.3 %s", collectives.summary())
-    qkv = push_rows = None
-    if gather:
-        # the push GEMM projects this rank's rows of a width
-        push_rows = (
-            sorted({w // world for w in widths if w % world == 0} - {0})
-            if "qkv_a_push" in flags
-            else None
-        )
-        qkv = qkv_a.build(
-            model, ctx.binding, collectives=collectives, push_rows=push_rows
-        )
+    qkv = qkv_a.build(
+        model,
+        ctx.binding,
+        gather=None if push is None else push.all_gather,
+        push=None if push is None else push.push,
+        push_rows=push_rows,
+    )
+    _log(
+        rank0,
+        "%s: %d layers project their rows' slice with [fused_qkv_a | indexer wk + gate] and gather the projection%s",
+        qkv_a.GATHER_SLOT,
+        len(qkv.layers),
+        " (pushed from the GEMM)" if push_rows else "",
+    )
+    fields = dict(
+        attn_input_on_slices=True,
+        mla_qkv_latent=qkv.latent,
+        mla_qk_norms=qkv.qk_norms,
+        indexer_key_gate=qkv.key_gate,
+    )
+    if qkv_a.EARLY_NORM_SLOT in slots:
+        if push_rows:
+            early = qkv_a.build_early_norm(model, qkv.layers, model.config.hidden_size)
+            fields["rmsnorm_pdl_trigger_at_start"] = early
+            _log(
+                rank0,
+                "%s: %d layers' input norms trigger the qkv_a push GEMM at their start",
+                qkv_a.EARLY_NORM_SLOT,
+                len(early),
+            )
+        else:
+            _log(rank0, "%s not applied: no qkv_a push GEMM", qkv_a.EARLY_NORM_SLOT)
+    return fields
+
+
+def _push_tail_flags(slots, rank0) -> dict:
+    """The fused-tail flags of the push all-to-all (``dp.push_tail``): the slots requested
+    that this FlashInfer's CuTe DSL MoE can take (each not applied is logged). Every rank
+    decides alike: they run one FlashInfer."""
+    from sgl_nvidia_mega.glm5_3.dp import push_tail
+
+    if "dp.push_fused_tail" not in slots:
+        return {}
+    why = push_tail.hook_reason()
+    if why is not None:
         if rank0:
-            logger.info(
-                "NVIDIA megakernel: GLM-5.3 %s: %d layers project their rows' slice "
-                "with [fused_qkv_a | indexer wk + gate] and gather the projection%s",
-                qkv_a.GATHER_SLOT,
-                len(qkv.layers),
-                " (pushed from the GEMM)" if push_rows else "",
+            logger.warning(
+                "NVIDIA megakernel: GLM-5.3 dp.push_fused_tail not applied: %s", why
             )
-    attention = build_attention(
-        model, SLOTS, widths, rank0=rank0, qkv=qkv, collectives=collectives
+        return {}
+    flags = dict(
+        fused_tail=True,
+        shared_add="dp.push_fused_shared_add" in slots,
+        fused_recv=False,
     )
-    if EARLY_NORM_SLOT in SLOTS:
-        _early_norm(model, hops, attention, flags, push_rows, rank0)
-    return hops, collectives, attention
-
-
-# the input add + RMSNorm of a qkv_a push layer triggers the push GEMM at its start
-# (dp.hops.TpHops.early_norm)
-EARLY_NORM_SLOT = "dp.attn_tp_input_norm_early"
-
-
-def _early_norm(model, hops, attention, flags, push_rows, rank0) -> None:
-    """Set ``hops.early_norm`` for the layers whose input norm is SGLang's JIT fused add
-    + RMSNorm (``rmsnorm_early.reasons``), compiled for the slice rows the qkv_a push
-    projects; logs what it serves or why not."""
-    from sgl_nvidia_mega.glm5_3.sm103.attn_tp import rmsnorm_early
-
-    why = []
-    if "qkv_a_push" not in flags or not push_rows:
-        why.append("no qkv_a push GEMM")
-    elif attention is None or not hasattr(attention, "pushes_qkv_a"):
-        why.append("no attention copy")
-    layers = set()
-    if not why:
-        mm = model.model
-        for i in range(mm.start_layer, mm.end_layer):
-            layer = mm.layers[i]
-            if layer.self_attn.layer_id not in hops.slice_inputs:
-                continue
-            refused = rmsnorm_early.reasons(layer.input_layernorm, torch.bfloat16)
-            if refused:
-                why.append(f"layer {layer.self_attn.layer_id}: {'; '.join(refused)}")
-            else:
-                layers.add(layer.self_attn.layer_id)
-    if layers:
-        built = rmsnorm_early.build(model.config.hidden_size, torch.bfloat16, push_rows)
-        hops.early_norm = (frozenset(layers), attention.pushes_qkv_a)
-    if rank0:
-        logger.info(
-            "NVIDIA megakernel: GLM-5.3 %s: %s",
-            EARLY_NORM_SLOT,
-            (
-                f"{len(layers)} layers' input norms trigger the qkv_a push GEMM at their "
-                f"start ({built})"
-                if layers
-                else "not applied"
+    if "dp.push_fused_recv" in slots:
+        why = push_tail.route_hook_reason()
+        if why is not None and rank0:
+            logger.warning(
+                "NVIDIA megakernel: GLM-5.3 dp.push_fused_recv not applied: %s", why
             )
-            + (f"; not applied: {'; '.join(why)}" if why else ""),
-        )
+        flags["fused_recv"] = why is None
+    return flags
+
+
+def _indexer_split(model, ctx, widths, slots, rank0):
+    """The opt-in indexer top-k split (``dp.indexer_split``, not built), or None."""
+    from sgl_nvidia_mega.glm5_3.dp import indexer_split
+
+    if indexer_split.SLOT not in slots:
+        return None
+    first = indexer_split.first_indexer_layer(model)
+    if first is None:
+        _log(rank0, "%s not applied: no layer runs the indexer", indexer_split.SLOT)
+        return None
+    return indexer_split.create(
+        widths=widths, rows_per_req=ctx.tokens_per_request, first_layer=first
+    )
 
 
 def build_target(model, hf_config, ctx):
-    """The target's verify step under DP attention (``executor.DpVerify``): every
-    width on the MoE slots built (``moe.PushMoe``), the other groups stock. Runs
-    before the KV cache is sized: allocates the push all-to-all's inbox (a collective
-    on the EP group)."""
+    """The target's verify step under DP attention (``executor.DpVerify``): the slots of
+    ``runtime.SLOTS`` that the setup takes, each built for the captured widths (each one
+    not applied is logged). Runs before the KV cache is sized: the push all-to-all's inbox
+    and the attention-TP push collectives' workspace are collectives on their groups."""
     from sglang.srt.runtime_context import get_parallel
 
-    from sgl_nvidia_mega.glm5_3.dp import moe
-    from sgl_nvidia_mega.glm5_3.dp.executor import DpProviders, DpVerify
+    from sgl_nvidia_mega.glm5_3.dp import attention, collectives, moe
+    from sgl_nvidia_mega.glm5_3.dp.executor import DpVerify
+    from sgl_nvidia_mega.glm5_3.dp.slots import table
     from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
-    rank0 = get_parallel().tp_rank == 0
+    parallel = get_parallel()
+    rank0 = parallel.tp_rank == 0
     # only the captured widths: SGLang offers every multiple of the request's rows up to
     # MAX_ROWS, and only captured verify graphs run the step
     widths = captured_widths(ctx.widths, ctx.tokens_per_request)
-    transport = None
+    fields = {}
     if "dp.push_a2a" in SLOTS:
-        from sgl_nvidia_mega.glm5_3.dp.transport import PushA2ATransport
-
-        config = model.config
-        transport = PushA2ATransport(
-            get_parallel().tp_group,
-            hidden_size=config.hidden_size,
-            num_experts=config.n_routed_experts,
-            top_k=config.num_experts_per_tok,
-            max_tokens=moe.PUSH_MAX_ROWS,
-        )
-        transport.build()
-    router_rows = (
-        moe.ROUTER_TINY_GEMM_MAX_ROWS if "dp.router_tiny_gemm" in SLOTS else None
-    )
-    if router_rows is not None and get_parallel().tp_rank == 0:
-        logger.info("NVIDIA megakernel: GLM-5.3 %s", moe.router_tiny_gemm_summary())
-    # the MoE input's rows: a width's rows over the attention TP ranks (rounded either
-    # way, as the boundary pads)
-    attn_tp = get_parallel().attn_tp_size
-    moe_rows = sorted(
-        ({w // attn_tp for w in widths} | {-(-w // attn_tp) for w in widths}) - {0}
-    )
-    shared = None
-    if "dp.shared_gate_up_silu" in SLOTS:
-        from sgl_nvidia_mega.glm5_3.dp import shared_mlp
-
-        declined = shared_mlp.declined()
-        if declined is not None:
-            if rank0:
-                logger.warning(
-                    "NVIDIA megakernel: GLM-5.3 dp.shared_gate_up_silu declined, the "
-                    "shared expert runs SGLang's GEMM and activation: %s",
-                    declined,
-                )
+        why = moe.push_reasons(model)
+        if why:
+            _log(rank0, "dp.push_a2a not applied: %s", "; ".join(why))
         else:
-            shared = shared_mlp.build(model, moe_rows)
-            if rank0:
-                logger.info("NVIDIA megakernel: GLM-5.3 %s", shared.summary())
-    mask_padded_rows = "dp.router_mask_padded_rows" in SLOTS
-    if mask_padded_rows:
-        from sgl_nvidia_mega.glm5_3.dp import router
+            from sgl_nvidia_mega.glm5_3.dp.transport import PushA2ATransport
 
-        done = router.build(model, moe_rows)
-        if rank0:
-            logger.info("NVIDIA megakernel: GLM-5.3 %s", done)
+            config = model.config
+            transport = PushA2ATransport(
+                parallel.tp_group,
+                hidden_size=config.hidden_size,
+                num_experts=config.n_routed_experts,
+                top_k=config.num_experts_per_tok,
+                max_tokens=moe.PUSH_MAX_ROWS,
+            )
+            transport.build()
+            push_a2a = moe.PushA2A(
+                transport,
+                fused_quant="dp.push_fused_quant" in SLOTS,
+                **_push_tail_flags(SLOTS, rank0),
+            )
+            fields["moe_a2a_transport"] = push_a2a
+            if push_a2a.shared_add:
+                fields["moe_shared_output_fold"] = push_a2a.fold
+    if "dp.router_tiny_gemm" in SLOTS:
+        fields["router_tiny_gemm_max_rows"] = moe.ROUTER_TINY_GEMM_MAX_ROWS
+        _log(rank0, "%s", moe.router_tiny_gemm_summary())
+    fields["moe_router_masks_padded_rows"] = (
+        router_mask(model, moe_rows(widths, parallel.attn_tp_size), rank0) or None
+    )
+    fields["mlp_gate_up_act"] = _shared_gate_up(model, widths, parallel, rank0)
+    # the o_proj push needs the push collectives' fused RS + norm, which receives it
+    oproj = None
     if (
-        transport is not None
-        or router_rows is not None
-        or shared is not None
-        or mask_padded_rows
+        attention.OPROJ_PUSH_SLOT in SLOTS
+        and "dp.attn_tp_fused_rs_norm" in SLOTS
+        and collectives.tp_reason(parallel) is None
     ):
-        fused_tail = transport is not None and "dp.push_fused_tail" in SLOTS
-        fused_recv = fused_tail and "dp.push_fused_recv" in SLOTS
-        if fused_tail:
-            # every rank decides alike: they run one FlashInfer
-            from sgl_nvidia_mega.glm5_3.dp import push_tail
-
-            slot, why = "dp.push_fused_tail", push_tail.hook_reason()
-            if why is not None:
-                fused_tail = fused_recv = False
-            elif fused_recv:
-                slot, why = "dp.push_fused_recv", push_tail.route_hook_reason()
-                fused_recv = why is None
-            if why is not None and rank0:
-                logger.warning(
-                    "NVIDIA megakernel: GLM-5.3 %s not applied: %s", slot, why
-                )
-        mlp = moe.PushMoe(
-            transport,
-            router_rows=router_rows,
-            fused_quant="dp.push_fused_quant" in SLOTS,
-            fused_tail=fused_tail,
-            shared_add=fused_tail and "dp.push_fused_shared_add" in SLOTS,
-            fused_recv=fused_recv,
-            shared_mlp=shared,
-            mask_padded_rows=mask_padded_rows,
+        oproj = attention.oproj_push_gemm(model, widths, parallel.attn_tp_size)
+    gather_qkv_a, qkv_a_flags = _qkv_a(model, ctx, parallel, SLOTS, rank0)
+    split = _indexer_split(model, ctx, widths, SLOTS, rank0)
+    # the split's top-k all-gather runs on the push collectives at its own row counts
+    rows = sorted(set(widths) | (split.gathered_rows() if split is not None else set()))
+    push = collectives.build(parallel, SLOTS, rows, oproj_push=oproj, **qkv_a_flags)
+    if push is not None:
+        fields["attn_tp_collectives"] = push
+        _log(rank0, "%s", push.push.summary())
+        if oproj is not None:
+            fields["attention_output_projection"] = attention.OprojPushSlot(
+                push.push, attention.oproj_norms(model)
+            )
+    fields["mla_query_kv_write"] = attention.build_uk_qpack(
+        model, SLOTS, widths, role="target"
+    )
+    fields["sparse_mla_decode"] = attention.build_kmla(
+        model, SLOTS, widths, modes=("target_verify",), role="target"
+    )
+    fields["topk_v2_paged_kernel"] = attention.build_topk_discard(SLOTS)
+    if gather_qkv_a:
+        fields.update(
+            _qkv_a_fields(model, ctx, parallel, widths, push, qkv_a_flags, SLOTS, rank0)
         )
-    else:
-        mlp = None
-    # at attention TP > 1 the step holds the residual (dp.hops.TpHops), on the
-    # attention-TP push collectives with dp.attn_tp_push; the attention slots' kernels
-    hops, collectives, attention = _attention_tp(model, ctx, widths, rank0)
-    groups = {"hops": hops}
-    if mlp is not None:
-        groups["mlp"] = mlp
-    if attention is not None:
-        groups["attention"] = attention
-    providers = {w: DpProviders(**groups) for w in widths}
-    built = DpVerify(model, providers, widths=widths)
-    if rank0:
-        logger.info("NVIDIA megakernel: GLM-5.3 %s", built.summary())
+    if split is not None:
+        import torch
+
+        split.gather = None if push is None else push.all_gather
+        split.build(device=torch.device("cuda", torch.cuda.current_device()))
+        fields["indexer_paged_topk"] = split
+    slots = table(**fields)
+    on = sorted(k for k, v in fields.items() if v is not None)
+    summary = "DP attention: " + (
+        f"verify widths {list(widths)} on slots {on}"
+        if slots is not None
+        else "SGLang's verify step (no slot built)"
+    )
+    built = DpVerify(slots, widths=widths, summary=summary)
+    _log(rank0, "%s", built.summary())
     return built

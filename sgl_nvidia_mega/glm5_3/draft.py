@@ -121,7 +121,8 @@ def _model_disable_reasons(model, hf_config) -> list[str]:
     from sgl_nvidia_mega.glm5_3 import dp
 
     if dp.is_dp_attention():
-        return dp.model_reasons(model)
+        # the DP-attention build checks the loaded draft per slot (dp.draft.build_draft)
+        return []
     if target._tp_size() == target.SM107_TP_SIZE:
         from sgl_nvidia_mega.glm5_3 import sm107
 

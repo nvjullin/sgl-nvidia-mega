@@ -3,9 +3,10 @@
 """Attention-TP reduce-scatter and all-gather of the DP-attention step over one-round push kernels.
 
 With attention TP inside DP attention, every layer reduce-scatters the attention output over the attention-TP
-group and all-gathers the next attention's input. ``AttnTpPush`` runs both as Lamport push kernels
-(``sm103/attn_tp/sp_push.cuh``: one kernel, one round, no barrier) when the tensor fits a push slot, and
-declines before any launch otherwise (the caller then runs NCCL). On top of the plain collectives:
+group and all-gathers the next attention's input. ``AttnTpPush`` runs both as SGLang's one-round Lamport
+push kernels (``sp_collective``, with a bounded wait) when the tensor fits a push slot, and declines before
+any launch otherwise (the caller then runs NCCL). On top of the plain collectives, this package's kernels
+(``sm103/attn_tp/sp_push.cuh``, on the same workspace and protocol):
 
 - the fused reduce-scatter + residual add + RMSNorm (one CTA per row; 3-CTA clusters at width 6144 on SM100);
 - the qkv_a projection pushing its rows into the all-gather from its GEMM epilogue (``PushGemm``), whose
@@ -47,6 +48,7 @@ from typing import (
 
 import torch
 
+from sgl_nvidia_mega.glm5_3.dp import WAIT_TIMEOUT_NS
 from sgl_nvidia_mega.glm5_3.sm103.attn_tp import sp_push
 
 if TYPE_CHECKING:
@@ -77,6 +79,21 @@ SGLANG_READS = {
         "device",
     ),
     "srt/runtime_context.py": ("get_parallel",),
+    # the plain reduce-scatter and all-gathers: SGLang's SP collectives with a bounded
+    # wait, over this group's communicator (registered at build)
+    "kernels/ops/communication/sp_collective.py": (
+        "Tuning",
+        "try_register_comm",
+        "try_register_comm(world_size)",
+        "precompile",
+        "precompile(wait_timeout_ns)",
+        "reduce_scatter_res",
+        "reduce_scatter_res(wait_timeout_ns)",
+        "all_gather",
+        "all_gather(wait_timeout_ns)",
+        "all_gather_push",
+        "all_gather_push(wait_timeout_ns)",
+    ),
     "srt/arg_groups/fields/*.py": ("attn_tp_group",),
     "srt/layers/layernorm.py": (
         "RMSNorm",
@@ -351,6 +368,10 @@ class AttnTpPush:
         self.pending: Optional[torch.Tensor] = None
         self._rows: FrozenSet[int] = frozenset()
         self._comm = None
+        # one provider object for SGLang's SP-collective registry (it keys on identity)
+        self._comm_provider = lambda: self._comm
+        # whether the plain collectives run SGLang's SP collectives (set at build)
+        self._sp_ops = False
         self._slot_stride = 0
         self._mc_base: Optional[int] = None
         self._epoch_ptr = 0
@@ -366,14 +387,18 @@ class AttnTpPush:
         owner table. Callable again to add row counts. Raises during CUDA-graph capture."""
         if torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
             raise RuntimeError(
-                "the attention-TP push collectives build at the megakernel build, not during CUDA-graph "
-                "capture"
+                "the attention-TP push collectives build at the megakernel build, not during CUDA-graph capture"
             )
         rows = frozenset(int(r) for r in rows)
         if any(r < 1 for r in rows):
             raise ValueError(f"row counts must be positive, got {sorted(rows)}")
         sp_push.build(self.world_size)
         if self._comm is None:
+            from sglang.kernels.ops.communication.sp_collective import (
+                precompile,
+                try_register_comm,
+            )
+
             lease = self._lease
             data, control = lease.data, lease.control
             slots = data.push_slots
@@ -390,6 +415,18 @@ class AttnTpPush:
                 device=slots[self.rank].device,
             )
             self._comm = lease.get_communicator()
+            # SGLang's SP collectives launch over the one communicator registered for a world size
+            if try_register_comm(self._comm_provider, world_size=self.world_size):
+                self._sp_ops = True
+                # the bounded-wait module, compiled now rather than inside a step
+                precompile(self.world_size, wait_timeout_ns=WAIT_TIMEOUT_NS)
+            else:
+                self._log_once(
+                    "sp_ops",
+                    "attention-TP reduce-scatter and all-gather run on NCCL: SGLang's SP collectives "
+                    "already serve another TP %d group in this process",
+                    self.world_size,
+                )
         self._rows = self._rows | rows
         return self.summary()
 
@@ -408,6 +445,10 @@ class AttnTpPush:
         if self._oproj_push is not None:
             parts.append("o_proj push")
         return "; ".join(parts) + f"; group rows {sorted(self._rows)})"
+
+    def serves(self, rows: int) -> bool:
+        """Whether ``build`` covered ``rows`` group rows (host state only)."""
+        return self._comm is not None and rows in self._rows
 
     def _check_built(self) -> None:
         if self._comm is None:
@@ -443,12 +484,20 @@ class AttnTpPush:
             return False
         self._check_no_pending()
         self._check_rows(input.shape[0])
-        sp_push.reduce_scatter(
+        if not self._sp_ops:
+            return False
+        # SGLang's Tuning shadows this module's (sp_push's) inside the method
+        from sglang.kernels.ops.communication.sp_collective import (
+            Tuning,
+            reduce_scatter_res,
+        )
+
+        reduce_scatter_res(
             self.world_size,
-            self._comm,
             input,
             output,
             tuning=Tuning(_NUM_BLOCKS, _WIDE_BLOCK_SIZE),
+            wait_timeout_ns=WAIT_TIMEOUT_NS,
         )
         return True
 
@@ -459,22 +508,29 @@ class AttnTpPush:
             return False
         self._check_no_pending()
         self._check_rows(output.shape[0])
+        if not self._sp_ops:
+            return False
+        # SGLang's Tuning shadows this module's (sp_push's) inside the method
+        from sglang.kernels.ops.communication.sp_collective import (
+            Tuning,
+            all_gather,
+            all_gather_push,
+        )
+
         if self.has_multicast:
-            sp_push.all_gather(
-                self.world_size,
-                self._comm,
-                input,
-                output,
-                tuning=multicast_all_gather_tuning(input, self.world_size),
+            gather, tuning = (
+                all_gather,
+                multicast_all_gather_tuning(input, self.world_size),
             )
         else:
-            sp_push.all_gather_push(
-                self.world_size,
-                self._comm,
-                input,
-                output,
-                tuning=Tuning(_NUM_BLOCKS, _BLOCK_SIZE),
-            )
+            gather, tuning = all_gather_push, (_NUM_BLOCKS, _BLOCK_SIZE)
+        gather(
+            self.world_size,
+            input,
+            output,
+            tuning=Tuning(*tuning),
+            wait_timeout_ns=WAIT_TIMEOUT_NS,
+        )
         return True
 
     # all-gather of pushed shards ---------------------------------------------------------------------------
@@ -688,8 +744,7 @@ class AttnTpPush:
         )
         self._log_once(
             ("fused_rs_norm", output.shape[1], cluster_size),
-            "attention-TP reduce-scatter + residual add + RMSNorm in one push kernel (attention TP %d, "
-            "width %d, %s)",
+            "attention-TP reduce-scatter + residual add + RMSNorm in one push kernel (attention TP %d, width %d, %s)",
             world,
             output.shape[1],
             f"{cluster_size}-CTA cluster per row"

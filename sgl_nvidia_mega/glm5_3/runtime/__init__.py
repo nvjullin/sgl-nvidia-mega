@@ -68,12 +68,12 @@ LL_SLOTS = (
     "ll.gemm.shared_down",
 )
 SHIPPED_SLOTS += LL_SLOTS
-# The DP-attention verify step's kernels (glm5_3/dp): the MoE dispatch and combine by
-# one-way pushes over symmetric memory, and the MoE router GEMM on the tiny GEMM up to
-# dp.moe.ROUTER_TINY_GEMM_MAX_ROWS rows
+# The DP-attention steps' kernels (glm5_3/dp), each filling one of SGLang's slots in its
+# own forward (dp.slots): the MoE dispatch and combine by one-way pushes over symmetric
+# memory, and the push dispatch quantizing the MoE input itself; the MoE router GEMM on
+# the tiny GEMM up to dp.moe.ROUTER_TINY_GEMM_MAX_ROWS rows
 DP_SLOTS = (
     "dp.push_a2a",
-    # the push dispatch quantizes the MoE input itself (dp.moe)
     "dp.push_fused_quant",
     # the CuTe DSL MoE's finalize and the push combine as one kernel (dp.push_tail),
     # which also adds the shared experts' output, and the dispatch writing the expert
@@ -81,26 +81,26 @@ DP_SLOTS = (
     "dp.push_fused_tail",
     "dp.push_fused_shared_add",
     "dp.push_fused_recv",
-    # the shared expert's gate_up GEMM and SiLU-mul in one launch (dp.shared_mlp)
-    "dp.shared_gate_up_silu",
     "dp.router_tiny_gemm",
     # the router masks the CUDA graph's padded rows in its own launch (dp.router)
     "dp.router_mask_padded_rows",
-    # at attention TP > 1 (dp.hops.TpHops): the attention-TP reduce-scatters and
-    # all-gathers on push kernels over the group's symmetric workspace (dp.attn_tp), and
-    # the MLP input's reduce-scatter, residual add and RMSNorm in one of them
+    # the shared expert's gate_up GEMM and SiLU-mul in one launch (dp.shared_mlp)
+    "dp.shared_gate_up_silu",
+    # at attention TP > 1: the attention-TP reduce-scatters and all-gathers on push
+    # kernels over the group's symmetric workspace (dp.collectives), and the MLP input's
+    # reduce-scatter, residual add and RMSNorm in one of them
     "dp.attn_tp_push",
     "dp.attn_tp_fused_rs_norm",
-    # at attention TP > 1 (dp.attention.TpAttention): uk_qpack (W_UK absorb, RoPE, FP8
-    # query and KV write in one kernel) and kmla (sparse MLA over 8 or 4 KV splits),
-    # each at up to 16 attention heads a rank unless SLOTS_ENV lists it
-    "dp.attn_tp_uk_qpack",
-    "dp.attn_tp_kmla",
     # at attention TP > 1: the o_proj GEMM pushing its rows into the fused
     # reduce-scatter
     "dp.attn_tp_oproj_push",
-    # at attention TP > 1: the indexer's top-k on the build that drops its scores from
-    # L2 after their last read
+    # uk_qpack (W_UK absorb, RoPE, FP8 query and KV write in one kernel) and kmla (sparse
+    # MLA over 8 or 4 KV splits), each at up to 16 attention heads a rank unless
+    # SLOTS_ENV lists it (dp.attention)
+    "dp.attn_tp_uk_qpack",
+    "dp.attn_tp_kmla",
+    # the indexer's top-k on the build that drops its scores from L2 after their last
+    # read
     "dp.attn_tp_topk_discard",
     # the NextN draft decode's top-1 reduced from the LM head's vocabulary shards and
     # exchanged as keys, in place of the logits all-gather (dp.draft_top1)
@@ -117,8 +117,8 @@ OPT_IN_SLOTS = ("ll.moe.alt_stream_priority",)
 # (dp.qkv_a; its weights move into one storage per layer at build) and the GEMM pushing
 # its rows into the gather. Measured faster across nodes only, with the acceptance
 # length still to be checked, so they run only when listed in SLOTS_ENV. The push
-# layer's input add + RMSNorm letting the push GEMM launch at its start
-# (sm103/attn_tp/rmsnorm_early, dp.hops.TpHops) needs the push, so it is listed too.
+# layers' input add + RMSNorm letting the push GEMM launch at its start
+# (dp.qkv_a.EarlyNorm) needs the push, so it is listed too.
 DP_OPT_IN_SLOTS = (
     "dp.attn_tp_qkv_a_gather",
     "dp.attn_tp_qkv_a_push",
@@ -147,9 +147,9 @@ SLOT_NEEDS = (
     ("dp.push_fused_shared_add", "dp.push_fused_tail"),
     ("dp.push_fused_recv", "dp.push_fused_tail"),
     ("dp.attn_tp_fused_rs_norm", "dp.attn_tp_push"),
+    ("dp.attn_tp_oproj_push", "dp.attn_tp_fused_rs_norm"),
     ("dp.attn_tp_qkv_a_push", "dp.attn_tp_qkv_a_gather"),
     ("dp.attn_tp_qkv_a_push", "dp.attn_tp_push"),
-    ("dp.attn_tp_oproj_push", "dp.attn_tp_fused_rs_norm"),
     ("dp.attn_tp_input_norm_early", "dp.attn_tp_qkv_a_push"),
 )
 
@@ -344,14 +344,12 @@ class DerivedWeights:
         mib = self.mib()
         if not mib:
             logger.info(
-                "NVIDIA megakernel: GLM-5.3 / GLM-5.2: no derived weight copies "
-                "(rank %d)",
+                "NVIDIA megakernel: GLM-5.3 / GLM-5.2: no derived weight copies (rank %d)",
                 rank,
             )
             return
         logger.info(
-            "NVIDIA megakernel: GLM-5.3 / GLM-5.2: derived weight copies on rank %d: "
-            "%s (total %.1f MiB)",
+            "NVIDIA megakernel: GLM-5.3 / GLM-5.2: derived weight copies on rank %d: %s (total %.1f MiB)",
             rank,
             ", ".join(f"{k} {v:.1f} MiB" for k, v in mib.items()),
             sum(mib.values()),
@@ -398,8 +396,7 @@ class ErrorReporter:
                     record = read()
                 except Exception as e:  # noqa: BLE001
                     logger.warning(
-                        "NVIDIA megakernel: GLM-5.3 / GLM-5.2: error record "
-                        "unreadable: %s",
+                        "NVIDIA megakernel: GLM-5.3 / GLM-5.2: error record unreadable: %s",
                         e,
                     )
                     self.sources.remove(read)
@@ -435,8 +432,7 @@ def model_disable_reasons(model) -> List[str]:
     reasons: List[str] = []
     if getattr(model, "num_fused_shared_experts", 0) != 0:
         reasons.append(
-            "requires shared-experts fusion off (num_fused_shared_experts == 0; "
-            "pass --disable-shared-experts-fusion)"
+            "requires shared-experts fusion off (num_fused_shared_experts == 0; pass --disable-shared-experts-fusion)"
         )
     mm = model.model
     if getattr(model, "capture_aux_hidden_states", False):

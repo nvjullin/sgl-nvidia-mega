@@ -2,9 +2,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # Portions Copyright 2023-2024 SGLang Team (Apache-2.0)
 # Adapted from SGLang (Apache-2.0, SGLang Team): python/sglang/kernels/ops/communication/sp_collective.py
-# (Tuning, _jit_module, reduce_scatter_res, all_gather, all_gather_push).
-"""Launchers of the attention-TP push collectives (``sp_push.cuh`` next to this file): one JIT module per
-attention-TP world size, on SGLang's ``load_jit`` and its ``sgl_kernel/*`` headers.
+# (Tuning, _jit_module).
+"""Launchers of the attention-TP push collectives this package adds to SGLang's SP collectives (``sp_push.cuh``
+next to this file): the fused reduce-scatter + residual add + RMSNorm and the receives of rows a fused producer
+pushed. The plain reduce-scatter and all-gathers are SGLang's own (``sp_collective`` with a bounded wait,
+``glm5_3/dp/attn_tp.py``). One JIT module per attention-TP world size, on SGLang's ``load_jit`` and its
+``sgl_kernel/*`` headers.
 
 Every launcher takes the world size, the group's ``Communicator`` (SGLang's ``sgl.distributed.Communicator``
 over the attention-TP group's shared symmetric workspace, from its ``WorkspaceLease.get_communicator``) and
@@ -18,12 +21,10 @@ raises, so no step compiles; ``build`` raises during CUDA-graph capture.
 Numerics, per launcher (the stock path in SGLang is NCCL's reduce-scatter / all-gather and its fused add +
 RMSNorm, so every reduction here changes the arithmetic on purpose):
 
-- ``reduce_scatter``: each output element is bf16 of the fp32 sum of the world partials in rank order;
-  bitwise identical to SGLang's ``sp_collective.reduce_scatter_res`` without a residual.
-- ``all_gather`` / ``all_gather_push`` / ``all_gather_pushed``: a copy, except that a 32-bit word of two +0.0
-  BF16 values comes back as (-0.0, +0.0) (the protocol's empty marker is the all-zero word): equal values,
-  bitwise identical to SGLang's ``sp_collective.all_gather`` / ``all_gather_push``.
-- ``reduce_scatter_add_rmsnorm``: with rs the ``reduce_scatter`` value and x = fp32(rs) + fp32(residual), writes
+- ``all_gather_pushed``: a copy, except that a 32-bit word of two +0.0 BF16 values comes back as (-0.0, +0.0)
+  (the protocol's empty marker is the all-zero word): equal values, as SGLang's ``sp_collective.all_gather``.
+- ``reduce_scatter_add_rmsnorm``: with rs SGLang's ``sp_collective.reduce_scatter_res`` value (bf16 of the
+  fp32 sum of the world partials in rank order) and x = fp32(rs) + fp32(residual), writes
   bf16(x) to the residual (bitwise the reduce-scatter followed by an fp32 add rounded once) and
   bf16(x * rsqrt(mean(x^2) + eps) * gamma) to the output; the norm's sum of squares runs in another order than
   a separate fused add + RMSNorm (the output may differ in the last bits). ``cluster_size`` 3 changes only that order.
@@ -94,17 +95,8 @@ SGLANG_HEADERS = {
         "st_global_16B",
         "ld_relaxed_16B",
         "st_relaxed_16B",
-        "st_multimem_16B",
     ),
 }
-# The SGLang function bodies this module copies, by the digest of their code (test/unit/test_contract.py pins
-# them); the kernels they launch are copied into sp_push.cuh
-SGLANG_MIRRORS = {
-    "kernels/ops/communication/sp_collective.py:reduce_scatter_res": "6ac8afa950ec2542",
-    "kernels/ops/communication/sp_collective.py:all_gather": "f5b548a4ab68d08b",
-    "kernels/ops/communication/sp_collective.py:all_gather_push": "9f993fb9be15f991",
-}
-
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
@@ -115,11 +107,8 @@ NAME = "attn_tp_push"
 MAX_WORLD = 16
 # Every exported launcher of sp_push.cuh's Glm53AttnTpPushKernel
 WRAPPERS = (
-    "reduce_scatter",
     "reduce_scatter_add_rmsnorm",
     "reduce_scatter_add_rmsnorm_pushed",
-    "all_gather",
-    "all_gather_push",
     "all_gather_pushed",
     "all_gather_pushed_seg_rmsnorm",
 )
@@ -177,17 +166,6 @@ def _module(world_size: int) -> Module:
     return module
 
 
-def reduce_scatter(
-    world_size: int, comm, input: torch.Tensor, output: torch.Tensor, *, tuning: Tuning
-) -> torch.Tensor:
-    """Sum ``input`` (the group's [world * rows, ...] partial sums) over the group into this rank's ``output``
-    [rows, ...] (the ``rank``-th row shard)."""
-    _module(world_size).reduce_scatter(
-        comm, input.view(-1), output.view(-1), tuning.num_blocks, tuning.block_size
-    )
-    return output
-
-
 def reduce_scatter_add_rmsnorm(
     world_size: int,
     comm,
@@ -239,26 +217,6 @@ def reduce_scatter_add_rmsnorm_pushed(
         eps,
         tuning.num_blocks,
         tuning.block_size,
-    )
-    return output
-
-
-def all_gather(
-    world_size: int, comm, input: torch.Tensor, output: torch.Tensor, *, tuning: Tuning
-) -> torch.Tensor:
-    """Every rank's ``input`` shard into ``output`` in rank order, by multicast stores (needs multicast)."""
-    _module(world_size).all_gather(
-        comm, input.view(-1), output.view(-1), tuning.num_blocks, tuning.block_size
-    )
-    return output
-
-
-def all_gather_push(
-    world_size: int, comm, input: torch.Tensor, output: torch.Tensor, *, tuning: Tuning
-) -> torch.Tensor:
-    """``all_gather`` through unicast pushes, for push planes without multicast."""
-    _module(world_size).all_gather_push(
-        comm, input.view(-1), output.view(-1), tuning.num_blocks, tuning.block_size
     )
     return output
 

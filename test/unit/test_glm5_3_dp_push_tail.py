@@ -11,7 +11,7 @@ keyword through its module, moe_unpermute imported per call):
   routing and leave the shared add to the caller;
 - the shared fold passes the shared output to the kernel and reports it; a shared
   output on another stream joins right after moe_sort (before the tail without a
-  moe_sort hook);
+  moe_sort hook), and the fold reports the join (SGLang then does not wait again);
 - the routed dispatch's routing stands in for moe_sort only in the call it was written
   for; moe_sort calls record their tile per receive-row count;
 - the push dispatch is routed only at a learned tile;
@@ -348,6 +348,7 @@ def test_tuning_trials_keep_flashinfer_sort_and_finalize(fi, stream, caplog):
         _body(mods, tail, tile=64)
     assert mods.log == ["sort(tile=64)", "gemms", "stock finalize"] * 2
     assert result.out is None and not result.routed and not fold.done
+    assert not fold.joined
     assert transport.calls == [] and transport.route_tiles == {}
     assert "went unused" not in caplog.text
     assert _stock(mods) == stock
@@ -426,7 +427,7 @@ def test_the_shared_stream_joins_once_right_after_moe_sort(fi, stream):
     with fused_push_tail(tail):
         _body(mods, tail)
     assert mods.log == ["sort(tile=128)", "join ev", "gemms", "tail"]
-    assert fold.done
+    assert fold.done and fold.joined
 
 
 def test_without_a_moe_sort_hook_the_shared_stream_joins_before_the_tail(
@@ -439,7 +440,7 @@ def test_without_a_moe_sort_hook_the_shared_stream_joins_before_the_tail(
     with caplog.at_level(logging.WARNING), fused_push_tail(tail):
         _body(mods, tail)
     assert mods.log == ["sort(tile=128)", "gemms", "join ev", "tail"]
-    assert fold.done
+    assert fold.done and fold.joined
     assert "loses its PDL edge" in caplog.text
 
 

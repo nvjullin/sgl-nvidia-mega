@@ -7,11 +7,13 @@ On the push transport the CuTe DSL MoE's deterministic finalize (``moe_unpermute
 size), and the push combine then reads them back and sends the routed ones to their sources. Inside
 ``fused_push_tail``, one kernel (``PushA2ATransport.finalize_combine``) finalizes only the routed rows, straight
 into their sources' combine inboxes, and receives this rank's rows: the push combine's output bit for bit,
-with one pass over memory and one kernel fewer. The caller then skips its push combine.
+with one pass over memory and one kernel fewer. The round's combine (``dp.moe.PushRound``) then returns that
+output instead of running the push combine.
 
-- Shared add: with a ``SharedFold``, the same kernel adds the shared experts' output in place, bit for bit
-  what ``shared.add_(routed)`` computes. A shared output computed on another stream joins the MoE's stream
-  right after ``moe_sort``: GEMM1 takes the join, and the tail keeps its programmatic (PDL) edge from GEMM2.
+- Shared add: with a ``SharedFold`` (SGLang's ``MegakernelSlots.moe_shared_output_fold``), the same kernel
+  adds the shared experts' output in place, bit for bit what ``shared.add_(routed)`` computes. A shared output
+  computed on another stream joins the MoE's stream right after ``moe_sort``: GEMM1 takes the join, and the
+  tail keeps its programmatic (PDL) edge from GEMM2.
 - Routed dispatch: a push dispatch at a known routing tile (``push_dispatch``) also writes ``moe_sort``'s six
   outputs while it receives; the hook on ``moe_sort`` hands them to the expert body when the call's tile,
   expert ids and expert range match, and runs ``moe_sort`` otherwise. FlashInfer picks the tile per call
@@ -51,12 +53,14 @@ if TYPE_CHECKING:
 
 # The SGLang names this module relies on (test/unit/test_contract.py pins them): SGLang's CuTe DSL runner
 # for the FlashInfer all-to-all makes the one CuteDslMoEWrapper.run call of FusedMoE.run_moe_core, with the
-# dispatch output's int32 expert ids as token_selected_experts (the routed hook matches them by address).
+# dispatch output's int32 expert ids as token_selected_experts (the routed hook matches them by address),
+# between the round's dispatch and combine; SharedOutputFold's fields are read after the MoE call.
 SGLANG_READS = {
     "srt/layers/moe/moe_runner/flashinfer_cutedsl.py": (
         "fused_experts_flashinfer_to_flashinfer_cutedsl_fp4",
         "wrapper",
     ),
+    "kernels/plugin_kernels/nvidia/spec.py": ("SharedOutputFold", "done", "joined"),
 }
 
 # The FlashInfer internals this module hooks (hook_reason and route_hook_reason name what a FlashInfer
@@ -96,13 +100,17 @@ logger = logging.getLogger(__name__)
 
 @dataclass(eq=False)
 class SharedFold:
-    """A shared-expert output [n, H] bf16 for the tail to add the combined routed output to in place, the
-    event it is ready at when it was computed on another stream, and whether the call added it; while
-    ``done`` is False the caller adds it (and joins its stream) itself."""
+    """SGLang's ``SharedOutputFold`` of one MoE call: a shared-expert output [n, H] bf16 for the tail to add
+    the combined routed output to in place, the event it is ready at when it was computed on another stream,
+    the dispatcher of its MoE call, whether the call added it (``done``) and whether the current stream
+    joined the shared stream (``joined``); while ``done`` is False SGLang adds it (and joins its stream
+    unless ``joined``) itself."""
 
     addend: torch.Tensor
     ready: Optional[torch.cuda.Event] = None
+    dispatcher: object = None
     done: bool = False
+    joined: bool = False
 
 
 @dataclass(frozen=True, eq=False)
@@ -275,7 +283,7 @@ def fused_push_tail(tail: PushTail) -> Iterator[TailResult]:
             routing = stock_sort(*args, **kwargs)
         if join and not joined and not tuning:
             torch.cuda.current_stream().wait_event(tail.shared.ready)
-            joined = True
+            joined = tail.shared.joined = True
         return routing
 
     def finalize_and_combine(
@@ -309,6 +317,7 @@ def fused_push_tail(tail: PushTail) -> Iterator[TailResult]:
         fold = tail.shared
         if join and not joined:
             torch.cuda.current_stream().wait_event(fold.ready)
+            fold.joined = True
         result.out = transport.finalize_combine(
             expert_rows=permuted_input,
             row_map=expanded_idx_to_permuted_idx,

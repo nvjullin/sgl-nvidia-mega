@@ -26,15 +26,17 @@ pytestmark = pytest.mark.skipif(not _sm100(), reason="needs an SM100-family GPU"
 @pytest.fixture(scope="module")
 def built():
     pytest.importorskip("cutlass")
+    from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import _pick_tactic
+
     from sgl_nvidia_mega.glm5_3.sm103.attn_tp import oproj_push
 
     torch.manual_seed(0)
     weight = (torch.randn(N, K, device="cuda") / K**0.5).to(torch.bfloat16)
-    # Every row count whose TGV tactic the push can run: which of them SGLang's
-    # dispatch sends to TGV is a server's configuration (stock_runs_tgv), not the
-    # kernel's numerics.
+    # Every row count whose TGV tactic (the TGV GEMM's own pick) the push can run:
+    # which of them SGLang's dispatch sends to TGV is a server's configuration
+    # (stock_tgv_tactic, SGLang's bf16_gemm_route), not the kernel's numerics.
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(oproj_push, "stock_runs_tgv", lambda m, n, k: True)
+        mp.setattr(oproj_push, "stock_tgv_tactic", _pick_tactic)
         served = oproj_push.build(weight, range(WORLD, 129, WORLD), WORLD)
     assert served
     return oproj_push, weight, served

@@ -1,16 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """GLM-5.3 / GLM-5.2 (NVFP4) with DP attention on GB300 (glm5_3/dp): TP4 as attention
-DP 4 (attention TP 1, SGLang's boundary) and as attention DP 2 (attention TP 2, the
-step's copy of the boundary), EP4, MTP 5 steps / topk 1 / 6 draft tokens.
-
-``TestDpStockStep*``: with no DP slot listed (``SGLANG_NVIDIA_MEGAKERNEL_SLOTS=draft``
-keeps the NextN draft spec on) the target verify, draft decode and draft extend steps
-run the stock step groups, which must reproduce SGLang's forward exactly. The test-only
-parity switch (``SGLANG_NVIDIA_MEGAKERNEL_PARITY=1``) runs SGLang's forward and then
-the stock copy on the decode and draft graph runners' eager warm-up steps, which every
-DP rank runs alike, and logs the largest differences (``runtime/parity.py``). Startup
-runs those steps for every captured width, so the test sends no request.
+DP 4 (attention TP 1) and as attention DP 2 (attention TP 2), EP4, MTP 5 steps / topk 1
+/ 6 draft tokens. The covered steps are SGLang's own forward with this package's kernels
+in its slots (no stock step code of this package's own, so no stock-parity test).
 
 ``TestDpAccuracy*``: the baseline (no ``--enable-nvidia-megakernel``), then the
 candidate (the flag, the shipped slots), each scored on few-shot GSM8K (5 shots, all
@@ -31,7 +24,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from glm5_3_server import DP_RANK_REQUESTS, DP_SIZES, ENV, MODEL, TOKENS, URL, dp_args
+from glm5_3_server import DP_RANK_REQUESTS, DP_SIZES, ENV, MODEL, URL, dp_args
 from sglang.test.test_utils import (
     DEFAULT_URL_FOR_TEST,
     CustomTestCase,
@@ -46,23 +39,15 @@ from test_glm5_3_server import (
     _refused_env,
 )
 
-from sgl_nvidia_mega.glm5_3.runtime import SLOTS_ENV
-from sgl_nvidia_mega.glm5_3.runtime.parity import PARITY_ENV
 from sgl_nvidia_mega.plugin import FLAG_CLI
 
 LAUNCH_TIMEOUT = 3600
 TP = 4
-PARITY = {SLOTS_ENV: "draft", PARITY_ENV: "1"}
-# runtime/parity.py: run() logs the logits' difference, run_draft() also the hidden
-# states'; "0 (rel ...)" for equal tensors, "n/a" when neither forward returned them
-LINE = re.compile(
-    r"NVIDIA megakernel parity (\S+) rows=(\d+) logits_max_abs=(\S+)"
-    r"(?: hidden_max_abs=(\S+))?"
-)
-EQUAL = ("0", "n/a")
-# the active lines of the target's and the draft's specs (one per rank)
+# the active lines of the target's and the draft's specs (one per rank); the target's
+# names the verify widths its slots serve
 TARGET_ACTIVE = re.compile(
-    r"NVIDIA megakernel: active \(GLM-5\.3 / GLM-5\.2: DP attention: "
+    r"NVIDIA megakernel: active \(GLM-5\.3 / GLM-5\.2: DP attention: verify widths "
+    r"\[[\d, ]+\] on slots "
 )
 DRAFT_ACTIVE = re.compile(
     r"NVIDIA megakernel: active \(GLM-5\.3 / GLM-5\.2 NextN draft: NextN draft under "
@@ -104,42 +89,6 @@ def _read(files) -> str:
 def _close(files):
     for f in files:
         f.close()
-
-
-class _StockStep:
-    """The stock step groups against SGLang's forward at ATTN_DP_SIZE."""
-
-    ATTN_DP_SIZE: int
-
-    @classmethod
-    def setUpClass(cls):
-        process, files = _launch(cls.ATTN_DP_SIZE, [FLAG_CLI], PARITY)
-        terminate_and_kill_process_tree(process)
-        cls.log = _read(files)
-        _close(files)
-
-    def test_every_captured_step_is_bitwise(self):
-        found = LINE.findall(self.log)
-        modes = {mode for mode, *_ in found}
-        self.assertLessEqual(
-            {"target_verify", "draft_decode", "draft_extend"}, modes, "steps not run"
-        )
-        diffs = [
-            line
-            for line in found
-            if line[2] not in EQUAL or (line[3] and line[3] not in EQUAL)
-        ]
-        self.assertEqual(diffs, [], f"{len(diffs)} of {len(found)} steps differ")
-        # at least one step compared real logits (not only n/a)
-        self.assertIn("0", {line[2] for line in found})
-        rows = {
-            mode: {int(r) for m, r, *_ in found if m == mode}
-            for mode in ("target_verify", "draft_decode", "draft_extend")
-        }
-        # the narrowest and widest captured verify step: 1 and DP_RANK_REQUESTS requests
-        self.assertLessEqual({TOKENS, TOKENS * DP_RANK_REQUESTS}, rows["target_verify"])
-        self.assertEqual(max(rows["draft_decode"]), DP_RANK_REQUESTS)
-        self.assertEqual(max(rows["draft_extend"]), TOKENS * DP_RANK_REQUESTS)
 
 
 class _Accuracy:
@@ -185,16 +134,6 @@ class _Accuracy:
         )
         self.assertIsNotNone(passed, line)
         self.assertTrue(passed, line)
-
-
-@unittest.skipIf(URL, "launches its own servers")
-class TestDpStockStepAttnTp1(_StockStep, CustomTestCase):
-    ATTN_DP_SIZE = DP_SIZES[0]
-
-
-@unittest.skipIf(URL, "launches its own servers")
-class TestDpStockStepAttnTp2(_StockStep, CustomTestCase):
-    ATTN_DP_SIZE = DP_SIZES[1]
 
 
 @unittest.skipIf(URL, "launches its own servers")

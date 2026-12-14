@@ -7,15 +7,11 @@ launches faked:
 - the kernel per row count: tcgen05 at 17-128 rows, <= 16 heads and <= 8 rows a head (where
   its q RoPE covers every head) on SM100-family GPUs, Triton otherwise;
 - every W_UK / RoPE setup uk_qpack cannot serve is refused at build, by name;
-- every KV layout and write-slot fact that would make the fused write differ from the stock
-  ``set_mla_kv_buffer`` declines, by name; the write target is the layer's key buffer as
-  [slots, 576] FP8 rows at the forward's out_cache_loc;
 - nothing compiles inside CUDA-graph capture, and a launch at an unbuilt row count or an
   unwarmed Triton specialization raises before launching;
 - a call hands the stock path's operands to the built kernel.
 """
 
-import logging
 import sys
 from types import ModuleType, SimpleNamespace
 
@@ -45,58 +41,6 @@ def _w_kc(heads=H, k=K, n=N, dtype=BF16):
 
 def _cos_sin(width=R, dtype=torch.float32):
     return torch.zeros((1024, width), dtype=dtype)
-
-
-class _Mode:
-    def __init__(self, name):
-        self.name = name
-
-    def is_decode(self):
-        return self.name == "DECODE"
-
-    def is_target_verify(self):
-        return self.name == "TARGET_VERIFY"
-
-
-# DsaView.kv_store_layout as SGLang's kv_store_layout builds it
-RAW_FP8 = SimpleNamespace(
-    raw_fp8=True, row_bytes=576, nope_width=512, rope_width=64, rope_offset=512
-)
-FP8_DS_MLA = SimpleNamespace(
-    raw_fp8=False, row_bytes=656, nope_width=512, rope_width=64, rope_offset=528
-)
-BF16_ROWS = SimpleNamespace(
-    raw_fp8=False, row_bytes=1152, nope_width=512, rope_width=64, rope_offset=1024
-)
-
-
-def _view(layout=RAW_FP8, dcp=1, loc=None, physical=True, buffers=None, write=True):
-    """A ForwardView of a DSA forward: layout, write slots and per-layer key buffers."""
-    slots = 32
-    if buffers is None:
-        buffers = {
-            i: torch.zeros((slots, 1, 576), dtype=torch.uint8).view(FP8) for i in (3, 4)
-        }
-    return SimpleNamespace(
-        dsa=SimpleNamespace(kv_store_layout=layout, dcp_size=dcp),
-        write=(
-            SimpleNamespace(
-                out_cache_loc=torch.arange(4) if loc is None else loc,
-                physical=physical,
-                page_size=64,
-            )
-            if write
-            else None
-        ),
-        kv_pool=SimpleNamespace(get_key_buffer=lambda layer_id: buffers[layer_id]),
-    )
-
-
-@pytest.fixture(autouse=True)
-def _fresh_logs():
-    glue._log_declined.cache_clear()
-    yield
-    glue._log_declined.cache_clear()
 
 
 # ---- the kernel per row count ----
@@ -181,117 +125,6 @@ def test_build_refuses_a_setup_by_name(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     with pytest.raises(ValueError, match="NeoX RoPE"):
         glue.build(w_kc=_w_kc(), cos_sin_cache=_cos_sin(), is_neox=True, rows=[8])
-
-
-# ---- forward modes and the KV write ----
-
-
-def test_decode_and_target_verify_take_uk_qpack():
-    assert glue.mode_reason(_Mode("DECODE")) is None
-    assert glue.mode_reason(_Mode("TARGET_VERIFY")) is None
-    assert "DRAFT_EXTEND" in glue.mode_reason(_Mode("DRAFT_EXTEND"))
-
-
-def test_the_raw_fp8_dsa_write_is_served():
-    assert glue.kv_write_reasons(_view(), [3, 4]) == []
-
-
-@pytest.mark.parametrize(
-    "kwargs, reason",
-    [
-        (dict(layout=FP8_DS_MLA), "not raw FP8"),
-        (dict(layout=BF16_ROWS), "not raw FP8"),
-        (
-            dict(layout=SimpleNamespace(**{**vars(RAW_FP8), "row_bytes": 640})),
-            "640-byte KV row",
-        ),
-        (
-            dict(layout=SimpleNamespace(**{**vars(RAW_FP8), "rope_offset": 528})),
-            "at byte 528",
-        ),
-        (dict(dcp=2), "decode context parallelism"),
-        (dict(write=False), "no write slots"),
-        (dict(physical=False), "not marked physical"),
-        (dict(loc=torch.arange(8)[::2]), "not contiguous"),
-    ],
-)
-def test_each_write_decline_is_named(kwargs, reason):
-    reasons = glue.kv_write_reasons(_view(**kwargs), [3, 4])
-    assert len(reasons) == 1 and reason in reasons[0], reasons
-
-
-def test_a_non_dsa_backend_declines():
-    view = _view()
-    view.dsa = None
-    assert glue.kv_write_reasons(view, [3]) == ["the attention backend is not DSA"]
-
-
-def test_a_paged_or_mistyped_key_buffer_declines_by_layer():
-    buffers = {
-        3: torch.zeros((4, 64, 576), dtype=torch.uint8).view(FP8),  # paged
-        4: torch.zeros((32, 1, 576), dtype=torch.uint8),  # not the FP8 view
-        5: torch.zeros((32, 576), dtype=torch.uint8).view(FP8),  # [slots, row]: served
-    }
-    reasons = glue.kv_write_reasons(_view(buffers=buffers), [3, 4, 5])
-    assert len(reasons) == 2
-    assert reasons[0].startswith("layers [3]:") and reasons[1].startswith("layers [4]:")
-
-
-def test_the_write_target_is_the_stock_store_door():
-    """The layer's key buffer (get_key_buffer's [slots, 1, 576] FP8 view of the pool's
-    uint8 rows) as [slots, 576] rows, at the forward's out_cache_loc: where
-    set_mla_kv_buffer(layer, KVWriteLoc.for_batch(fb), k, k_rope) scatters."""
-    view = _view()
-    rows, loc = glue.write_target(view, 4)
-    buf = view.kv_pool.get_key_buffer(4)
-    assert rows.shape == (32, 576) and rows.dtype == FP8
-    assert rows.data_ptr() == buf.data_ptr() and rows.stride() == (576, 1)
-    assert loc is view.write.out_cache_loc
-    flat = _view(buffers={4: torch.zeros((32, 576), dtype=torch.uint8).view(FP8)})
-    assert glue.write_target(flat, 4)[0].shape == (32, 576)
-
-
-def test_decline_reasons_join_mode_and_write():
-    reasons = glue.decline_reasons(_view(dcp=2), [3], _Mode("EXTEND"))
-    assert len(reasons) == 2 and "EXTEND" in reasons[0]
-
-
-def test_a_decline_is_logged_once_on_rank_0(monkeypatch, caplog):
-    monkeypatch.setattr(glue, "_rank0", lambda: True)
-    uk = glue.UkQpack(
-        device=torch.device("cpu"), heads=H, k_dim=K, n_dim=N, rope_dim=R, kernels={}
-    )
-    with caplog.at_level(logging.INFO, logger=glue.__name__):
-        assert not uk.served(_view(dcp=2), [3], _Mode("DECODE"))
-        assert not uk.served(_view(dcp=2), [3], _Mode("DECODE"))
-        assert uk.served(_view(), [3], _Mode("DECODE"))
-    declined = [r for r in caplog.records if "no uk_qpack" in r.getMessage()]
-    assert (
-        len(declined) == 1 and "decode context parallelism" in declined[0].getMessage()
-    )
-
-
-def test_the_real_kv_store_layout_matches_the_rule():
-    """With SGLang's binding importable: its raw FP8 576-byte layout is served, fp8_ds_mla
-    and BF16 rows decline."""
-    try:
-        from sglang.srt.kernel_plugins.nvidia.binding import kv_store_layout
-    except Exception as e:  # noqa: BLE001
-        pytest.skip(f"SGLang's binding does not import here: {type(e).__name__}")
-
-    def layout(row, dtype, scaled):
-        return kv_store_layout(
-            nope=512,
-            rope=64,
-            row_elements=row,
-            dtype=dtype,
-            scaled=scaled,
-            scale_ue8m0=False,
-        )
-
-    assert glue.kv_write_reasons(_view(layout=layout(576, FP8, False)), [3]) == []
-    for args in ((656, FP8, True), (576, BF16, False)):
-        assert glue.kv_write_reasons(_view(layout=layout(*args)), [3])
 
 
 # ---- build ----
@@ -555,3 +388,53 @@ def test_tcgen05_default_tactics_fit():
         else:
             tc.validate_tactic(tactic, rows, N, K)
     assert tc.default_tactic(17).mma_n == tc.WIDE_MMA_N
+
+
+# ---- numerics against SGLang's three kernels (CUDA) ----
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("rows", [8, 24])
+def test_uk_qpack_writes_what_sglangs_absorb_quantize_and_store_write(rows):
+    """The query and the KV rows equal SGLang's stock path bit for bit: the bf16
+    ``torch.bmm`` W_UK absorb, ``mla_quantize_and_rope_for_fp8`` (interleaved RoPE) and
+    the raw FP8 pool's row write at the slots, which skips the padding slot 0. Rows 8
+    take the Triton kernel, 24 the tcgen05 kernel on an SM100-family GPU."""
+    from sglang.kernels.ops.attention.utils import mla_quantize_and_rope_for_fp8
+
+    torch.manual_seed(0)
+    dev = "cuda"
+    # the loader's [heads, K, N] layout, strides (K * N, 1, K)
+    w_kc = (torch.randn((H, N, K), dtype=BF16, device=dev) * 0.05).transpose(1, 2)
+    cos_sin = torch.randn((4096, R), dtype=torch.float32, device=dev)
+    q = torch.randn((rows, H, K + R), dtype=BF16, device=dev)
+    latent = torch.randn((rows, 2048 + N + R), dtype=BF16, device=dev)
+    k_nope = torch.randn((rows, 1, N), dtype=BF16, device=dev)
+    k_pe = latent[:, 2048 + N :].unsqueeze(1)
+    positions = torch.randint(0, 4096, (rows,), dtype=torch.int64, device=dev)
+    slots = 4 * rows
+    loc = torch.randperm(slots - 1, device=dev)[:rows] + 1
+    loc[rows // 2] = 0  # a padding row: never written
+    uk = glue.build(w_kc=w_kc, cos_sin_cache=cos_sin, is_neox=False, rows=[rows])
+    kv = torch.zeros((slots, N + R), dtype=torch.uint8, device=dev)
+    got = uk(
+        q_nope=q[..., :K],
+        q_pe=q[..., K:],
+        k_nope=k_nope,
+        k_pe=k_pe,
+        positions=positions,
+        cos_sin_cache=cos_sin,
+        w_kc=w_kc,
+        kv_rows=kv.view(FP8),
+        loc=loc,
+    )
+    absorbed = torch.bmm(q[..., :K].transpose(0, 1), w_kc).transpose(0, 1)
+    want_q, k_nope_fp8, k_rope_fp8 = mla_quantize_and_rope_for_fp8(
+        absorbed, q[..., K:], k_nope, k_pe, positions, cos_sin, False, N, R
+    )
+    want_kv = torch.zeros_like(kv)
+    rows_fp8 = torch.cat([k_nope_fp8, k_rope_fp8], dim=-1).view(rows, N + R)
+    keep = loc != 0
+    want_kv[loc[keep]] = rows_fp8.view(torch.uint8)[keep]
+    assert torch.equal(got.view(torch.uint8), want_q.view(torch.uint8)), uk.kernel(rows)
+    assert torch.equal(kv, want_kv), uk.kernel(rows)

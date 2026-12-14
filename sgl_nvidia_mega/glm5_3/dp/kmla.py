@@ -9,16 +9,15 @@ target-verify and draft-extend steps (``MODES``; prefill keeps TRT-LLM) at 16, 3
 64 query heads per rank and top-k 2048, on SM100-family GPUs; it ships at up to 16
 heads per rank and runs above that only when SGLANG_NVIDIA_MEGAKERNEL_SLOTS lists it.
 
-Where it runs is decided at build, so a step never declines:
+Where it runs is decided at build and per call, before any launch:
 
 - ``setup_reasons`` (at build: the GPU, the heads per rank, the top-k width, the
   latent / RoPE widths, the DCP size, the step modes, the layers' KV scales, whether
   the slot is listed above 16 heads, and SGLang's TRT-LLM skip-softmax decode) names
-  every reason the setup cannot run kmla. ``view_reasons`` checks the DSA backend
-  (SGLang's ``DsaView``: decode backend, raw FP8 cache rows, DCP, latent / RoPE),
-  which exists only after the build; ``KmlaSparseMLA.check_view`` raises on a
-  backend that disagrees with the build (the server arguments the DP-attention spec
-  pins make it agree);
+  every reason the setup cannot run kmla. SGLang offers the slot only on its plain
+  TRT-LLM route (no DCP, no nope-only top-k lengths, no skip-softmax), and
+  ``dp.attention.KmlaSlot`` checks each call's operands (FP8 query, raw FP8 cache rows,
+  the top-k page table) and declines what it cannot read;
 - ``build`` takes the row counts to serve and picks a KV split count per row count:
   the finest of ``SPLITS`` whose clusters (one per row) fit one wave on the GPU.
   Rows past the 4-split wave are not served (``KmlaSparseMLA.serves``): those widths
@@ -41,15 +40,6 @@ import torch
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    # DsaView (view_reasons)
-    "srt/kernel_plugins/nvidia/binding.py": (
-        "decode_impl",
-        "kv_cache_dtype",
-        "kv_cache_dim",
-        "kv_lora_rank",
-        "qk_rope_head_dim",
-        "dcp_size",
-    ),
     "kernels/jit/utils/occupancy.py": (
         "get_max_active_clusters",
         "get_max_active_clusters(cluster_size)",
@@ -157,29 +147,6 @@ def heads_reason(heads: int, listed: bool) -> Optional[str]:
     )
 
 
-def view_reasons(dsa) -> list[str]:
-    """Every reason the running DSA backend's sparse MLA cannot run kmla (empty: it
-    can). ``dsa``: SGLang's ``DsaView`` of the backend, or None (not DSA)."""
-    if dsa is None:
-        return ["the attention backend is not DSA"]
-    reasons = []
-    if dsa.decode_impl != "trtllm":
-        reasons.append(f"decode backend {dsa.decode_impl} (needs trtllm)")
-    if dsa.kv_cache_dtype != torch.float8_e4m3fn or dsa.kv_cache_dim != KV_ROW:
-        reasons.append(
-            f"needs the raw FP8 MLA cache (fp8_e4m3, {KV_ROW}-byte rows), not "
-            f"{dsa.kv_cache_dtype} rows of {dsa.kv_cache_dim}"
-        )
-    if dsa.dcp_size > 1:
-        reasons.append(f"decode context parallelism (DCP {dsa.dcp_size})")
-    if (dsa.kv_lora_rank, dsa.qk_rope_head_dim) != (KV_LORA_RANK, QK_ROPE_HEAD_DIM):
-        reasons.append(
-            f"latent / RoPE {dsa.kv_lora_rank} / {dsa.qk_rope_head_dim} (needs "
-            f"{KV_LORA_RANK} / {QK_ROPE_HEAD_DIM})"
-        )
-    return reasons
-
-
 def max_clusters(device: torch.device) -> dict[int, int]:
     """Clusters per wave on ``device`` for each served split count (one CTA per SM). A
     cluster's CTAs share one GPC, so this falls short of SMs / splits."""
@@ -250,13 +217,6 @@ class KmlaSparseMLA:
                 f"wave of {self.clusters[SPLITS[-1]]} clusters)"
             )
         return f"kmla sparse MLA ({self.heads} heads): " + "; ".join(parts)
-
-    def check_view(self, dsa) -> None:
-        """Raise when the running DSA backend cannot run kmla (``view_reasons``): the
-        setup admitted at build disagrees with the backend."""
-        reasons = view_reasons(dsa)
-        if reasons:
-            raise RuntimeError("kmla sparse MLA: " + "; ".join(reasons))
 
     def forward(
         self,

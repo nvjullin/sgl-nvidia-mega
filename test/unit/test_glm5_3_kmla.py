@@ -3,9 +3,10 @@
 """The kmla sparse MLA in place of the TRT-LLM sparse MLA (glm5_3/dp/kmla.py), on CPU
 with the kernel module and the cluster-occupancy query faked.
 
-- every setup and DSA backend kmla cannot serve is refused, each reason named (SGLang's
-  TRT-LLM skip-softmax decode among them); above 16 query heads per rank it runs only
-  when SGLANG_NVIDIA_MEGAKERNEL_SLOTS lists it;
+- every setup kmla cannot serve is refused, each reason named (SGLang's TRT-LLM
+  skip-softmax decode among them); above 16 query heads per rank it runs only when
+  SGLANG_NVIDIA_MEGAKERNEL_SLOTS lists it (each call's operands are checked by
+  ``dp.attention.KmlaSlot``);
 - a row count takes the finest served split count whose clusters fit one wave, and is
   not served past the 4-split wave;
 - the build compiles each selected split variant once and sizes its workspace for the
@@ -66,19 +67,6 @@ def kernel(monkeypatch):
     return SimpleNamespace(log=log, module=mod)
 
 
-def _view(**kw):
-    base = dict(
-        decode_impl="trtllm",
-        kv_cache_dtype=FP8,
-        kv_cache_dim=576,
-        dcp_size=1,
-        kv_lora_rank=512,
-        qk_rope_head_dim=64,
-    )
-    base.update(kw)
-    return SimpleNamespace(**base)
-
-
 def _setup(**kw):
     base = dict(
         capability=(10, 3),
@@ -97,12 +85,11 @@ def _setup(**kw):
 # admission -----------------------------------------------------------------------------
 
 
-def test_admits_the_served_setup_and_backend(monkeypatch):
+def test_admits_the_served_setup(monkeypatch):
     from sgl_nvidia_mega.glm5_3 import runtime
 
     assert _setup() == []
     assert _setup(capability=(10, 0)) == []
-    assert kmla.view_reasons(_view()) == []
     monkeypatch.setattr(runtime, "listed", lambda slot: slot == kmla.SLOT)
     assert _setup(heads=32) == [] and _setup(heads=64) == []
 
@@ -161,25 +148,6 @@ def test_refuses_the_trtllm_skip_softmax_decode(monkeypatch):
 def test_names_every_setup_reason():
     reasons = _setup(capability=(9, 0), heads=8, top_k=512, modes=("prefill",))
     assert len(reasons) == 4, reasons
-
-
-@pytest.mark.parametrize(
-    "kw, needle",
-    [
-        (dict(decode_impl="flashmla_kv"), "decode backend flashmla_kv"),
-        (dict(kv_cache_dtype=torch.bfloat16), "raw FP8 MLA cache"),
-        (dict(kv_cache_dim=656), "raw FP8 MLA cache"),
-        (dict(dcp_size=2), "DCP 2"),
-        (dict(kv_lora_rank=256), "latent / RoPE 256 / 64"),
-    ],
-)
-def test_refuses_each_unserved_backend(kw, needle):
-    reasons = kmla.view_reasons(_view(**kw))
-    assert len(reasons) == 1 and needle in reasons[0], reasons
-
-
-def test_refuses_a_backend_that_is_not_dsa():
-    assert kmla.view_reasons(None) == ["the attention backend is not DSA"]
 
 
 # split counts --------------------------------------------------------------------------
@@ -308,13 +276,6 @@ def test_forward_raises_for_unbuilt_rows_and_heads(kernel):
     with pytest.raises(ValueError, match="built for 16 heads"):
         built.forward(q, kv, page, seq_lens, 1.0)
     assert kernel.log == []
-
-
-def test_check_view_raises_on_a_backend_kmla_cannot_serve(kernel):
-    built = kmla.build(device=CPU, heads=16, rows=(6,))
-    built.check_view(_view())
-    with pytest.raises(RuntimeError, match="decode backend flashmla_kv"):
-        built.check_view(_view(decode_impl="flashmla_kv"))
 
 
 # the kernel module (needs CuTe DSL) ------------------------------------------------------

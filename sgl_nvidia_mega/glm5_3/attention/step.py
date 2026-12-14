@@ -62,7 +62,7 @@ SGLANG_READS = {
     ),
     "srt/model_executor/runner/__init__.py": ("get_is_capture_mode",),
     "srt/layers/attention/dsa/dsa_indexer.py": (
-        "_get_topk_paged",
+        "paged_topk",
         "_fused_k_prepare_and_store",
         "_fused_k_prepare_and_store(out_cache_loc)",
         "wk_weights_proj",
@@ -160,6 +160,8 @@ SGLANG_MIRRORS = {
         # Without q_lora, the Mistral path can fuse its BMM; GLM requires
         # q_lora_rank=2048 and does not absorb Q on the indexer stream.
         "1430e5d5073bc2ca",
+        # sgl-project/sglang#56754's megakernel slots (stock without a slot table)
+        "bce162122225d14f",
     ),
     # before and after sgl-project/sglang#45946, which added a SAIL-only fp8 condition
     "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.forward_absorb_core": (
@@ -197,6 +199,9 @@ SGLANG_MIRRORS = {
         # sgl-project/sglang#52590: x reaches the ragged top-k of an eager prefill
         # only; the served verify and draft steps take the paged top-k
         "b6b7bc6c35a72e2e",
+        # sgl-project/sglang#56754: the paged top-k slot (stock without a slot
+        # table), _get_topk_paged renamed paged_topk
+        "bc484cf82e976f22",
     ),
     # SSMax head-gate scaling is an identity when ssmax_scaling_s is None, as for GLM.
     "srt/layers/attention/dsa/dsa_indexer.py:Indexer._fused_q_prepare_and_store": "5741d0409ad70f90",
@@ -215,6 +220,9 @@ SGLANG_MIRRORS = {
         "55b7e463512ba3cd",
         # sgl-project/sglang#53167: ShardQ on the Prims-TS prefill only
         "172f32a851a7047d",
+        # sgl-project/sglang#56754: the sparse MLA slot (stock without a slot
+        # table); the CP live-row narrowing moved before it
+        "089a6bb6c02b2b46",
     ),
     # the fused top-k page table is the top-k indices on the top-k backends the spec
     # serves (attention_step_reasons); the two padding helpers are copied below
@@ -249,14 +257,6 @@ class StepContext:
     # A deferred input norm (slot dnorm): (layer id, block sums [rows, 8] fp32); read
     # and cleared by that layer's attention.
     dnorm: Any = None
-    # DP attention at attention TP > 1: the attention input is this rank's slice of the
-    # rows (the projection is gathered after the qkv_a GEMM), and the q_a / kv_a norm
-    # outputs when the gather already wrote them (per layer, set by qkv_a)
-    input_on_slices: bool = False
-    pre_normed: Any = None
-    # the step's indexer top-k split over attention TP (dp.indexer_split.SplitView), or
-    # None (the unsplit top-k)
-    split_view: Any = None
 
 
 @dataclass
@@ -586,7 +586,7 @@ class AttentionStep:
             raise RuntimeError(
                 "fused verify step: the attention backend has no indexer metadata"
             )
-        topk_result = attn.indexer._get_topk_paged(
+        topk_result = attn.indexer.paged_topk(
             fb, attn.layer_id, index_q.q_fp8, index_q.weights, metadata
         )
         return maybe_capture_indexer_topk(attn.layer_id, topk_result)
