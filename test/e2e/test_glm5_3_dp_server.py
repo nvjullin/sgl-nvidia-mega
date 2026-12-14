@@ -12,10 +12,6 @@ steps reach the widest captured width. The verdicts apply test_glm5_3_server.py'
 rules, fixed before any candidate was measured. The candidate's log must show the DP
 branch active for the target and the NextN draft on every rank; the baseline's no
 megakernel line.
-
-At attention TP > 1, SGLang must admit FlashInfer's one-sided all-to-all with
-attention TP inside DP attention; an SGLang that refuses it at launch skips that
-layout's tests with a notice.
 """
 
 import os
@@ -53,13 +49,10 @@ DRAFT_ACTIVE = re.compile(
     r"NVIDIA megakernel: active \(GLM-5\.3 / GLM-5\.2 NextN draft: NextN draft under "
     r"DP attention"
 )
-# SGLang's refusal of FlashInfer's all-to-all at attention TP > 1
-A2A_REFUSED = "Flashinfer MoE A2A requires --attn-dp-size equal to --tp-size"
 
 
 def _launch(attn_dp_size: int, flag: list, env: dict):
-    """(process, log files) of a server at ``attn_dp_size``; skips the calling class
-    when SGLang refuses the layout's all-to-all."""
+    """(process, log files) of a server at ``attn_dp_size``."""
     files = tuple(tempfile.NamedTemporaryFile("w+", suffix=s) for s in (".out", ".err"))
     try:
         process = popen_launch_server(
@@ -71,13 +64,7 @@ def _launch(attn_dp_size: int, flag: list, env: dict):
             return_stdout_stderr=files,
         )
     except Exception:
-        refused = A2A_REFUSED in _read(files)
         _close(files)
-        if refused:
-            raise unittest.SkipTest(
-                f"attention DP {attn_dp_size} at TP{TP}: this SGLang refuses "
-                "FlashInfer's all-to-all with attention TP > 1 inside DP attention"
-            )
         raise
     return process, files
 

@@ -88,9 +88,7 @@ flashinfer_nvlink_one_sided --moe-runner-backend flashinfer_cutedsl
 unset); EAGLE (or NEXTN) with `--speculative-eagle-topk 1`; decode CUDA graphs; and
 none of deterministic inference, two-batch or single-batch overlap, the DP LM head,
 multi-layer EAGLE, adaptive speculation, redundant experts or an expert-distribution
-recorder. A setup it does not serve stops at startup, naming each reason. At attention
-TP > 1 SGLang itself must admit the FlashInfer all-to-all with attention TP inside DP
-attention, which SGLang before that change refuses at startup.
+recorder. A setup it does not serve stops at startup, naming each reason.
 
 The slots (`runtime.DP_SLOTS` ship; `runtime.DP_OPT_IN_SLOTS` run only when listed in
 `SGLANG_NVIDIA_MEGAKERNEL_SLOTS`) and the SGLang slot each fills:
