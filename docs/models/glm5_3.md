@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | B300 / GB300 (SM103), Rubin (SM107) | 8 (one node, or two trays of one NVLink domain); 4 (one GB300 tray or one Rubin node) | TP8: MTP target verify steps of 4 to 16 rows (batch 1 to 4 at 4 rows a request, batch 1 to 2 at 6); TP4: verify steps of up to 48 rows at 4 to 6 rows a request (batch 1 to 8 at 6); the NextN draft step in its captured graphs |
 | Rubin (SM107), GLM-5.2 | 16 (four trays of one NVLink domain) | One request, EAGLE 7 steps / topk 1 / 8 draft tokens: the 75-layer decoder chain, dense layers 0-2, the fused NextN draft and the fused verify tail. See [TP16 on Rubin](#tp16-on-rubin) |
-| GB300 (SM103), DP attention | 4, 8, 16 or 32 with `--attn-dp-size` > 1 (attention TP = TP / attention DP), EP = TP | MTP decode: every target verify graph the decode CUDA graphs capture (up to 1024 rows a DP group) and the NextN draft's captured draft-decode and draft-extend graphs. See [DP attention on GB300](#dp-attention-on-gb300) |
+| GB300 (SM103), DP attention | 4 with `--attn-dp-size` 2 or 4 (attention TP = TP / attention DP), EP = TP | MTP decode: every target verify graph the decode CUDA graphs capture (up to 1024 rows a DP group) and the NextN draft's captured draft-decode and draft-extend graphs. See [DP attention on GB300](#dp-attention-on-gb300) |
 
 Larger verify steps, prefill and extend run SGLang's standard path, and the NextN draft step runs on its draft spec.
 
@@ -80,8 +80,8 @@ covered step). Prefill, extend and eager steps run SGLang's path with no slot, a
 from the decode graph runner's warm-up runs before each target-verify capture, which
 take the slots too (every rank runs them alike).
 
-It needs GB300 (SM103); TP 4, 8, 16 or 32 with `--ep-size` equal to the TP size and an
-attention DP size that divides it; `--kv-cache-dtype fp8_e4m3 --page-size 64
+It needs GB300 (SM103); TP 4 with `--ep-size 4` and an attention DP size of 2 or 4;
+`--kv-cache-dtype fp8_e4m3 --page-size 64
 --attention-backend dsa --dsa-decode-backend trtllm --moe-a2a-backend
 flashinfer_nvlink_one_sided --moe-runner-backend flashinfer_cutedsl
 --speculative-moe-runner-backend flashinfer_trtllm` and `--moe-dense-tp-size 1` (or

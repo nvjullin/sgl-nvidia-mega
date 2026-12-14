@@ -63,20 +63,7 @@ def isa(monkeypatch):
     return isa
 
 
-@pytest.mark.parametrize(
-    "tp, dp_size",
-    [(4, 4), (4, 2), (8, 8), (8, 4), (16, 16), (16, 4), (32, 8), (32, 32)],
-    ids=[
-        "dep4",
-        "tp4-dp2",
-        "dep8",
-        "tp8-dp4",
-        "dep16",
-        "tp16-dp4",
-        "tp32-dp8",
-        "dep32",
-    ],
-)
+@pytest.mark.parametrize("tp, dp_size", [(4, 4), (4, 2)], ids=["dep4", "tp4-dp2"])
 def test_the_served_layouts_are_admitted(isa, tp, dp_size):
     assert dp.config_reasons(_cfg(tp, dp_size), None) == []
     assert dp.config_reasons(_cfg(tp, dp_size, disaggregation_mode="null"), None) == []
@@ -85,14 +72,14 @@ def test_the_served_layouts_are_admitted(isa, tp, dp_size):
 @pytest.mark.parametrize(
     "cfg, why",
     [
-        (_cfg(8, 3), "attention DP 3 does not divide TP8"),
+        (_cfg(4, 3), "attention DP 3 does not divide TP4"),
         (_cfg(2, 2), "TP2 with DP attention"),
-        (_cfg(64, 8), "TP64 with DP attention"),
-        (_cfg(32, 8, ep=8), "EP size 8"),
-        (_cfg(8, 8, moe_runner_backend="flashinfer_trtllm"), "moe_runner_backend"),
-        (_cfg(8, 8, moe_a2a_backend="deepep"), "moe_a2a_backend"),
-        (_cfg(8, 8, enable_dp_lm_head=True), "enable_dp_lm_head"),
-        (_cfg(8, 8, disaggregation_mode="prefill"), "prefill role"),
+        (_cfg(8, 8), "TP8 with DP attention: served at TP [4]"),
+        (_cfg(4, 4, ep=2), "EP size 2"),
+        (_cfg(4, 4, moe_runner_backend="flashinfer_trtllm"), "moe_runner_backend"),
+        (_cfg(4, 4, moe_a2a_backend="deepep"), "moe_a2a_backend"),
+        (_cfg(4, 4, enable_dp_lm_head=True), "enable_dp_lm_head"),
+        (_cfg(4, 4, disaggregation_mode="prefill"), "prefill role"),
     ],
 )
 def test_each_refusal_is_named(isa, cfg, why):
@@ -113,18 +100,18 @@ def test_remote_instance_weight_transfer_is_admitted(isa):
 
 def test_the_waits_must_fit_sglangs_deadline(isa):
     # 30 s watchdog -> 15 s deadline, under the kernels' 20 s bound
-    reasons = dp.config_reasons(_cfg(8, 8, watchdog_timeout=30.0), None)
+    reasons = dp.config_reasons(_cfg(4, 4, watchdog_timeout=30.0), None)
     assert reasons == [
         "glm5_3/dp: --watchdog-timeout 30 s leaves a wait deadline of 15 s, under "
         "the DP kernels' wait bound of 20 s; pass at least 40"
     ]
-    assert dp.config_reasons(_cfg(8, 8, watchdog_timeout=40.0), None) == []
+    assert dp.config_reasons(_cfg(4, 4, watchdog_timeout=40.0), None) == []
 
 
 def test_the_toolchain_and_binding_are_checked(isa, monkeypatch):
     monkeypatch.setattr(spec, "toolchain_reasons", lambda: ["needs CuTe DSL"])
     monkeypatch.setattr(spec, "binding_reasons", lambda: ["binding lacks X"])
-    assert dp.config_reasons(_cfg(8, 8), None) == [
+    assert dp.config_reasons(_cfg(4, 4), None) == [
         "glm5_3/dp: needs CuTe DSL",
         "glm5_3/dp: binding lacks X",
     ]
@@ -153,8 +140,8 @@ def test_the_slot_list_is_checked_under_dp_attention(isa, monkeypatch, slots, wh
 
     monkeypatch.setattr(runtime, "SLOTS", frozenset(slots))
     for reasons in (
-        dp.config_reasons(_cfg(8, 4), None),
-        spec._config_disable_reasons(_cfg(8, 4), None),
+        dp.config_reasons(_cfg(4, 2), None),
+        spec._config_disable_reasons(_cfg(4, 2), None),
     ):
         assert any(why in r and r.startswith(runtime.SLOTS_ENV) for r in reasons), (
             reasons
@@ -179,7 +166,7 @@ def test_the_dp_kernels_compile_the_admitted_wait_bound():
 
 def test_only_gb300_is_served(isa):
     isa.value = "sm_107"
-    assert any("sm_103" in r for r in dp.config_reasons(_cfg(8, 8), None))
+    assert any("sm_103" in r for r in dp.config_reasons(_cfg(4, 4), None))
 
 
 def test_the_spec_selects_the_branch_before_the_tp_branches(monkeypatch):
