@@ -76,20 +76,16 @@ def pick(
 
 # Attention heads per rank up to which the slot ships: measured faster than SGLang's
 # three kernels at 16 heads (attention TP 4); the Triton kernel measured slower than
-# them at 64, and at 32 above 60 rows. Above it the slot runs only when SLOTS_ENV lists it.
+# them at 64, and at 32 above 60 rows.
 SHIPPED_MAX_HEADS = 16
 
 
-def heads_reason(heads: int, listed: bool) -> Optional[str]:
-    """Why uk_qpack does not run at ``heads`` attention heads per rank, or None: it
-    ships up to ``SHIPPED_MAX_HEADS``; above, it runs only when ``listed`` (the slot is
-    named in SGLANG_NVIDIA_MEGAKERNEL_SLOTS)."""
-    if heads <= SHIPPED_MAX_HEADS or listed:
+def heads_reason(heads: int) -> Optional[str]:
+    """Why uk_qpack does not run at ``heads`` attention heads per rank, or None: it runs
+    up to ``SHIPPED_MAX_HEADS``."""
+    if heads <= SHIPPED_MAX_HEADS:
         return None
-    return (
-        f"{heads} attention heads per rank (it ships at <= {SHIPPED_MAX_HEADS}; list "
-        "dp.attn_tp_uk_qpack in SGLANG_NVIDIA_MEGAKERNEL_SLOTS to run it)"
-    )
+    return f"{heads} attention heads per rank (it runs at <= {SHIPPED_MAX_HEADS})"
 
 
 def _triton_k(k_dim: int) -> bool:

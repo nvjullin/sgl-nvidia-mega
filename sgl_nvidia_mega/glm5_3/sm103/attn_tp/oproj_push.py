@@ -50,6 +50,7 @@ import cutlass.cute as cute
 import cutlass.utils as cutlass_utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 import torch as _torch
+from cutlass._mlir.dialects import llvm
 from cutlass.cute import experimental as cute_ext
 from cutlass.cute.runtime import from_dlpack, make_fake_stream
 from cutlass.cutlass_dsl import dsl_user_op
@@ -60,13 +61,6 @@ from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import (
     _resolve_tactic,
     _tcgen05_fence,
     _to_cute_swap,
-)
-
-from sgl_nvidia_mega.glm5_3.sm103.attn_tp.qa_push import (
-    _asm,
-    _bar_arrive,
-    _bar_sync,
-    _ld_phase,
 )
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
@@ -120,6 +114,41 @@ _PHASE_BAR_COUNT = 32 + _EPILOG_THREADS
 # Shared memory beside the A / B stages and the staging tile: mbarriers, the TMEM and
 # phase slots, and the 1024 B alignment of each stage buffer. An upper bound.
 _SMEM_SLACK_BYTES = 3072
+
+
+def _asm(ret, args, text, cons):
+    return llvm.inline_asm(
+        ret,
+        args,
+        text,
+        cons,
+        has_side_effects=True,
+        is_align_stack=False,
+        asm_dialect=llvm.AsmDialect.AD_ATT,
+    )
+
+
+@dsl_user_op
+def _ld_phase(addr, *, loc=None, ip=None):
+    # The push phase: bit 0 of the high 32-bit half of the int64 epoch word.
+    return cutlass.Int32(
+        _asm(
+            cutlass.Int32.mlir_type,
+            [addr.ir_value(loc=loc, ip=ip)],
+            "{ .reg .b32 e; ld.volatile.global.u32 e, [$1+4]; and.b32 $0, e, 1; }",
+            "=r,l",
+        )
+    )
+
+
+@dsl_user_op
+def _bar_arrive(bar_id: int, count: int, *, loc=None, ip=None):
+    _asm(None, [], f"bar.arrive {bar_id}, {count};", "")
+
+
+@dsl_user_op
+def _bar_sync(bar_id: int, count: int, *, loc=None, ip=None):
+    _asm(None, [], f"bar.sync {bar_id}, {count};", "")
 
 
 @dsl_user_op

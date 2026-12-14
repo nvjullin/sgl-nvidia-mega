@@ -224,13 +224,8 @@ def test_the_builds_read_the_target_layers_and_the_draft_decoder():
     ]
 
 
-@pytest.mark.parametrize(
-    "heads, listed, applied", [(16, False, True), (32, False, False), (32, True, True)]
-)
-def test_uk_qpack_ships_at_16_heads_per_rank_and_above_runs_only_when_listed(
-    monkeypatch, caplog, heads, listed, applied
-):
-    from sgl_nvidia_mega.glm5_3 import runtime
+@pytest.mark.parametrize("heads, applied", [(16, True), (32, False)])
+def test_uk_qpack_runs_up_to_16_heads_per_rank(monkeypatch, caplog, heads, applied):
     from sgl_nvidia_mega.glm5_3.dp import uk_qpack
 
     monkeypatch.setattr(uk_qpack, "setup_reasons", lambda **kw: [])
@@ -239,7 +234,6 @@ def test_uk_qpack_ships_at_16_heads_per_rank_and_above_runs_only_when_listed(
         "build",
         lambda **kw: SimpleNamespace(summary=lambda: "uk", rows=tuple(kw["rows"])),
     )
-    monkeypatch.setattr(runtime, "listed", lambda slot: listed)
     with caplog.at_level("INFO", logger=attention.logger.name):
         slot = attention.build_uk_qpack(
             _model(heads), {uk_qpack.SLOT}, [6, 12], role="target"

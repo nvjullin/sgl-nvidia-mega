@@ -85,34 +85,19 @@ def _setup(**kw):
 # admission -----------------------------------------------------------------------------
 
 
-def test_admits_the_served_setup(monkeypatch):
-    from sgl_nvidia_mega.glm5_3 import runtime
-
+def test_admits_the_served_setup():
     assert _setup() == []
     assert _setup(capability=(10, 0)) == []
-    monkeypatch.setattr(runtime, "listed", lambda slot: slot == kmla.SLOT)
-    assert _setup(heads=32) == [] and _setup(heads=64) == []
 
 
-@pytest.mark.parametrize(
-    "heads, listed, refused",
-    [(16, False, False), (32, False, True), (64, False, True), (32, True, False)],
-)
-def test_ships_up_to_16_heads_per_rank_and_above_runs_only_when_listed(
-    monkeypatch, heads, listed, refused
-):
-    from sgl_nvidia_mega.glm5_3 import runtime
-
-    monkeypatch.setattr(runtime, "listed", lambda slot: listed and slot == kmla.SLOT)
+@pytest.mark.parametrize("heads, refused", [(16, False), (32, True), (64, True)])
+def test_runs_up_to_16_heads_per_rank(heads, refused):
     reasons = _setup(heads=heads)
     if refused:
-        assert reasons == [
-            f"{heads} query heads per rank (it ships at <= 16; list dp.attn_tp_kmla "
-            "in SGLANG_NVIDIA_MEGAKERNEL_SLOTS to run it)"
-        ]
+        assert reasons == [f"{heads} query heads per rank (it runs at <= 16)"]
     else:
         assert reasons == []
-    assert kmla.heads_reason(8, listed=False) is None
+    assert kmla.heads_reason(8) is None
 
 
 @pytest.mark.parametrize(

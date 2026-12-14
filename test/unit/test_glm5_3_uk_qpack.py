@@ -86,14 +86,10 @@ def test_tcgen05_serves_at_most_8_rows_a_head(heads, top):
 # ---- setup refusals ----
 
 
-def test_uk_qpack_ships_up_to_16_heads_per_rank_and_is_opt_in_above():
-    assert glue.heads_reason(16, listed=False) is None
-    assert glue.heads_reason(8, listed=False) is None
-    why = glue.heads_reason(32, listed=False)
-    assert "32 attention heads per rank" in why
-    assert "SGLANG_NVIDIA_MEGAKERNEL_SLOTS" in why
-    # listed in the slot list, it runs above the bound too
-    assert glue.heads_reason(32, listed=True) is None
+def test_uk_qpack_runs_up_to_16_heads_per_rank():
+    assert glue.heads_reason(16) is None
+    assert glue.heads_reason(8) is None
+    assert glue.heads_reason(32) == "32 attention heads per rank (it runs at <= 16)"
 
 
 def test_the_glm5_3_setup_is_served():

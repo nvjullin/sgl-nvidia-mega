@@ -252,7 +252,6 @@ def build_uk_qpack(
     """uk_qpack for ``model``'s attention at ``rows`` with slot ``dp.attn_tp_uk_qpack``
     where its setup takes it (each reason it does not is logged), else None. Runs in the
     megakernel build, before the KV cache is sized."""
-    from sgl_nvidia_mega.glm5_3 import runtime
     from sgl_nvidia_mega.glm5_3.dp import uk_qpack
 
     if uk_qpack.SLOT not in slots:
@@ -263,7 +262,7 @@ def build_uk_qpack(
         cos_sin_cache=attn.rotary_emb.cos_sin_cache,
         is_neox=attn.rotary_emb.is_neox_style,
     )
-    heads = uk_qpack.heads_reason(attn.num_local_heads, runtime.listed(uk_qpack.SLOT))
+    heads = uk_qpack.heads_reason(attn.num_local_heads)
     if heads is not None:
         why.append(heads)
     if why:

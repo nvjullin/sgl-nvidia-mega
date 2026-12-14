@@ -130,47 +130,11 @@ def test_the_toolchain_and_binding_are_checked(isa, monkeypatch):
     ]
 
 
-def test_the_qkv_a_gather_and_push_run_only_when_listed(monkeypatch):
+def test_every_dp_slot_ships():
     from sgl_nvidia_mega.glm5_3 import runtime
 
-    slots = ("dp.attn_tp_qkv_a_gather", "dp.attn_tp_qkv_a_push")
-    for slot in slots:
-        assert slot not in runtime.SHIPPED_SLOTS and slot in runtime.OPT_IN_SLOTS
-    # listed, they are known slots
-    monkeypatch.setattr(runtime, "SLOTS", frozenset({*slots, "dp.attn_tp_push"}))
-    assert runtime.slot_reasons() == []
-
-
-def test_the_early_input_norm_runs_only_when_listed(monkeypatch):
-    from sgl_nvidia_mega.glm5_3 import runtime
-
-    slot = "dp.attn_tp_input_norm_early"
-    assert slot not in runtime.SHIPPED_SLOTS and slot in runtime.OPT_IN_SLOTS
-    # the shipped default serves: no shipped slot needs an opt-in one
-    monkeypatch.setattr(runtime, "SLOTS", frozenset(runtime.SHIPPED_SLOTS))
-    assert runtime.slot_reasons() == []
-
-
-def test_the_indexer_split_runs_only_when_listed(monkeypatch):
-    from sgl_nvidia_mega.glm5_3 import runtime
-
-    slot = "dp.attn_tp_indexer_split"
-    assert slot not in runtime.SHIPPED_SLOTS and slot in runtime.OPT_IN_SLOTS
-    monkeypatch.setattr(runtime, "SLOTS", frozenset({slot}))
-    assert runtime.slot_reasons() == []
-
-
-def test_a_slot_is_listed_only_when_the_slot_list_names_it(monkeypatch):
-    from sgl_nvidia_mega.glm5_3 import runtime
-
-    slot = "dp.attn_tp_uk_qpack"
-    monkeypatch.setattr(runtime, "SLOTS", frozenset({slot}))
-    monkeypatch.delenv(runtime.SLOTS_ENV, raising=False)
-    # the shipped default lists nothing
-    assert not runtime.listed(slot)
-    monkeypatch.setenv(runtime.SLOTS_ENV, slot)
-    assert runtime.listed(slot)
-    assert not runtime.listed("dp.push_a2a")
+    assert set(runtime.DP_SLOTS) <= set(runtime.SHIPPED_SLOTS)
+    assert not [slot for slot in runtime.OPT_IN_SLOTS if slot.startswith("dp.")]
 
 
 @pytest.mark.parametrize(
@@ -181,18 +145,6 @@ def test_a_slot_is_listed_only_when_the_slot_list_names_it(monkeypatch):
             "slot 'dp.push_fused_quant' needs slot 'dp.push_a2a'",
         ),
         ({"dp.attn_tp_fused_rs_norm"}, "needs slot 'dp.attn_tp_push'"),
-        (
-            {"dp.attn_tp_qkv_a_push", "dp.attn_tp_push"},
-            "slot 'dp.attn_tp_qkv_a_push' needs slot 'dp.attn_tp_qkv_a_gather'",
-        ),
-        (
-            {"dp.attn_tp_qkv_a_push", "dp.attn_tp_qkv_a_gather"},
-            "slot 'dp.attn_tp_qkv_a_push' needs slot 'dp.attn_tp_push'",
-        ),
-        (
-            {"dp.attn_tp_input_norm_early", "dp.attn_tp_push"},
-            "slot 'dp.attn_tp_input_norm_early' needs slot 'dp.attn_tp_qkv_a_push'",
-        ),
         ({"dp.typo"}, "unknown slot 'dp.typo'"),
     ],
 )
@@ -314,36 +266,6 @@ def test_the_build_puts_each_slot_in_the_table(monkeypatch, caplog):
         "DP attention: verify widths [4, 8] on slots ['router_tiny_gemm_max_rows']"
     )
     assert moe.router_tiny_gemm_summary() in caplog.text
-
-
-def test_the_qkv_a_gather_names_why_it_is_not_applied(monkeypatch, caplog):
-    from sgl_nvidia_mega.glm5_3.dp import qkv_a
-
-    monkeypatch.setattr(
-        qkv_a, "setup_reasons", lambda parallel, config: ["two-batch overlap"]
-    )
-    monkeypatch.setattr(qkv_a, "layer_reasons", lambda model: [])
-    parallel = SimpleNamespace(attn_tp_size=1, moe_dense_tp_size=1)
-    model = SimpleNamespace(config=None)
-    ctx = SimpleNamespace(binding=None)
-    with caplog.at_level("INFO", logger=dp.logger.name):
-        assert dp._qkv_a(model, ctx, parallel, frozenset(), True) == (False, {})
-        assert caplog.text == ""
-        got = dp._qkv_a(model, ctx, parallel, frozenset({qkv_a.GATHER_SLOT}), True)
-    assert got == (False, {})
-    assert (
-        "dp.attn_tp_qkv_a_gather not applied: attention TP 1; SGLang passed no binding "
-        "(its relayout_weights moves the weights); two-batch overlap"
-    ) in caplog.text
-    # admitted, the push needs the push collectives' setup
-    monkeypatch.setattr(qkv_a, "setup_reasons", lambda parallel, config: [])
-    parallel = SimpleNamespace(attn_tp_size=4, moe_dense_tp_size=2)
-    ctx = SimpleNamespace(binding=object())
-    caplog.clear()
-    with caplog.at_level("INFO", logger=dp.logger.name):
-        slots = frozenset({qkv_a.GATHER_SLOT, qkv_a.PUSH_SLOT})
-        assert dp._qkv_a(model, ctx, parallel, slots, True) == (True, {})
-    assert "dp.attn_tp_qkv_a_push not applied: the dense layers' MLP" in caplog.text
 
 
 class _Mode:
