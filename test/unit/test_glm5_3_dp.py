@@ -244,7 +244,6 @@ def test_the_tp_branches_refuse_expert_parallelism():
         "expert parallelism (EP 8) is served with DP attention only"
     ]
     assert spec.ep_reasons(SimpleNamespace(ep_size=1)) == []
-    assert spec.ep_reasons(SimpleNamespace()) == []
 
 
 def test_the_spec_lists_the_features_and_sizes():

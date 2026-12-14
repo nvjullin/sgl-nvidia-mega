@@ -132,7 +132,7 @@ class DraftTop1:
     def owns(self, forward_batch) -> Optional[Top1Fold]:
         """The step's fold when this rank reduces the step's top-1 (a draft decode the
         worker passed one of this draft's folds), else None; host state only."""
-        fold = getattr(forward_batch, "draft_step_fold", None)
+        fold = forward_batch.draft_step_fold
         if not isinstance(fold, Top1Fold) or fold.owner is not self:
             return None
         if not forward_batch.forward_mode.is_decode():

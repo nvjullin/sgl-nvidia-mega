@@ -143,7 +143,6 @@ def test_only_a_draft_decode_with_its_own_fold_reduces_its_top1():
     assert top1.owns(fb(fold)) is fold
     # the worker withheld the fold (draft probabilities, logprobs, a token map)
     assert top1.owns(fb(None)) is None
-    assert top1.owns(SimpleNamespace(forward_mode=_Mode(True))) is None
     assert top1.owns(fb(other.fold(batch_size=4, num_steps=5))) is None
     assert top1.owns(fb(object())) is None
     assert top1.owns(fb(fold, decode=False)) is None

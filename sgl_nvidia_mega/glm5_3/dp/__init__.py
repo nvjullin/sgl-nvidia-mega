@@ -118,8 +118,7 @@ ENV = {"SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO": False}
 
 def attention_tp_size(cfg) -> int:
     """The attention TP size of a DP-attention setup (tp_size / attn_dp_size)."""
-    dp = int(getattr(cfg, "attn_dp_size", None) or 1)
-    return int(cfg.tp_size) // dp
+    return int(cfg.tp_size) // int(cfg.attn_dp_size)
 
 
 def config_reasons(cfg, hf_config) -> list[str]:
@@ -139,8 +138,8 @@ def config_reasons(cfg, hf_config) -> list[str]:
     if isa != ISA:
         reasons.append(f"DP attention runs on {ISA} (GB300) only, not {isa}")
     tp = int(cfg.tp_size)
-    dp = int(getattr(cfg, "attn_dp_size", None) or 1)
-    ep = int(getattr(cfg, "ep_size", None) or 1)
+    dp = int(cfg.attn_dp_size)
+    ep = int(cfg.ep_size)
     if tp not in TP_SIZES:
         reasons.append(f"TP{tp} with DP attention: served at TP {sorted(TP_SIZES)}")
     if tp % dp:
@@ -152,7 +151,7 @@ def config_reasons(cfg, hf_config) -> list[str]:
     reasons += deadline_reasons(
         cfg, WAIT_TIMEOUT_NS / 1e9, "the DP kernels' wait bound of"
     )
-    mode = getattr(cfg, "disaggregation_mode", None) or "null"
+    mode = cfg.disaggregation_mode
     if mode not in ("null", "decode"):
         reasons.append(
             f"PD disaggregation ({mode} role): served in the decode role only; launch "
@@ -177,7 +176,7 @@ def is_dp_attention(cfg=None) -> bool:
     """Whether the server runs DP attention: from the server arguments when given (at
     argument resolution), else from SGLang's parallel state (at load and build)."""
     if cfg is not None:
-        return int(getattr(cfg, "attn_dp_size", None) or 1) > 1
+        return int(cfg.attn_dp_size) > 1
     from sglang.srt.runtime_context import get_parallel
 
     return bool(get_parallel().attn_dp_enabled)
