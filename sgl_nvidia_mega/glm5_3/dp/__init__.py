@@ -4,9 +4,9 @@
 DP-attention branch (``spec._config_disable_reasons`` / ``_build`` select it whenever
 the server runs DP attention, before any TP-size branch).
 
-Layouts: TP 4 to 32 split into DP groups of any attention TP size (e.g. DP 8 x attention
-TP 1, or DP 8 x attention TP 4), the MoE expert-parallel over the whole TP group on
-FlashInfer's one-sided NVLink all-to-all with the CuTe DSL runner (the NextN draft's MoE
+Layouts: TP 4 as attention DP 4 (attention TP 1) or attention DP 2 (attention TP 2), the
+layouts with accuracy and speed results; the MoE expert-parallel over the whole TP
+group on FlashInfer's one-sided NVLink all-to-all with the CuTe DSL runner (the NextN draft's MoE
 on TRT-LLM), MTP with top-1 drafts.
 
 The built objects (``executor.DpVerify``, ``draft.DpDraft``) run SGLang's own target
@@ -72,11 +72,12 @@ ISA = "sm_103"
 # The verify widths (one DP group's rows) the spec offers under DP attention: SGLang asks
 # the build for range(tokens, MAX_ROWS + 1, tokens); the build serves the widths its
 # decode graphs capture (captured_widths), each kernel up to its own row limit (wider
-# steps of a kernel run its stock body). DEP8 / DEP16 decode at 32 requests a rank and 6
-# tokens a request verifies 192 rows a step.
+# steps of a kernel run its stock body). DEP4 decode at 32 requests a rank and 6 tokens a
+# request verifies 192 rows a step.
 MAX_ROWS = 1024
-# TP sizes served (the push all-to-all serves EP 2-32; EP = TP)
-TP_SIZES = frozenset({4, 8, 16, 32})
+# TP sizes served: those with accuracy and speed results (the push all-to-all serves
+# EP 2-32; EP = TP)
+TP_SIZES = frozenset({4})
 # The bound of every cross-GPU wait in the DP kernels (kWaitTimeoutNs in
 # sm103/ep/push_a2a.cuh and sm103/attn_tp/sp_push.cuh, pinned by a unit test): past it
 # the waiting rank traps. The hops' bound (sm103/hop/constants.py TIMEOUT_NS).
