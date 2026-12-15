@@ -81,6 +81,11 @@ MAX_ROWS = 1024
 # EP = TP.)
 LAYOUTS = frozenset({(4, 4), (4, 2), (8, 8), (16, 16), (32, 8)})
 TP_SIZES = frozenset(tp for tp, _ in LAYOUTS)
+# The attention TP from which a layer projects its slice of the rows and gathers the
+# projection (dp.qkv_a: the gather, its push GEMM and the early input norm) and splits
+# the indexer's top-k over the group (dp.indexer_split): the release recipes run them at
+# attention TP 4 (TP32 as 8 DP groups); attention TP 2 is served without them
+ATTN_TP_SLICE_MIN = 4
 # The bound of every cross-GPU wait in the DP kernels (kWaitTimeoutNs in
 # sm103/ep/push_a2a.cuh and sm103/attn_tp/sp_push.cuh, pinned by a unit test): past it
 # the waiting rank traps. The hops' bound (sm103/hop/constants.py TIMEOUT_NS).
@@ -232,6 +237,87 @@ def _shared_gate_up(model, widths, parallel, rank0):
     return shared
 
 
+def _qkv_a(model, ctx, parallel, slots, rank0):
+    """(gather, push GEMM flags) of the qkv_a slots (``dp.qkv_a``) at attention TP >=
+    ``ATTN_TP_SLICE_MIN``: whether the target's layers project their slice and gather
+    it, and the ``AttnTpPush`` flags of its push GEMM ({}: none); each slot not applied
+    is logged."""
+    from sgl_nvidia_mega.glm5_3.dp import collectives, qkv_a
+
+    if qkv_a.GATHER_SLOT not in slots:
+        return False, {}
+    why = []
+    if parallel.attn_tp_size < ATTN_TP_SLICE_MIN:
+        why.append(
+            f"attention TP {parallel.attn_tp_size} (it runs at attention TP >= "
+            f"{ATTN_TP_SLICE_MIN})"
+        )
+    if ctx.binding is None:
+        why.append("SGLang passed no binding (its relayout_weights moves the weights)")
+    why += qkv_a.setup_reasons(parallel, model.config) + qkv_a.layer_reasons(model)
+    if why:
+        _log(rank0, "%s not applied: %s", qkv_a.GATHER_SLOT, "; ".join(why))
+        return False, {}
+    if qkv_a.PUSH_SLOT not in slots:
+        return True, {}
+    why = collectives.tp_reason(parallel)
+    if why is not None:
+        _log(rank0, "%s not applied: %s", qkv_a.PUSH_SLOT, why)
+        return True, {}
+    import torch
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    return True, dict(
+        qkv_a_push=qkv_a.push_gemm(device), qkv_a_push_norms=True, early_pdl=True
+    )
+
+
+def _qkv_a_fields(model, ctx, parallel, widths, push, flags, slots, rank0) -> dict:
+    """The table fields of the qkv_a gather (and its push and early norms): the target's
+    layers project their slice with the merged weight and gather it."""
+    from sgl_nvidia_mega.glm5_3.dp import qkv_a
+
+    world = parallel.attn_tp_size
+    pushes = bool(flags) and push is not None
+    # the push GEMM projects this rank's rows of a width
+    push_rows = (
+        sorted({w // world for w in widths if w % world == 0} - {0}) if pushes else None
+    )
+    qkv = qkv_a.build(
+        model,
+        ctx.binding,
+        gather=None if push is None else push.all_gather,
+        push=None if push is None else push.push,
+        push_rows=push_rows,
+    )
+    _log(
+        rank0,
+        "%s: %d layers project their rows' slice with [fused_qkv_a | indexer wk + gate] and gather the projection%s",
+        qkv_a.GATHER_SLOT,
+        len(qkv.layers),
+        " (pushed from the GEMM)" if push_rows else "",
+    )
+    fields = dict(
+        attn_input_on_slices=True,
+        mla_qkv_latent=qkv.latent,
+        mla_qk_norms=qkv.qk_norms,
+        indexer_key_gate=qkv.key_gate,
+    )
+    if qkv_a.EARLY_NORM_SLOT in slots:
+        if push_rows:
+            early = qkv_a.build_early_norm(model, qkv.layers, model.config.hidden_size)
+            fields["rmsnorm_pdl_trigger_at_start"] = early
+            _log(
+                rank0,
+                "%s: %d layers' input norms trigger the qkv_a push GEMM at their start",
+                qkv_a.EARLY_NORM_SLOT,
+                len(early),
+            )
+        else:
+            _log(rank0, "%s not applied: no qkv_a push GEMM", qkv_a.EARLY_NORM_SLOT)
+    return fields
+
+
 def _push_tail_flags(slots, rank0) -> dict:
     """The fused-tail flags of the push all-to-all (``dp.push_tail``): the slots requested
     that this FlashInfer's CuTe DSL MoE can take (each not applied is logged). Every rank
@@ -260,6 +346,34 @@ def _push_tail_flags(slots, rank0) -> dict:
             )
         flags["fused_recv"] = why is None
     return flags
+
+
+def _indexer_split(model, ctx, widths, slots, rank0):
+    """The indexer top-k split (``dp.indexer_split``, not built) at attention TP >=
+    ``ATTN_TP_SLICE_MIN``, or None (logged)."""
+    from sglang.srt.runtime_context import get_parallel
+
+    from sgl_nvidia_mega.glm5_3.dp import indexer_split
+
+    if indexer_split.SLOT not in slots:
+        return None
+    attn_tp = get_parallel().attn_tp_size
+    if attn_tp < ATTN_TP_SLICE_MIN:
+        _log(
+            rank0,
+            "%s not applied: attention TP %d (it runs at attention TP >= %d)",
+            indexer_split.SLOT,
+            attn_tp,
+            ATTN_TP_SLICE_MIN,
+        )
+        return None
+    first = indexer_split.first_indexer_layer(model)
+    if first is None:
+        _log(rank0, "%s not applied: no layer runs the indexer", indexer_split.SLOT)
+        return None
+    return indexer_split.create(
+        widths=widths, rows_per_req=ctx.tokens_per_request, first_layer=first
+    )
 
 
 def build_target(model, hf_config, ctx):
@@ -319,7 +433,11 @@ def build_target(model, hf_config, ctx):
         and collectives.tp_reason(parallel) is None
     ):
         oproj = attention.oproj_push_gemm(model, widths, parallel.attn_tp_size)
-    push = collectives.build(parallel, SLOTS, widths, oproj_push=oproj)
+    gather_qkv_a, qkv_a_flags = _qkv_a(model, ctx, parallel, SLOTS, rank0)
+    split = _indexer_split(model, ctx, widths, SLOTS, rank0)
+    # the split's top-k all-gather runs on the push collectives at its own row counts
+    rows = sorted(set(widths) | (split.gathered_rows() if split is not None else set()))
+    push = collectives.build(parallel, SLOTS, rows, oproj_push=oproj, **qkv_a_flags)
     if push is not None:
         fields["attn_tp_collectives"] = push
         _log(rank0, "%s", push.push.summary())
@@ -334,6 +452,16 @@ def build_target(model, hf_config, ctx):
         model, SLOTS, widths, modes=("target_verify",), role="target"
     )
     fields["topk_v2_paged_kernel"] = attention.build_topk_discard(SLOTS)
+    if gather_qkv_a:
+        fields.update(
+            _qkv_a_fields(model, ctx, parallel, widths, push, qkv_a_flags, SLOTS, rank0)
+        )
+    if split is not None:
+        import torch
+
+        split.gather = None if push is None else push.all_gather
+        split.build(device=torch.device("cuda", torch.cuda.current_device()))
+        fields["indexer_paged_topk"] = split
     slots = table(**fields)
     on = sorted(k for k, v in fields.items() if v is not None)
     summary = "DP attention: " + (
