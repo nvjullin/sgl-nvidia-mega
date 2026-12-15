@@ -376,6 +376,26 @@ def _indexer_split(model, ctx, widths, slots, rank0):
     )
 
 
+def _tp1_proj(model, ctx, rank0) -> None:
+    """Slot ``dp.tp1_proj_tgv`` (``dp.tp1_proj``): at attention TP 1 with TP >=
+    ``tp1_proj.MIN_TP``, registers SGLang's TGV routing for the o_proj and q_b shapes and
+    moves each o_proj weight into padded storage; each reason it does not is logged.
+    Every rank decides alike: the attention TP, the TP size and the BF16 backend are
+    global."""
+    from sgl_nvidia_mega.glm5_3.dp import tp1_proj
+    from sgl_nvidia_mega.glm5_3.runtime import SLOTS
+
+    if tp1_proj.SLOT not in SLOTS:
+        return
+    why = tp1_proj.build_reason()
+    if why is None and ctx.binding is None:
+        why = "SGLang passed no binding (its relayout_weights moves the weights)"
+    if why is not None:
+        _log(rank0, "%s not applied: %s", tp1_proj.SLOT, why)
+        return
+    _log(rank0, "%s: %s", tp1_proj.SLOT, tp1_proj.build(model, ctx.binding))
+
+
 def build_target(model, hf_config, ctx):
     """The target's verify step under DP attention (``executor.DpVerify``): the slots of
     ``runtime.SLOTS`` that the setup takes, each built for the captured widths (each one
@@ -393,6 +413,7 @@ def build_target(model, hf_config, ctx):
     # only the captured widths: SGLang offers every multiple of the request's rows up to
     # MAX_ROWS, and only captured verify graphs run the step
     widths = captured_widths(ctx.widths, ctx.tokens_per_request)
+    _tp1_proj(model, ctx, rank0)
     fields = {}
     if "dp.push_a2a" in SLOTS:
         why = moe.push_reasons(model)
