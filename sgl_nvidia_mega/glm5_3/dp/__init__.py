@@ -4,9 +4,9 @@
 DP-attention branch (``spec._config_disable_reasons`` / ``_build`` select it whenever
 the server runs DP attention, before any TP-size branch).
 
-Layouts: TP 4 as attention DP 4 (attention TP 1) or attention DP 2 (attention TP 2), the
-layouts with accuracy and speed results; the MoE expert-parallel over the whole TP
-group on FlashInfer's one-sided NVLink all-to-all with the CuTe DSL runner (the NextN draft's MoE
+Layouts (``LAYOUTS``): TP 4 as attention DP 4 or 2, TP 8 as attention DP 8, TP 16 as
+attention DP 16, and TP 32 as attention DP 8 (attention TP 4); the MoE expert-parallel
+over the whole TP group on FlashInfer's one-sided NVLink all-to-all with the CuTe DSL runner (the NextN draft's MoE
 on TRT-LLM), MTP with top-1 drafts.
 
 The built objects (``executor.DpVerify``, ``draft.DpDraft``) run SGLang's own target
@@ -72,12 +72,15 @@ ISA = "sm_103"
 # The verify widths (one DP group's rows) the spec offers under DP attention: SGLang asks
 # the build for range(tokens, MAX_ROWS + 1, tokens); the build serves the widths its
 # decode graphs capture (captured_widths), each kernel up to its own row limit (wider
-# steps of a kernel run its stock body). DEP4 decode at 32 requests a rank and 6 tokens a
-# request verifies 192 rows a step.
+# steps of a kernel run its stock body). DEP4, DEP8 and DEP16 decode at 32 requests a
+# rank and 6 tokens a request verifies 192 rows a step.
 MAX_ROWS = 1024
-# TP sizes served: those with accuracy and speed results (the push all-to-all serves
-# EP 2-32; EP = TP)
-TP_SIZES = frozenset({4})
+# The (TP, attention DP) layouts served: TP4 with attention DP 4 and 2, and the decode
+# layouts of the GB300 GLM-5.3 release recipes (DEP8, DEP16, and TP32 as 8 DP groups of
+# attention TP 4). Any other pair stops at startup. (The push all-to-all serves EP 2-32;
+# EP = TP.)
+LAYOUTS = frozenset({(4, 4), (4, 2), (8, 8), (16, 16), (32, 8)})
+TP_SIZES = frozenset(tp for tp, _ in LAYOUTS)
 # The bound of every cross-GPU wait in the DP kernels (kWaitTimeoutNs in
 # sm103/ep/push_a2a.cuh and sm103/attn_tp/sp_push.cuh, pinned by a unit test): past it
 # the waiting rank traps. The hops' bound (sm103/hop/constants.py TIMEOUT_NS).
@@ -141,10 +144,13 @@ def config_reasons(cfg, hf_config) -> list[str]:
     tp = int(cfg.tp_size)
     dp = int(cfg.attn_dp_size)
     ep = int(cfg.ep_size)
-    if tp not in TP_SIZES:
-        reasons.append(f"TP{tp} with DP attention: served at TP {sorted(TP_SIZES)}")
     if tp % dp:
         reasons.append(f"attention DP {dp} does not divide TP{tp}")
+    elif (tp, dp) not in LAYOUTS:
+        reasons.append(
+            f"TP{tp} with attention DP {dp}: served at (TP, attention DP) "
+            f"{sorted(LAYOUTS)}"
+        )
     if ep != tp:
         reasons.append(f"EP size {ep}: the MoE spans the TP group (EP = TP = {tp})")
     reasons += pinned_reasons(cfg, SERVER_ARGS, ENV)
