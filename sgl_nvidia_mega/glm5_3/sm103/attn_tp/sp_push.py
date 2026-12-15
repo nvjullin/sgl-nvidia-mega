@@ -4,7 +4,7 @@
 # Adapted from SGLang (Apache-2.0, SGLang Team): python/sglang/kernels/ops/communication/sp_collective.py
 # (Tuning, _jit_module).
 """Launchers of the attention-TP push collectives this package adds to SGLang's SP collectives (``sp_push.cuh``
-next to this file): the fused reduce-scatter + residual add + RMSNorm and its receive of rows a fused producer
+next to this file): the fused reduce-scatter + residual add + RMSNorm and the receives of rows a fused producer
 pushed. The plain reduce-scatter and all-gathers are SGLang's own (``sp_collective`` with a bounded wait,
 ``glm5_3/dp/attn_tp.py``). One JIT module per attention-TP world size, on SGLang's ``load_jit`` and its
 ``sgl_kernel/*`` headers.
@@ -21,6 +21,8 @@ raises, so no step compiles; ``build`` raises during CUDA-graph capture.
 Numerics, per launcher (the stock path in SGLang is NCCL's reduce-scatter / all-gather and its fused add +
 RMSNorm, so every reduction here changes the arithmetic on purpose):
 
+- ``all_gather_pushed``: a copy, except that a 32-bit word of two +0.0 BF16 values comes back as (-0.0, +0.0)
+  (the protocol's empty marker is the all-zero word): equal values, as SGLang's ``sp_collective.all_gather``.
 - ``reduce_scatter_add_rmsnorm``: with rs SGLang's ``sp_collective.reduce_scatter_res`` value (bf16 of the
   fp32 sum of the world partials in rank order) and x = fp32(rs) + fp32(residual), writes
   bf16(x) to the residual (bitwise the reduce-scatter followed by an fp32 add rounded once) and
@@ -28,6 +30,9 @@ RMSNorm, so every reduction here changes the arithmetic on purpose):
   a separate fused add + RMSNorm (the output may differ in the last bits). ``cluster_size`` 3 changes only that order.
 - ``reduce_scatter_add_rmsnorm_pushed``: the cluster kernel's receive, bitwise identical to
   ``reduce_scatter_add_rmsnorm`` (cluster 3) when the producer pushed what that kernel's push phase stores.
+- ``all_gather_pushed_seg_rmsnorm``: the gathered rows as ``all_gather_pushed``; each segment
+  bf16(x * rsqrt(mean(x^2) + eps) * gamma) of the gathered fp32 values, the sum of squares in another order than
+  a separate RMSNorm (the output may differ in the last bits). ``early_trigger`` moves only the PDL trigger.
 """
 
 from __future__ import annotations
@@ -104,6 +109,8 @@ MAX_WORLD = 16
 WRAPPERS = (
     "reduce_scatter_add_rmsnorm",
     "reduce_scatter_add_rmsnorm_pushed",
+    "all_gather_pushed",
+    "all_gather_pushed_seg_rmsnorm",
 )
 # The cluster shape the cluster kernels are compiled for: 6144-wide rows over 3 CTAs of 256 threads
 CLUSTER_ROW_WIDTH = 6144
@@ -208,6 +215,63 @@ def reduce_scatter_add_rmsnorm_pushed(
         residual.view(-1),
         weight.view(-1),
         eps,
+        tuning.num_blocks,
+        tuning.block_size,
+    )
+    return output
+
+
+def all_gather_pushed(
+    world_size: int, comm, output: torch.Tensor, *, tuning: Tuning
+) -> torch.Tensor:
+    """The receive half of ``all_gather`` into ``output`` (every rank's shard in rank order), for shards a fused
+    producer already stored into slot (phase, rank) of every rank through the multicast alias."""
+    flat = output.view(-1)
+    _module(world_size).all_gather_pushed(
+        comm,
+        flat[: flat.numel() // world_size],
+        flat,
+        tuning.num_blocks,
+        tuning.block_size,
+    )
+    return output
+
+
+def all_gather_pushed_seg_rmsnorm(
+    world_size: int,
+    comm,
+    output: torch.Tensor,
+    q_out: torch.Tensor,
+    k_out: torch.Tensor,
+    q_gamma: torch.Tensor,
+    k_gamma: torch.Tensor,
+    *,
+    q_eps: float,
+    k_eps: float,
+    q_col0: int,
+    k_col0: int,
+    early_trigger: bool,
+    tuning: Tuning,
+) -> torch.Tensor:
+    """``all_gather_pushed`` into ``output`` [rows, width] that also writes RMSNorm(output[:, q_col0 : q_col0 +
+    q_cols]) * q_gamma into ``q_out`` and the same for the k segment into ``k_out``; one CTA per gathered row
+    (``tuning.num_blocks`` CTAs stride over the rows). ``early_trigger``: the next kernel (PDL) may launch before
+    the receive instead of after it."""
+    flat = output.view(-1)
+    _module(world_size).all_gather_pushed_seg_rmsnorm(
+        comm,
+        flat[: flat.numel() // world_size],
+        flat,
+        q_out,
+        k_out,
+        q_gamma,
+        k_gamma,
+        q_eps,
+        k_eps,
+        output.shape[-1],
+        q_col0,
+        k_col0,
+        early_trigger,
         tuning.num_blocks,
         tuning.block_size,
     )

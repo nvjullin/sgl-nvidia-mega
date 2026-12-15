@@ -122,11 +122,21 @@ def test_the_toolchain_and_binding_are_checked(isa, monkeypatch):
     ]
 
 
-def test_every_dp_slot_ships():
+def test_every_dp_slot_ships(monkeypatch):
     from sgl_nvidia_mega.glm5_3 import runtime
 
     assert set(runtime.DP_SLOTS) <= set(runtime.SHIPPED_SLOTS)
     assert not [slot for slot in runtime.OPT_IN_SLOTS if slot.startswith("dp.")]
+    # the release recipes' EP32 decode runs these at attention TP 4
+    assert {
+        "dp.attn_tp_qkv_a_gather",
+        "dp.attn_tp_qkv_a_push",
+        "dp.attn_tp_input_norm_early",
+        "dp.attn_tp_indexer_split",
+    } <= set(runtime.DP_SLOTS)
+    # the shipped default serves: every slot a shipped slot needs ships too
+    monkeypatch.setattr(runtime, "SLOTS", frozenset(runtime.SHIPPED_SLOTS))
+    assert runtime.slot_reasons() == []
 
 
 @pytest.mark.parametrize(
@@ -137,6 +147,18 @@ def test_every_dp_slot_ships():
             "slot 'dp.push_fused_quant' needs slot 'dp.push_a2a'",
         ),
         ({"dp.attn_tp_fused_rs_norm"}, "needs slot 'dp.attn_tp_push'"),
+        (
+            {"dp.attn_tp_qkv_a_push", "dp.attn_tp_push"},
+            "slot 'dp.attn_tp_qkv_a_push' needs slot 'dp.attn_tp_qkv_a_gather'",
+        ),
+        (
+            {"dp.attn_tp_qkv_a_push", "dp.attn_tp_qkv_a_gather"},
+            "slot 'dp.attn_tp_qkv_a_push' needs slot 'dp.attn_tp_push'",
+        ),
+        (
+            {"dp.attn_tp_input_norm_early", "dp.attn_tp_push"},
+            "slot 'dp.attn_tp_input_norm_early' needs slot 'dp.attn_tp_qkv_a_push'",
+        ),
         ({"dp.typo"}, "unknown slot 'dp.typo'"),
     ],
 )
@@ -258,6 +280,66 @@ def test_the_build_puts_each_slot_in_the_table(monkeypatch, caplog):
         "DP attention: verify widths [4, 8] on slots ['router_tiny_gemm_max_rows']"
     )
     assert moe.router_tiny_gemm_summary() in caplog.text
+
+
+def test_the_qkv_a_gather_names_why_it_is_not_applied(monkeypatch, caplog):
+    from sgl_nvidia_mega.glm5_3.dp import qkv_a
+
+    monkeypatch.setattr(
+        qkv_a, "setup_reasons", lambda parallel, config: ["two-batch overlap"]
+    )
+    monkeypatch.setattr(qkv_a, "layer_reasons", lambda model: [])
+    parallel = SimpleNamespace(attn_tp_size=1, moe_dense_tp_size=1)
+    model = SimpleNamespace(config=None)
+    ctx = SimpleNamespace(binding=None)
+    with caplog.at_level("INFO", logger=dp.logger.name):
+        assert dp._qkv_a(model, ctx, parallel, frozenset(), True) == (False, {})
+        assert caplog.text == ""
+        got = dp._qkv_a(model, ctx, parallel, frozenset({qkv_a.GATHER_SLOT}), True)
+    assert got == (False, {})
+    assert (
+        "dp.attn_tp_qkv_a_gather not applied: attention TP 1 (it runs at attention TP "
+        ">= 4); SGLang passed no binding (its relayout_weights moves the weights); "
+        "two-batch overlap"
+    ) in caplog.text
+    # attention TP 2 is served without it
+    monkeypatch.setattr(qkv_a, "setup_reasons", lambda parallel, config: [])
+    parallel = SimpleNamespace(attn_tp_size=2, moe_dense_tp_size=1)
+    ctx = SimpleNamespace(binding=object())
+    caplog.clear()
+    with caplog.at_level("INFO", logger=dp.logger.name):
+        got = dp._qkv_a(model, ctx, parallel, frozenset({qkv_a.GATHER_SLOT}), True)
+    assert got == (False, {})
+    assert "attention TP 2 (it runs at attention TP >= 4)" in caplog.text
+    # admitted, the push needs the push collectives' setup
+    monkeypatch.setattr(qkv_a, "setup_reasons", lambda parallel, config: [])
+    parallel = SimpleNamespace(attn_tp_size=4, moe_dense_tp_size=2)
+    ctx = SimpleNamespace(binding=object())
+    caplog.clear()
+    with caplog.at_level("INFO", logger=dp.logger.name):
+        slots = frozenset({qkv_a.GATHER_SLOT, qkv_a.PUSH_SLOT})
+        assert dp._qkv_a(model, ctx, parallel, slots, True) == (True, {})
+    assert "dp.attn_tp_qkv_a_push not applied: the dense layers' MLP" in caplog.text
+
+
+@pytest.mark.parametrize("attn_tp, split", [(1, False), (2, False), (4, True)])
+def test_the_indexer_split_runs_at_attention_tp_4(monkeypatch, caplog, attn_tp, split):
+    from sgl_nvidia_mega.glm5_3.dp import indexer_split
+
+    _parallel(monkeypatch, attn_dp_enabled=True, attn_tp_size=attn_tp)
+    monkeypatch.setattr(indexer_split, "first_indexer_layer", lambda model: 0)
+    monkeypatch.setattr(indexer_split, "create", lambda **kw: ("split", kw))
+    ctx = SimpleNamespace(tokens_per_request=7)
+    with caplog.at_level("INFO", logger=dp.logger.name):
+        got = dp._indexer_split(None, ctx, (28, 56), {indexer_split.SLOT}, True)
+    if split:
+        assert got == (
+            "split",
+            dict(widths=(28, 56), rows_per_req=7, first_layer=0),
+        )
+    else:
+        assert got is None
+        assert f"attention TP {attn_tp} (it runs at attention TP >= 4)" in caplog.text
 
 
 class _Mode:

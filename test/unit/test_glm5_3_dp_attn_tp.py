@@ -11,9 +11,11 @@ on CPU with SGLang's workspace, SP collectives, norm and GEMM dispatch faked and
 - the plain reduce-scatter and all-gathers run SGLang's SP collectives with the wait bound, and decline when
   another communicator already holds the world size there;
 - each collective declines (before any launch) exactly where the push kernels cannot take the call;
-- the launch shapes are the measured tuning: multicast all-gather grid, fused RS + norm clusters;
+- the launch shapes are the measured tuning: multicast all-gather grid, fused RS + norm clusters, segment-norm
+  receive;
 - the pushed o_proj output: any other push collective raises until the fused RS + norm receives it, the fused
   RS + norm raises on another input or when it declines it, and the receive clears it;
+- the qkv_a push launches its GEMM with the slot layout and receives with or without the segment norms;
 - every launcher passes its kernel's arguments in the order sp_push.cuh declares them;
 - the SGLang headers sp_push.cuh includes provide the names it uses.
 """
@@ -301,11 +303,9 @@ def test_plain_collectives_decline_when_sglang_holds_another_communicator(sg):
     assert not push.all_gather(bf16(28, 6144), bf16(7, 6144))
     assert _launches(sg) == []
     # the package's own push kernels still run on the group's communicator
-    assert push.reduce_scatter_add_rmsnorm(
-        bf16(28, 6144), bf16(7, 6144), _RMSNorm(6144)
-    )
+    assert push.all_gather_pushed(bf16(28, 2784))
     ((name, _, comm, *_),) = _launches(sg)
-    assert name == "reduce_scatter_add_rmsnorm" and comm is sg.lease.comm
+    assert name == "all_gather_pushed" and comm is sg.lease.comm
 
 
 def test_build_refuses_capture_before_compiling(sg):
@@ -326,7 +326,7 @@ def test_collectives_before_build_raise(sg):
     with pytest.raises(RuntimeError, match="before build"):
         push.reduce_scatter(bf16(7, 6144), bf16(28, 6144))
     with pytest.raises(RuntimeError, match="before build"):
-        push.all_gather(bf16(28, 6144), bf16(7, 6144))
+        push.all_gather_push_target(7 * 2784 * 2)
 
 
 def test_a_row_count_not_built_raises_only_where_it_would_launch(sg):
@@ -415,6 +415,22 @@ def test_every_launcher_passes_its_kernels_arguments(monkeypatch):
     sp_push.reduce_scatter_add_rmsnorm_pushed(
         4, comm, local, local, gamma, 1e-5, tuning=t
     )
+    sp_push.all_gather_pushed(4, comm, full, tuning=t)
+    sp_push.all_gather_pushed_seg_rmsnorm(
+        4,
+        comm,
+        full,
+        bf16(8, 16),
+        bf16(8, 8),
+        bf16(16),
+        bf16(8),
+        q_eps=1e-5,
+        k_eps=1e-6,
+        q_col0=0,
+        k_col0=16,
+        early_trigger=True,
+        tuning=t,
+    )
     assert set(fake.calls) == set(sp_push.WRAPPERS)
     for name, args in fake.calls.items():
         params = _cuh_params(name)
@@ -422,6 +438,11 @@ def test_every_launcher_passes_its_kernels_arguments(monkeypatch):
         assert args[0] is comm and params[0] == "ref"
         i = params.index("num_blocks")
         assert args[i : i + 2] == (3, 256) and params[i + 1] == "block_size", name
+    # the receive-only launchers size this rank's shard from the output
+    args = fake.calls["all_gather_pushed"]
+    assert args[1].numel() == 2 * 64 and args[2].numel() == 8 * 64
+    args = fake.calls["all_gather_pushed_seg_rmsnorm"]
+    assert args[1].numel() == 2 * 64 and args[9:13] == (64, 0, 16, True)
     assert fake.calls["reduce_scatter_add_rmsnorm"][-3:] == (3, 256, 3)
 
 
@@ -478,6 +499,37 @@ def test_all_gather_runs_multicast_or_unicast(sg):
         "wait_timeout_ns": WAIT_TIMEOUT_NS,
     }
     assert not push.all_gather(out, torch.zeros(7, 6144))
+
+
+def test_all_gather_pushed_needs_multicast_and_a_slot(sg):
+    push = _built(sg)
+    assert not push.all_gather_pushed(torch.zeros(28, 2784))
+    assert not push.all_gather_pushed(bf16(7, 6))  # 42 elements: not world shards
+    assert not push.all_gather_pushed(bf16(4 * 200, 2784))  # > 1 MiB per shard
+    assert _launches(sg) == []
+    out = bf16(28, 2784)
+    assert push.all_gather_pushed(out)
+    ((name, _, _, args, kw),) = _launches(sg)
+    assert name == "all_gather_pushed" and args[0] is out
+    assert kw["tuning"] == attn_tp.multicast_all_gather_tuning(out[:7], 4)
+    sg.multicast = False
+    push = _built(sg)
+    assert not push.all_gather_pushed(out)
+    assert push.all_gather_push_target(7 * 2784 * 2) is None
+
+
+def test_all_gather_push_target(sg):
+    push = _built(sg)
+    target = push.all_gather_push_target(7 * 2784 * 2)
+    assert target == attn_tp.AllGatherPushTarget(
+        mc_base=0xAB << 32,
+        slot_bytes=SLOT,
+        rank=1,
+        world_size=WORLD,
+        epoch_ptr=sg.lease._control.epoch.data_ptr(),
+    )
+    for nbytes in (0, SLOT + 16, 7 * 2784 * 2 + 8):
+        assert push.all_gather_push_target(nbytes) is None
 
 
 # fused reduce-scatter + add + RMSNorm ---------------------------------------------------------------------------
@@ -607,6 +659,8 @@ def test_pending_raise_rules(sg):
     with pytest.raises(RuntimeError, match=pending):
         push.all_gather(bf16(28, 6144), bf16(7, 6144))
     with pytest.raises(RuntimeError, match=pending):
+        push.all_gather_pushed(bf16(28, 2784))
+    with pytest.raises(RuntimeError, match=pending):
         push.projection_reduce_scatter_push(bf16(28, 4096), bf16(6144, 4096), norm=norm)
     # a collective that declines before the check does not raise (as before the move)
     assert not push.reduce_scatter(bf16(7, 6144), torch.zeros(28, 6144))
@@ -667,6 +721,113 @@ def test_oproj_push_asks_the_gemm_for_its_tactic(sg):
     assert kw["tactic"] == 21
 
 
+# the qkv_a push ------------------------------------------------------------------------------------------------
+
+
+def _qkv_a(sg, tactic=(32, 8, 256, 11, 2)):
+    def launch(x, weight, **kw):
+        sg.log.append(("qkv_a_push", x, weight, kw))
+
+    return attn_tp.PushGemm(tactic=lambda m, n, k: tactic, launch=launch)
+
+
+def _norms(q=2048, k=512, k0=2048):
+    return (
+        attn_tp.SegmentNorm(col0=0, gamma=bf16(q), eps=1e-6),
+        attn_tp.SegmentNorm(col0=k0, gamma=bf16(k), eps=1e-5),
+    )
+
+
+@pytest.mark.parametrize(
+    "rows, width, tuning",
+    [
+        (28, 2784, (28, 352)),
+        (200, 2784, (148, 352)),
+        (28, 2624, (28, 352)),
+        (4, 6144, (4, 512)),
+    ],
+)
+def test_seg_norm_tuning(rows, width, tuning):
+    assert attn_tp.seg_norm_tuning(rows, width) == tuning
+
+
+def test_qkv_a_push_with_norms_and_early_pdl(sg):
+    push = _built(sg, qkv_a_push=_qkv_a(sg), qkv_a_push_norms=True, early_pdl=True)
+    x, w, norms = bf16(7, 6144), bf16(2784, 6144), _norms()
+    pushed = push.projection_all_gather_pushed(x, w, norms)
+    gemm, receive = _launches(sg)
+    assert gemm[0] == "qkv_a_push" and gemm[1] is x and gemm[2] is w
+    assert gemm[3] == dict(
+        tactic=(32, 8, 256, 11, 2),
+        mc_base=0xAB << 32,
+        epoch_ptr=push._epoch_ptr,
+        rank=1,
+        world_size=WORLD,
+        slot_bytes=SLOT,
+    )
+    name, _, _, args, kw = receive
+    assert name == "all_gather_pushed_seg_rmsnorm"
+    assert args[0] is pushed.gathered and pushed.gathered.shape == (28, 2784)
+    q_out, k_out = pushed.normed
+    assert args[1] is q_out and args[2] is k_out
+    assert q_out.shape == (28, 2048) and k_out.shape == (28, 512)
+    assert args[3] is norms[0].gamma and args[4] is norms[1].gamma
+    assert kw == dict(
+        q_eps=1e-6,
+        k_eps=1e-5,
+        q_col0=0,
+        k_col0=2048,
+        early_trigger=True,
+        tuning=(28, 352),
+    )
+
+
+def test_qkv_a_push_receives_without_norms(sg):
+    for flags, norms in (
+        (dict(qkv_a_push_norms=False), _norms()),
+        (dict(qkv_a_push_norms=True), None),
+        # segments the receive cannot write: overlapping, unaligned, past the row
+        (dict(qkv_a_push_norms=True), _norms(k0=2040)),
+        (dict(qkv_a_push_norms=True), _norms(k=500)),
+        (dict(qkv_a_push_norms=True), _norms(k0=2400)),
+    ):
+        push = _built(sg, qkv_a_push=_qkv_a(sg), **flags)
+        pushed = push.projection_all_gather_pushed(
+            bf16(7, 6144), bf16(2784, 6144), norms
+        )
+        gemm, receive = _launches(sg)
+        assert receive[0] == "all_gather_pushed" and receive[3][0] is pushed.gathered
+        assert pushed.normed is None
+        sg.log.clear()
+
+
+def test_qkv_a_push_declines_before_any_launch(sg):
+    x, w = bf16(7, 6144), bf16(2784, 6144)
+    assert _built(sg).projection_all_gather_pushed(x, w) is None
+    push = _built(sg, qkv_a_push=_qkv_a(sg))
+    assert push.projection_all_gather_pushed(x.t(), w) is None
+    assert push.projection_all_gather_pushed(torch.zeros(7, 6144), w) is None
+    assert push.projection_all_gather_pushed(bf16(7, 6144)[None], w) is None
+    assert push.projection_all_gather_pushed(bf16(200, 6144), w) is None  # > 1 MiB
+    none = _built(sg, qkv_a_push=_qkv_a(sg, tactic=None))
+    assert none.projection_all_gather_pushed(x, w) is None
+    sg.multicast = False
+    unicast = _built(sg, qkv_a_push=_qkv_a(sg))
+    assert unicast.projection_all_gather_pushed(x, w) is None
+    sg.multicast, sg.capability = True, (9, 0)
+    hopper = _built(sg, qkv_a_push=_qkv_a(sg))
+    assert hopper.projection_all_gather_pushed(x, w) is None
+    assert _launches(sg) == []
+
+
+def test_qkv_a_segment_norms(sg):
+    q, kv = _RMSNorm(2048, eps=1e-6), _RMSNorm(512, eps=1e-5)
+    seg_q, seg_kv = attn_tp.qkv_a_segment_norms(q, kv, 2048)
+    assert (seg_q.col0, seg_q.gamma, seg_q.eps) == (0, q.weight, 1e-6)
+    assert (seg_kv.col0, seg_kv.gamma, seg_kv.eps) == (2048, kv.weight, 1e-5)
+    assert attn_tp.qkv_a_segment_norms(q, _RMSNorm(512, torch.float32), 2048) is None
+
+
 # SGLang's headers ----------------------------------------------------------------------------------------------
 
 
@@ -691,3 +852,39 @@ def test_sglang_headers_provide_what_the_kernels_use():
         assert not missing, (header, missing)
     included = set(re.findall(r"#include <(sgl_kernel/[^>]+)>", text))
     assert included <= set(sp_push.SGLANG_HEADERS)
+
+
+@pytest.mark.parametrize(
+    "push, sm100, tactic, target, want",
+    [
+        (True, True, True, True, True),
+        (False, True, True, True, False),
+        (True, False, True, True, False),
+        (True, True, False, True, False),
+        (True, True, True, False, False),
+    ],
+)
+def test_the_qkv_a_push_applies_as_its_launch_decides(
+    push, sm100, tactic, target, want
+):
+    from sgl_nvidia_mega.glm5_3.dp.attn_tp import AttnTpPush, PushGemm
+
+    seen = []
+    p = AttnTpPush.__new__(AttnTpPush)
+    p._qkv_a_push = (
+        PushGemm(
+            tactic=lambda m, n, k: seen.append((m, n, k)) or ((1,) if tactic else None),
+            launch=None,
+        )
+        if push
+        else None
+    )
+    p.sm100 = sm100
+    p.all_gather_push_target = lambda nbytes: (
+        seen.append(nbytes) or (object() if target else None)
+    )
+    assert p.qkv_a_push_applies(8, 2784, 6144) is want
+    if push and sm100:
+        assert seen[0] == (8, 2784, 6144)
+        if tactic:
+            assert seen[1] == 8 * 2784 * 2

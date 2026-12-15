@@ -1,20 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""The attention-TP o_proj push GEMM (glm5_3/sm103/attn_tp/oproj_push.py) on CPU, with
-CuTe DSL, the CUDA driver bindings and SGLang's TGV GEMM and BF16 dispatch faked.
+"""The attention-TP push GEMMs (glm5_3/sm103/attn_tp/qa_push.py, oproj_push.py) on CPU,
+with CuTe DSL, the CUDA driver bindings and SGLang's TGV GEMM and BF16 dispatch faked.
 
+- qkv_a push: the tactic table picks per row count, every listed tactic is legal and
+  fits shared memory with the phase slot, an illegal entry pushes nothing;
 - o_proj push: it runs SGLang's TGV pick only where its staging tile fits, and serves
   only rows that split over the ranks and that SGLang's dispatch runs on TGV, the
   dispatch read in its branch order (no autotune pick); on the GB300 production setup
   (o_proj [6144, 4096], attention TP 4) that is 20-44 and 52-60 group rows;
-- the build compiles once per tactic for the served rows, raises during CUDA graph
+- both builds compile once per tactic for the served rows, raise during CUDA graph
   capture, and a launch raises for rows that were not built or for another tactic;
 - a launch hands the kernel the slot layout it was given.
 """
 
+import ast
 import contextlib
+import hashlib
 import importlib
 import sys
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 
 import pytest
@@ -24,8 +29,9 @@ BF16 = torch.bfloat16
 # cutlass.utils.get_smem_capacity_in_bytes("sm_100")
 SMEM_CAPACITY = 232448
 _MK = "sgl_nvidia_mega.glm5_3.sm103"
+_QA = f"{_MK}.attn_tp.qa_push"
 _OPROJ = f"{_MK}.attn_tp.oproj_push"
-_RELOADED = (_OPROJ,)
+_RELOADED = (f"{_MK}.ep.warp_splitk", _QA, _OPROJ)
 _TGV = "sglang.kernels.ops.gemm.cutedsl_bf16_gemm"
 _UNQUANT = "sglang.srt.layers.quantization.unquant"
 
@@ -108,7 +114,7 @@ def _leading(t: torch.Tensor) -> int:
 
 @pytest.fixture
 def fake(monkeypatch):
-    """The module imported under fake CuTe DSL, CUDA driver, SGLang TGV GEMM and
+    """The two modules imported under fake CuTe DSL, CUDA driver, SGLang TGV GEMM and
     SGLang BF16 dispatch; torch.cuda's device, stream and capture queries faked."""
     state = SimpleNamespace(
         compiles=[],
@@ -191,6 +197,7 @@ def fake(monkeypatch):
     # sys.modules entries and the package attributes the import rebinds.
     saved = {name: sys.modules.pop(name) for name in _RELOADED if name in sys.modules}
     try:
+        state.qa = importlib.import_module(_QA)
         state.oproj = importlib.import_module(_OPROJ)
         yield state
     finally:
@@ -206,6 +213,207 @@ def fake(monkeypatch):
                 else:
                     delattr(package, child)
         sys.modules.update(saved)
+
+
+# ---------------------------------------------------------------- qkv_a push
+
+
+@pytest.mark.parametrize(
+    "m, n, tactic",
+    [
+        (1, 2784, (32, 8, 256, 11, 2)),
+        (8, 2784, (32, 8, 256, 11, 2)),
+        (9, 2784, (32, 16, 256, 9, 2)),
+        (16, 2784, (32, 16, 256, 9, 2)),
+        (17, 2784, (32, 32, 256, 5, 2)),
+        (32, 2784, (32, 32, 256, 5, 2)),
+        (8, 2624, (32, 8, 256, 10, 2)),
+        (9, 2624, (32, 16, 256, 9, 2)),
+        (21, 2624, (32, 32, 256, 5, 2)),
+        (0, 2784, None),
+        (33, 2784, None),
+        (8, 2048, None),
+    ],
+)
+def test_qkv_a_push_tactic_per_row_count(fake, m, n, tactic):
+    assert fake.qa.push_tactic(m, n, 6144) == tactic
+
+
+def test_qkv_a_tactics_are_legal_and_fit_with_the_phase_slot(fake):
+    from sgl_nvidia_mega.glm5_3.sm103.ep import warp_splitk
+
+    m_lo = 1
+    for (n, k), entries in fake.qa._TACTICS.items():
+        m_lo = 1
+        for m_hi, fields in entries:
+            tactic = warp_splitk.WarpSplitKTactic(*fields)
+            for m in range(m_lo, m_hi + 1):
+                warp_splitk.validate_tactic(tactic, m, n, k)
+                assert fake.qa.push_tactic(m, n, k) == fields
+            assert (
+                warp_splitk._smem_bytes(tactic) + fake.qa._PHASE_SMEM_BYTES
+                <= SMEM_CAPACITY
+            )
+            # the epilogue stages the BF16 tile over the FP32 partials
+            partials = (
+                warp_splitk._COMPUTE_WARPS
+                * (tactic.output_tile * tactic.token_tile // 32)
+                * 34
+                * 4
+            )
+            assert tactic.output_tile * tactic.token_tile * 2 <= partials
+            assert tactic.output_tile % 8 == 0
+            m_lo = m_hi + 1
+        assert m_lo == fake.qa.MAX_M + 1
+
+
+def _top_level_name(node):
+    if isinstance(node, (ast.FunctionDef, ast.ClassDef)):
+        return node.name
+    if isinstance(node, ast.Assign) and len(node.targets) == 1:
+        target = node.targets[0]
+        return target.id if isinstance(target, ast.Name) else None
+    if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+        return node.target.id
+    return None
+
+
+# The warp split-K helpers qa_push takes from sm103/ep/warp_splitk.py, whose code (ast.unparse
+# digest under Python 3.12) equals FlashInfer 0.7.4's (77039051b0be) dense_bf16_gemm_warp_splitk.py:
+# the push GEMM is FlashInfer's kernel only while they stay so.
+_SHARED_HELPERS = (
+    "_MMA_SHAPE",
+    "_COMPUTE_WARPS",
+    "_A_LOADER_WARPS",
+    "_A_LOADER_THREADS",
+    "_MAX_M",
+    "_MAILBOX_GROUP_VALUES",
+    "_MAILBOX_PADDED_GROUP_VALUES",
+    "_partial_offset",
+    "_a_fragment_offset",
+    "_b_pair_offset",
+    "_ldmatrix_x4",
+    "_l2_policy_evict_first",
+    "_cp_async_16_with_policy",
+    "WarpSplitKTactic",
+    "_align_up",
+    "_smem_bytes",
+    "_make_smem_layout",
+)
+_FLASHINFER_0_7_4_HELPERS = "5d983cd4b2fe39e8"
+
+
+def test_qkv_a_push_shares_flashinfer_0_7_4_helpers():
+    import sgl_nvidia_mega
+
+    path = Path(sgl_nvidia_mega.__file__).parent / "glm5_3/sm103/ep/warp_splitk.py"
+    nodes = {_top_level_name(n): n for n in ast.parse(path.read_text()).body}
+    digest = hashlib.sha256(
+        "".join(ast.unparse(nodes[name]) for name in _SHARED_HELPERS).encode()
+    ).hexdigest()[:16]
+    assert digest == _FLASHINFER_0_7_4_HELPERS, (
+        "sm103/ep/warp_splitk.py changed a helper the qkv_a push kernel shares: check it "
+        "against FlashInfer 0.7.4's warp split-K kernel before re-pinning"
+    )
+
+
+def test_qkv_a_push_refuses_an_illegal_table_entry(fake, monkeypatch):
+    # stages beyond the ring cap
+    monkeypatch.setitem(fake.qa._TACTICS, (2784, 6144), ((8, (32, 8, 256, 17, 2)),))
+    assert fake.qa.push_tactic(4, 2784, 6144) is None
+
+
+def test_qkv_a_build_compiles_once_per_tactic_for_served_rows(fake):
+    weight = torch.zeros(2784, 6144, dtype=BF16)
+    served = fake.qa.build(weight, [1, 4, 8, 9, 16, 21, 32, 33, 40, 0, 4])
+    assert served == {
+        1: (32, 8, 256, 11, 2),
+        4: (32, 8, 256, 11, 2),
+        8: (32, 8, 256, 11, 2),
+        9: (32, 16, 256, 9, 2),
+        16: (32, 16, 256, 9, 2),
+        21: (32, 32, 256, 5, 2),
+        32: (32, 32, 256, 5, 2),
+    }
+    compiled = sorted(
+        (k.output_tile, k.token_tile, k.k_tile, k.stages, k.b_loader_warps, k.use_pdl)
+        for k in fake.compiles
+    )
+    assert compiled == [
+        (32, 8, 256, 11, 2, True),
+        (32, 16, 256, 9, 2, True),
+        (32, 32, 256, 5, 2, True),
+    ]
+    assert fake.compiles[0].smem_bytes > 0
+    assert fake.qa.built_tactic(None, 21, 2784, 6144) == (32, 32, 256, 5, 2)
+    assert fake.qa.built_tactic(None, 33, 2784, 6144) is None
+    # a second build of the same rows compiles nothing
+    fake.qa.build(weight, [2, 30])
+    assert len(fake.compiles) == 3
+
+
+def test_qkv_a_build_refuses_under_capture(fake):
+    fake.capturing = True
+    with pytest.raises(RuntimeError, match="CUDA graph capture"):
+        fake.qa.build(torch.zeros(2784, 6144, dtype=BF16), [8])
+    assert not fake.compiles and not fake.qa._BUILT
+
+
+def test_qkv_a_build_refuses_a_strided_weight(fake):
+    weight = torch.zeros(2784, 6144 * 2, dtype=BF16)[:, :6144]
+    with pytest.raises(ValueError, match="row-major BF16"):
+        fake.qa.build(weight, [8])
+
+
+def test_qkv_a_launch_needs_the_built_rows_and_tactic(fake):
+    weight = torch.zeros(2784, 6144, dtype=BF16)
+    fake.qa.build(weight, [8])
+    kwargs = dict(
+        mc_base=1 << 40,
+        epoch_ptr=4096,
+        rank=1,
+        world_size=4,
+        slot_bytes=1 << 20,
+    )
+    with pytest.raises(RuntimeError, match="not built for 9 rows"):
+        fake.qa.gemm_all_gather_push(
+            torch.zeros(9, 6144, dtype=BF16),
+            weight,
+            tactic=(32, 16, 256, 9, 2),
+            **kwargs,
+        )
+    with pytest.raises(ValueError, match="built at"):
+        fake.qa.gemm_all_gather_push(
+            torch.zeros(8, 6144, dtype=BF16),
+            weight,
+            tactic=(32, 8, 256, 10, 2),
+            **kwargs,
+        )
+    assert not fake.launches
+
+
+def test_qkv_a_launch_passes_the_slot_layout(fake):
+    weight = torch.zeros(2784, 6144, dtype=BF16)
+    fake.qa.build(weight, [8])
+    fake.qa.gemm_all_gather_push(
+        torch.zeros(8, 6144, dtype=BF16),
+        weight,
+        tactic=(32, 8, 256, 11, 2),
+        mc_base=1 << 40,
+        epoch_ptr=4096,
+        rank=3,
+        world_size=4,
+        slot_bytes=1 << 20,
+    )
+    ((kernel, args),) = fake.launches
+    assert kernel.token_tile == 8 and kernel.stages == 11
+    # mc_base, the epoch word, rank r's slot and the phase stride, in 16 B packs
+    assert args[2:6] == (
+        ("i64", 1 << 40),
+        ("i64", 4096),
+        ("i64", 3 * (1 << 16)),
+        ("i64", 4 * (1 << 16)),
+    )
 
 
 # ---------------------------------------------------------------- o_proj push
