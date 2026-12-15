@@ -100,6 +100,7 @@ The slots (`runtime.DP_SLOTS`, all shipped) and the SGLang slot each fills:
 | `dp.router_tiny_gemm` | `router_tiny_gemm_max_rows` | MoE layers, target and draft | The router GEMM on the tiny-GEMM kernel up to 160 rows |
 | `dp.router_mask_padded_rows` | `moe_router_masks_padded_rows` | MoE layers, target and draft | SGLang's router masks the CUDA graph's padded rows in its own launch instead of a separate mask launch |
 | `dp.shared_gate_up_silu` | `mlp_gate_up_act` | MoE layers' shared experts of the target, where SGLang's BF16 GEMM runs FlashInfer's warp split-K | The shared expert's gate_up GEMM and SiLU-mul in one launch |
+| `dp.tp1_proj_tgv` | none (SGLang's per-shape TGV routing, `register_tgv_m_ranges`) | attention TP 1 with TP >= 8 (DEP8, DEP16) | The attention's o_proj and q_b BF16 GEMMs on SGLang's CuTe DSL TGV kernel at 32-128 rows a rank (SGLang's per-shape routing, so the draft's GEMMs of those shapes take it too), the o_proj weights stored with their rows padded by 128 elements through SGLang's `relayout_weights` |
 | `dp.attn_tp_push`, `dp.attn_tp_fused_rs_norm` | `attn_tp_collectives` | attention TP > 1, target and draft | The attention-TP all-gathers and reduce-scatters as SGLang's one-round push kernels (`sp_collective`, with a bounded wait) over the group's symmetric workspace, and the MLP input's reduce-scatter, residual add and RMSNorm in one kernel |
 | `dp.attn_tp_oproj_push` | `attention_output_projection` | attention TP > 1, target, where SGLang's own o_proj GEMM runs TGV | The o_proj GEMM pushing its rows into the fused reduce-scatter + add + RMSNorm, which only receives |
 | `dp.attn_tp_qkv_a_gather`, `dp.attn_tp_qkv_a_push`, `dp.attn_tp_input_norm_early` | `attn_input_on_slices`, `mla_qkv_latent`, `indexer_key_gate`, `mla_qk_norms`, `rmsnorm_pdl_trigger_at_start` | attention TP >= 4 (TP32 as 8 DP groups), target | Each rank projects its slice of the rows with `[fused_qkv_a \| indexer wk + gate]` (one weight storage per layer, laid out at build through SGLang's `relayout_weights`) and gathers the projection, the GEMM pushing its rows into the gather with the q_a / kv_a norms in the receive; the layer's input add + RMSNorm lets that GEMM launch at its start |
@@ -131,8 +132,9 @@ o_proj push (its rows are SGLang's TGV GEMM's), the top-k discard and the draft 
 are bit for bit SGLang's; the indexer split selects each row's KV slots as SGLang's
 top-k does, up to what SGLang's top-k does not fix either (the order within a row, and
 which scores tied at the k-th value fill the last slots); and uk_qpack's Triton path,
-kmla and the qkv_a gather (its merged GEMM's tactic depends on the slice's rows; the
-push's norms are within 1 bf16 ulp of SGLang's RMSNorm) change the arithmetic. With
+kmla, the TGV projections and the qkv_a gather (its merged GEMM's tactic depends on the
+slice's rows; the push's norms are within 1 bf16 ulp of SGLang's RMSNorm) change the
+arithmetic. With
 `SGLANG_NVIDIA_MEGAKERNEL_SLOTS` listing no DP slot, no step is covered and every step
 is SGLang's own.
 
