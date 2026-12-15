@@ -63,7 +63,11 @@ def isa(monkeypatch):
     return isa
 
 
-@pytest.mark.parametrize("tp, dp_size", [(4, 4), (4, 2)], ids=["dep4", "tp4-dp2"])
+@pytest.mark.parametrize(
+    "tp, dp_size",
+    [(4, 4), (4, 2), (8, 8), (16, 16), (32, 8)],
+    ids=["dep4", "tp4-dp2", "dep8", "dep16", "tp32-dp8"],
+)
 def test_the_served_layouts_are_admitted(isa, tp, dp_size):
     assert dp.config_reasons(_cfg(tp, dp_size), None) == []
     assert dp.config_reasons(_cfg(tp, dp_size, disaggregation_mode="null"), None) == []
@@ -73,8 +77,9 @@ def test_the_served_layouts_are_admitted(isa, tp, dp_size):
     "cfg, why",
     [
         (_cfg(4, 3), "attention DP 3 does not divide TP4"),
-        (_cfg(2, 2), "TP2 with DP attention"),
-        (_cfg(8, 8), "TP8 with DP attention: served at TP [4]"),
+        (_cfg(2, 2), "TP2 with attention DP 2: served at (TP, attention DP)"),
+        (_cfg(8, 4), "TP8 with attention DP 4: served at (TP, attention DP)"),
+        (_cfg(32, 32), "TP32 with attention DP 32"),
         (_cfg(4, 4, ep=2), "EP size 2"),
         (_cfg(4, 4, moe_runner_backend="flashinfer_trtllm"), "moe_runner_backend"),
         (_cfg(4, 4, moe_a2a_backend="deepep"), "moe_a2a_backend"),
