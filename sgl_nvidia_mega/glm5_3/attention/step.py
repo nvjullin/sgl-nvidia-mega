@@ -223,6 +223,9 @@ SGLANG_MIRRORS = {
         # sgl-project/sglang#56754: the sparse MLA slot (stock without a slot
         # table); the CP live-row narrowing moved before it
         "089a6bb6c02b2b46",
+        # sgl-project/sglang#56754 with sgl-project/sglang#56661 (a prefill-only
+        # in-place output after the sparse MLA slot; decode unchanged)
+        "c47f22fd6b56a6b6",
     ),
     # the fused top-k page table is the top-k indices on the top-k backends the spec
     # serves (attention_step_reasons); the two padding helpers are copied below

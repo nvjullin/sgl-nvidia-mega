@@ -150,6 +150,9 @@ SGLANG_MIRRORS = {
         # sgl-project/sglang#56754 picks the same routes through _bf16_gemm_kind;
         # the signature _wrap_dispatch keeps is unchanged
         "ba6d6ebe06f07bca",
+        # sgl-project/sglang#56754 with sgl-project/sglang#58344 (an SM120 PDL GEMV
+        # branch ahead of the kind switch; the signature is unchanged)
+        "161ef703d933f44c",
     ),
     "kernels/ops/layernorm/muse_spark_norm_residual.py:FusedPostNormResidualPreNorm.forward_jit": "3878afc5a00035cb",
     # sgl-project/sglang#52182 retunes the launch on SM90 only.
