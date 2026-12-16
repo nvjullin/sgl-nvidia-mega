@@ -302,9 +302,7 @@ def build_kmla(
         dcp_size=get_parallel().attn_dcp_size,
         modes=modes,
         k_scales={
-            layer.self_attn.attn_mqa.layer_id: getattr(
-                layer.self_attn.attn_mqa, "k_scale_float", None
-            )
+            layer.self_attn.attn_mqa.layer_id: layer.self_attn.attn_mqa.k_scale_float
             for layer in layers
         },
     )
