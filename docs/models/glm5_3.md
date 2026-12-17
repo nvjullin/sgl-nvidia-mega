@@ -80,8 +80,8 @@ covered step). Prefill, extend and eager steps run SGLang's path with no slot, a
 from the decode graph runner's warm-up runs before each target-verify capture, which
 take the slots too (every rank runs them alike).
 
-It needs GB300 (SM103); one of the (TP, attention DP) layouts (4, 4), (4, 2), (8, 8),
-(16, 16) and (32, 8) (`dp.LAYOUTS`), with `--ep-size` equal to the TP size;
+It needs GB300 (SM103); TP 2, 4, 8, 16 or 32 (`dp.TP_SIZES`) with any attention DP size
+that divides it, and `--ep-size` equal to the TP size;
 `--kv-cache-dtype fp8_e4m3 --page-size 64
 --attention-backend dsa --dsa-decode-backend trtllm --moe-a2a-backend
 flashinfer_nvlink_one_sided --moe-runner-backend flashinfer_cutedsl
@@ -103,11 +103,11 @@ The slots (`runtime.DP_SLOTS`, all shipped) and the SGLang slot each fills:
 | `dp.tp1_proj_tgv` | none (SGLang's per-shape TGV routing, `register_tgv_m_ranges`) | attention TP 1 with TP >= 8 (DEP8, DEP16) | The attention's o_proj and q_b BF16 GEMMs on SGLang's CuTe DSL TGV kernel at 32-128 rows a rank (SGLang's per-shape routing, so the draft's GEMMs of those shapes take it too), the o_proj weights stored with their rows padded by 128 elements through SGLang's `relayout_weights` |
 | `dp.attn_tp_push`, `dp.attn_tp_fused_rs_norm` | `attn_tp_collectives` | attention TP > 1, target and draft | The attention-TP all-gathers and reduce-scatters as SGLang's one-round push kernels (`sp_collective`, with a bounded wait) over the group's symmetric workspace, and the MLP input's reduce-scatter, residual add and RMSNorm in one kernel |
 | `dp.attn_tp_oproj_push` | `attention_output_projection` | attention TP > 1, target, where SGLang's own o_proj GEMM runs TGV | The o_proj GEMM pushing its rows into the fused reduce-scatter + add + RMSNorm, which only receives (SGLang's TGV GEMM with its row-push epilogue, `tgv_push_gemm`) |
-| `dp.attn_tp_qkv_a_gather`, `dp.attn_tp_qkv_a_push`, `dp.attn_tp_input_norm_early` | `attn_input_on_slices`, `mla_qkv_latent`, `indexer_key_gate`, `mla_qk_norms`, `rmsnorm_pdl_trigger_at_start` | attention TP >= 4 (TP32 as 8 DP groups), target | Each rank projects its slice of the rows with `[fused_qkv_a \| indexer wk + gate]` (one weight storage per layer, laid out at build through SGLang's `relayout_weights`) and gathers the projection, the GEMM pushing its rows into the gather with the q_a / kv_a norms in the receive; the layer's input add + RMSNorm lets that GEMM launch at its start |
+| `dp.attn_tp_qkv_a_gather`, `dp.attn_tp_qkv_a_push`, `dp.attn_tp_input_norm_early` | `attn_input_on_slices`, `mla_qkv_latent`, `indexer_key_gate`, `mla_qk_norms`, `rmsnorm_pdl_trigger_at_start` | attention TP > 1, target | Each rank projects its slice of the rows with `[fused_qkv_a \| indexer wk + gate]` (one weight storage per layer, laid out at build through SGLang's `relayout_weights`) and gathers the projection, the GEMM pushing its rows into the gather with the q_a / kv_a norms in the receive; the layer's input add + RMSNorm lets that GEMM launch at its start |
 | `dp.attn_tp_uk_qpack` | `mla_query_kv_write` | target verify and draft decode, at most 16 attention heads a rank | The W_UK absorb, RoPE, FP8 query and KV write in one kernel |
 | `dp.attn_tp_kmla` | `sparse_mla_decode` | target and draft, at most 16 attention heads a rank | The sparse MLA over 8 or 4 KV splits |
 | `dp.attn_tp_topk_discard` | `topk_v2_paged_kernel` | target and draft | The top-k build dropping the indexer's scores from L2 after their last read |
-| `dp.attn_tp_indexer_split` | `indexer_paged_topk` | attention TP >= 4, target, from 28 rows a DP group | The indexer's top-k on each rank's share of the verify requests (SGLang's paged top-k on its `select_requests` metadata), gathered |
+| `dp.attn_tp_indexer_split` | `indexer_paged_topk` | attention TP > 1, target, from 28 rows a DP group | The indexer's top-k on each rank's share of the verify requests (SGLang's paged top-k on its `select_requests` metadata), gathered |
 | `dp.draft_top1_vocab_shards` | `lm_head_vocab_reduce` | NextN draft decode | Each rank reduces its LM-head vocabulary shard to top-1 keys, which are exchanged over TP instead of all-gathering the logits; the token reaches the EAGLE worker through the draft's `draft_step_fold` entry |
 
 Each slot serves the row counts it was built for and declines every other call before
