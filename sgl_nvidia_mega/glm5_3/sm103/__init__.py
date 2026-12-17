@@ -5,8 +5,9 @@
 Kernels only: the plugin's glue decides where they run, owns every buffer and
 calls the family ``api`` modules; nothing here reads the environment or imports
 SGLang, except SGLang's JIT loader for the CUDA C++ kernels (``ep``, ``attn_tp``) and
-SGLang's TGV GEMM, which the o_proj push subclasses (``attn_tp.oproj_push``). ``cutlass_supported()`` is the version gate the plugin checks before
-engaging any kernel: on a cutlass-dsl version this package was not validated on,
+SGLang's TGV GEMM, whose row-push variant the o_proj push launches
+(``attn_tp.oproj_push``). ``cutlass_supported()`` is the version gate the plugin checks
+before engaging any kernel: on a cutlass-dsl version this package was not validated on,
 the plugin's spec refuses the flag on it.
 """
 
