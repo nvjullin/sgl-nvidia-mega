@@ -19,9 +19,6 @@ from sglang.srt.layers.attention.dsa.dsa_topk_backend import (  # noqa: F401
 )
 
 from sgl_nvidia_mega.glm5_3.dp import attention
-
-# imported here too, against SGLang's own runtime context: importing the o_proj push
-# imports SGLang's TGV GEMM, which reads that context
 from sgl_nvidia_mega.glm5_3.sm103.attn_tp import oproj_push
 
 

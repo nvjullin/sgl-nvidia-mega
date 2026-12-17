@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""The o_proj push GEMM (glm5_3/sm103/attn_tp/oproj_push.py) on an SM100-family GPU:
-the rows it stores into the owner ranks' reduce-scatter slots are bit for bit SGLang's
-TGV GEMM's output (``cutedsl_bf16_gemm``, ``_pick_tactic``'s tactic), each 32-bit word
+"""The o_proj push GEMM (glm5_3/sm103/attn_tp/oproj_push.py, SGLang's TGV GEMM with its
+row-push epilogue) on an SM100-family GPU: the rows it stores into the owner ranks'
+reduce-scatter slots are bit for bit SGLang's stock TGV GEMM's output (``cutedsl_bf16_gemm``, ``_pick_tactic``'s tactic), each 32-bit word
 of 0 sent as 0x00008000 (the receive's empty marker), for GLM-5.3's attention-TP 4
 o_proj ([6144, 4096]) at every row count it builds, in both phases, and nothing else in
 the slots is written. The owners' slots share this GPU: the kernel stores to the

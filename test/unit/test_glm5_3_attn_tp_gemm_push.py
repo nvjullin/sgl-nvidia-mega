@@ -1,17 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """The attention-TP push GEMMs (glm5_3/sm103/attn_tp/qa_push.py, oproj_push.py) on CPU,
-with CuTe DSL, the CUDA driver bindings and SGLang's TGV GEMM and BF16 dispatch faked.
+with CuTe DSL, the CUDA driver bindings, SGLang's TGV push entry points and its BF16
+dispatch faked.
 
 - qkv_a push: the tactic table picks per row count, every listed tactic is legal and
   fits shared memory with the phase slot, an illegal entry pushes nothing;
-- o_proj push: it runs SGLang's TGV pick only where its staging tile fits, and serves
-  only rows that split over the ranks and that SGLang's dispatch runs on TGV, the
-  dispatch read in its branch order (no autotune pick); on the GB300 production setup
-  (o_proj [6144, 4096], attention TP 4) that is 20-44 and 52-60 group rows;
-- both builds compile once per tactic for the served rows, raise during CUDA graph
-  capture, and a launch raises for rows that were not built or for another tactic;
-- a launch hands the kernel the slot layout it was given.
+- o_proj push: it serves only rows that split over the ranks, that SGLang's dispatch
+  runs on TGV (the dispatch read in its branch order, no autotune pick) and whose TGV
+  tactic SGLang's push variant takes (``tgv_push_tactic``); its build compiles each
+  served row count through ``tgv_push_build``, and a launch raises for rows that were
+  not built or for another tactic and hands ``tgv_push_gemm`` its arguments;
+- the qkv_a build compiles once per tactic for the served rows and raises during CUDA
+  graph capture, and its launch raises for rows that were not built or for another
+  tactic and hands the kernel the slot layout it was given.
 """
 
 import ast
@@ -94,24 +96,6 @@ def _install(monkeypatch, name, module):
         setattr(sys.modules[parent], child, module)
 
 
-# SGLang's TGV tactic table entries the fake TGV module resolves: (cta_m, cta_n,
-# stages, use_2cta), as in cutedsl_bf16_gemm._TGV_CUTE_EXT_TACTIC_CONFIGS; 99 is no
-# TGV tactic, an M tile that is not a multiple of 8.
-_CONFIGS = {
-    9: (64, 64, 7, False),
-    12: (128, 16, 6, False),
-    21: (64, 32, 11, True),
-    23: (64, 64, 9, True),
-    24: (64, 128, 7, True),
-    28: (128, 128, 4, True),
-    99: (60, 8, 6, False),
-}
-
-
-def _leading(t: torch.Tensor) -> int:
-    return next((i for i, s in enumerate(t.stride()) if s == 1), t.dim() - 1)
-
-
 @pytest.fixture
 def fake(monkeypatch):
     """The two modules imported under fake CuTe DSL, CUDA driver, SGLang TGV GEMM and
@@ -143,27 +127,25 @@ def fake(monkeypatch):
     sys.modules["cutlass.utils"].get_smem_capacity_in_bytes = _smem_capacity
     sys.modules["cutlass.cute"].experimental = _CuteExperimental(state)
 
-    class TgvGemmCuteExtKernel:
-        def __init__(self, **kwargs):
-            self.__dict__.update(kwargs)
-
-    def _to_cute_swap(a, b, out, bias):
-        assert bias is None
-        a_swap = b.unsqueeze(0).transpose(-2, -1)
-        b_swap = a.unsqueeze(0).transpose(-2, -1)
-        c_swap = out.unsqueeze(0).transpose(-2, -1)
-        return "a", "b", "c", None, tuple(map(_leading, (a_swap, b_swap, c_swap)))
-
+    # SGLang's TGV push entry points: the push variant's tactic table, and records of
+    # its builds and launches
+    state.push_tactics = {21: 21, 23: 23, 24: None}
+    state.push_builds, state.push_launches = [], []
     tgv = _FakeModule(_TGV)
-    tgv.TgvGemmCuteExtKernel = TgvGemmCuteExtKernel
-    tgv._TGV_CUTE_EXT_CTA_K = 128
-    tgv._pick_tactic = lambda m, n, k: state.picks[(m, n, k)]
-    tgv._resolve_tactic = lambda tactic: _CONFIGS[tactic]
-    tgv._to_cute_swap = _to_cute_swap
+    tgv.tgv_push_tactic = lambda tactic: state.push_tactics.get(tactic)
+
+    def tgv_push_build(weight, m, tactic, world_size, *, use_pdl=True):
+        state.push_builds.append((tuple(weight.shape), m, tactic, world_size, use_pdl))
+
+    def tgv_push_gemm(x, weight, out, **kw):
+        state.push_launches.append((x, weight, out, kw))
+
+    tgv.tgv_push_build = tgv_push_build
+    tgv.tgv_push_gemm = tgv_push_gemm
     monkeypatch.setitem(sys.modules, _TGV, tgv)
 
     # SGLang's BF16 GEMM route view: the low-M autotuned mm_bf16 up to 16 rows, TGV at
-    # _pick_tactic's tactic above; a test changes the kind per row count.
+    # the tactic in state.picks above; a test changes the kind per row count.
     class Kind:
         LOW_M_AUTOTUNE, TGV, CUBLAS = "low_m_autotune", "tgv", "cublas"
 
@@ -419,20 +401,9 @@ def test_qkv_a_launch_passes_the_slot_layout(fake):
 # ---------------------------------------------------------------- o_proj push
 
 
-@pytest.mark.parametrize(
-    "pick, served",
-    [
-        (21, 21),  # the staging tile fits exactly: 11 * 80 * 256 + 4096 + 3072
-        (23, 23),  # the same: 9 * 96 * 256 + 8192 + 3072
-        (28, 28),  # the same: 4 * 192 * 256 + 32768 + 3072
-        (12, 12),
-        (24, None),  # 7 * 128 * 256 + 16384 + 3072 > capacity
-        (9, None),  # 7 * 128 * 256 + 8192 + 3072 > capacity
-        (99, None),  # M tile not a multiple of 8
-    ],
-)
-def test_oproj_push_tactic_is_the_tgv_pick_when_its_staging_fits(fake, pick, served):
-    assert fake.oproj.push_tactic(pick) == served
+def test_oproj_push_tactic_is_sglangs_push_variant(fake):
+    assert fake.oproj.push_tactic(21) == 21
+    assert fake.oproj.push_tactic(24) is None
 
 
 @pytest.mark.parametrize(
@@ -453,9 +424,9 @@ def test_oproj_stock_tgv_tactic_follows_sglangs_route(fake):
     assert fake.oproj.stock_tgv_tactic(20, 6144, 4096) is None
 
 
-def test_oproj_serves_even_rows_on_stock_tgv_with_a_tactic(fake):
+def test_oproj_serves_even_rows_on_stock_tgv_at_a_push_tactic(fake):
     fake.picks.update({(m, 6144, 4096): 21 for m in range(1, 65)})
-    fake.picks[(32, 6144, 4096)] = 24
+    fake.picks[(32, 6144, 4096)] = 24  # a tactic the push variant does not take
     fake.kinds[28] = fake.kind.CUBLAS
     served = {m: fake.oproj.serves(m, 6144, 4096, 4) for m in range(0, 41)}
     assert {m: t for m, t in served.items() if t is not None} == {
@@ -466,68 +437,61 @@ def test_oproj_serves_even_rows_on_stock_tgv_with_a_tactic(fake):
     }
 
 
-def test_oproj_build_compiles_once_per_tactic_for_served_rows(fake, monkeypatch):
-    compiles = []
-    monkeypatch.setattr(
-        fake.oproj,
-        "_compile",
-        lambda *key: compiles.append(key) or _Compiled(fake, key),
-    )
+def test_oproj_build_compiles_each_served_row_count(fake):
     fake.picks.update({(m, 6144, 4096): 21 if m <= 32 else 23 for m in range(1, 129)})
     weight = torch.zeros(6144, 4096, dtype=BF16)
     served = fake.oproj.build(weight, range(4, 65, 4), 4)
     assert served == {m: 21 if m <= 32 else 23 for m in range(20, 65, 4)}
-    assert sorted(compiles) == [
-        (None, 21, True, (2, 1, 1), 4),
-        (None, 23, True, (2, 1, 1), 4),
+    assert fake.push_builds == [
+        ((6144, 4096), m, t, 4, True) for m, t in sorted(served.items())
     ]
     assert fake.oproj.built_tactic(None, 36, 6144, 4096, 4) == 23
     assert fake.oproj.built_tactic(None, 16, 6144, 4096, 4) is None
     assert fake.oproj.built_tactic(None, 36, 6144, 4096, 2) is None
 
 
-def test_oproj_build_refuses_under_capture(fake, monkeypatch):
-    monkeypatch.setattr(fake.oproj, "_compile", lambda *key: pytest.fail("compiled"))
-    fake.capturing = True
-    with pytest.raises(RuntimeError, match="CUDA graph capture"):
-        fake.oproj.build(torch.zeros(6144, 4096, dtype=BF16), [24], 4)
-    assert not fake.oproj._BUILT
-
-
-def _oproj_launch(fake, m, *, tactic=21, world=4, phase_stride=None, x=None):
+def _oproj_launch(fake, m, *, tactic=21, world=4):
+    x = torch.zeros(m, 4096, dtype=BF16)
     weight = torch.zeros(6144, 4096, dtype=BF16)
+    out = torch.empty(m, 6144, dtype=BF16)
+    bases = torch.arange(world, dtype=torch.int64) << 30
     fake.oproj.gemm_reduce_scatter_push(
-        torch.zeros(m, 4096, dtype=BF16) if x is None else x,
+        x,
         weight,
-        torch.empty(m, 6144, dtype=BF16),
+        out,
         tactic=tactic,
-        owner_bases=torch.arange(world, dtype=torch.int64) << 30,
-        phase_stride=world << 20 if phase_stride is None else phase_stride,
+        owner_bases=bases,
+        phase_stride=world << 20,
         epoch_ptr=4096,
         shard_rows=m // world,
     )
+    return x, weight, out, bases
 
 
-def test_oproj_launch_needs_the_built_rows_and_tactic(fake, monkeypatch):
-    monkeypatch.setattr(fake.oproj, "_compile", lambda *key: _Compiled(fake, key))
+def test_oproj_launch_needs_the_built_rows_and_tactic(fake):
     fake.picks.update({(24, 6144, 4096): 21, (28, 6144, 4096): 21})
     fake.oproj.build(torch.zeros(6144, 4096, dtype=BF16), [24], 4)
     with pytest.raises(RuntimeError, match="not built for 28 rows"):
         _oproj_launch(fake, 28)
     with pytest.raises(ValueError, match="built at tactic 21"):
         _oproj_launch(fake, 24, tactic=23)
-    # a shard larger than its slot
-    with pytest.raises(AssertionError):
-        _oproj_launch(fake, 24, phase_stride=4 * 6 * 6144 * 2 - 4)
-    assert not fake.launches
+    # built over 4 ranks, not 2
+    with pytest.raises(RuntimeError, match="over 2 ranks"):
+        _oproj_launch(fake, 24, world=2)
+    assert fake.push_launches == []
 
 
-def test_oproj_launch_passes_the_slot_layout(fake, monkeypatch):
-    monkeypatch.setattr(fake.oproj, "_compile", lambda *key: _Compiled(fake, key))
+def test_oproj_launch_hands_sglang_its_arguments(fake):
     fake.picks[(24, 6144, 4096)] = 21
     fake.oproj.build(torch.zeros(6144, 4096, dtype=BF16), [24], 4)
-    _oproj_launch(fake, 24)
-    ((key, args),) = fake.launches
-    assert key == (None, 21, True, (2, 1, 1), 4)
-    assert args[:3] == ("a", "b", "c")
-    assert args[4:7] == (("i64", 4096), ("i64", 4 << 20), ("i32", 6))
+    x, weight, out, bases = _oproj_launch(fake, 24)
+    ((gx, gw, gout, kw),) = fake.push_launches
+    assert gx is x and gw is weight and gout is out
+    assert kw.pop("owner_bases") is bases
+    assert kw == dict(
+        tactic=21,
+        epoch_ptr=4096,
+        phase_stride=4 << 20,
+        shard_rows=6,
+        use_pdl=True,
+    )
