@@ -2,13 +2,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """The fused push MoE tail (glm5_3/dp/push_tail.py), on CPU with FlashInfer faked by a
 package on disk whose CuTe DSL MoE body has FlashInfer's call structure (moe_sort by
-keyword through its module, moe_unpermute imported per call):
+keyword through its module, moe_unpermute imported per call up to 0.7.7, or imported once
+by the module with a launch hint from 0.7.8):
 
 - inside the block the finalize runs the transport's fused finalize + combine once,
   with the expert body's routing, and the stock names come back after the block, also
   when the expert body raises;
-- AutoTuner trials keep FlashInfer's moe_sort and finalize, learn no tile, take no
-  routing and leave the shared add to the caller;
+- AutoTuner trials keep FlashInfer's moe_sort and finalize (with its launch hint), learn
+  no tile, take no routing and leave the shared add to the caller;
 - the shared fold passes the shared output to the kernel and reports it; a shared
   output on another stream joins right after moe_sort (before the tail without a
   moe_sort hook), and the fold reports the join (SGLang then does not wait again);
@@ -58,6 +59,15 @@ def moe_unpermute(
 # moe_unpermute with a parameter the replacement finalize does not take
 _FINALIZE_WIDER = _FINALIZE.replace(
     "input_is_expanded=False,", "input_is_expanded=False,\n    scale_out=None,"
+)
+
+# FlashInfer 0.7.8's moe_unpermute: a trailing launch hint for its own kernel
+_FINALIZE_HINTED = _FINALIZE.replace(
+    "input_is_expanded=False,",
+    "input_is_expanded=False,\n    expected_active_slots=None,",
+).replace(
+    'flashinfer.LOG.append("stock finalize")',
+    'flashinfer.LOG.append(f"stock finalize slots={expected_active_slots}")',
 )
 
 _SORT = """
@@ -136,11 +146,34 @@ def _moe_core_impl(
     return moe_output
 """
 
-# moe_unpermute bound once at import: the hook cannot replace it per call
-_CORE_BOUND_FINALIZE = _CORE.replace(
-    "from .moe_utils import moe_sort",
-    "from .blackwell.moe_finalize import moe_unpermute\nfrom .moe_utils import moe_sort",
-).replace("        from .blackwell.moe_finalize import moe_unpermute\n", "")
+# FlashInfer 0.7.8's layout: moe_unpermute imported once by the module (the hook replaces the
+# module's name) and called with the launch hint
+_CORE_MODULE_FINALIZE = (
+    _CORE.replace(
+        "from .moe_utils import moe_sort",
+        "from .blackwell.moe_finalize import moe_unpermute\nfrom .moe_utils import moe_sort",
+    )
+    .replace("        from .blackwell.moe_finalize import moe_unpermute\n", "")
+    .replace(
+        "            enable_pdl=True,\n        )",
+        "            enable_pdl=True,\n            expected_active_slots=2,\n        )",
+    )
+)
+
+# moe_unpermute called through moe_finalize's module object: neither layout the hook knows
+_CORE_FOREIGN_FINALIZE = _CORE.replace(
+    "        from .blackwell.moe_finalize import moe_unpermute\n",
+    "        from .blackwell import moe_finalize\n",
+).replace("        moe_unpermute(", "        moe_finalize.moe_unpermute(")
+
+# the FlashInfer layouts the hook replaces moe_unpermute in, and the stock finalize's log line
+_LAYOUTS = {
+    "per-call import": (dict(), "stock finalize"),
+    "module import": (
+        dict(core=_CORE_MODULE_FINALIZE, finalize=_FINALIZE_HINTED),
+        "stock finalize slots=2",
+    ),
+}
 
 # moe_sort called through its own module: a hook on this module's name never runs
 _CORE_FOREIGN_SORT = _CORE.replace(
@@ -184,6 +217,7 @@ def fi(tmp_path, monkeypatch):
         monkeypatch.delitem(sys.modules, name)
     monkeypatch.syspath_prepend(str(tmp_path))
     push_tail._sort_hookable.cache_clear()
+    push_tail._finalize_owner.cache_clear()
     push_tail._log_once.cache_clear()
 
     def install(core=_CORE, finalize=_FINALIZE):
@@ -209,6 +243,7 @@ def fi(tmp_path, monkeypatch):
     for name in _flashinfer_modules():
         del sys.modules[name]
     push_tail._sort_hookable.cache_clear()
+    push_tail._finalize_owner.cache_clear()
     push_tail._log_once.cache_clear()
 
 
@@ -297,18 +332,31 @@ def _body(mods, tail, *, ids=None, tile=128, offset=None, num_local=None, **kwar
 
 
 def _stock(mods):
-    return mods.finalize.moe_unpermute, mods.core.moe_sort
+    """The names the hook replaces: moe_finalize's moe_unpermute, the MoE module's (when it
+    imports one) and its moe_sort."""
+    return (
+        mods.finalize.moe_unpermute,
+        vars(mods.core).get("moe_unpermute"),
+        mods.core.moe_sort,
+    )
 
 
-def test_a_push_call_finalizes_and_combines_once_in_the_fused_kernel(fi):
-    mods = fi()
+def _finalize_name(mods):
+    """The moe_unpermute the CuTe DSL MoE calls (the MoE module's when it imports one)."""
+    return vars(mods.core).get("moe_unpermute", mods.finalize.moe_unpermute)
+
+
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_a_push_call_finalizes_and_combines_once_in_the_fused_kernel(fi, layout):
+    mods = fi(**_LAYOUTS[layout][0])
     transport = _Transport(mods.log)
     tail = _tail(transport)
     stock = _stock(mods)
+    stock_finalize = _finalize_name(mods)
     with fused_push_tail(tail) as result:
         # no shared stream to join and no routing: moe_sort is not hooked
-        assert mods.core.moe_sort is stock[1]
-        assert mods.finalize.moe_unpermute is not stock[0]
+        assert mods.core.moe_sort is stock[2]
+        assert _finalize_name(mods) is not stock_finalize
         _body(mods, tail)
     assert _stock(mods) == stock
     assert mods.log == ["sort(tile=128)", "gemms", "tail"]
@@ -333,10 +381,13 @@ def test_the_finalize_passes_expanded_rows_through(fi):
     assert transport.calls[0]["expanded"] is True
 
 
-def test_tuning_trials_keep_flashinfer_sort_and_finalize(fi, stream, caplog):
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_tuning_trials_keep_flashinfer_sort_and_finalize(fi, stream, caplog, layout):
     """Tuning runs the expert body many times after one dispatch: none of them may
-    combine, take the routing, learn a tile or join; the caller adds the shared output."""
-    mods = fi()
+    combine, take the routing, learn a tile or join; the caller adds the shared output.
+    The stock finalize gets FlashInfer's launch hint back where FlashInfer passes one."""
+    files, stock_line = _LAYOUTS[layout]
+    mods = fi(**files)
     mods.tuner.is_tuning_mode = True
     stream.log = mods.log
     transport = _Transport(mods.log)
@@ -346,7 +397,7 @@ def test_tuning_trials_keep_flashinfer_sort_and_finalize(fi, stream, caplog):
     with caplog.at_level(logging.WARNING), fused_push_tail(tail) as result:
         _body(mods, tail, tile=64)
         _body(mods, tail, tile=64)
-    assert mods.log == ["sort(tile=64)", "gemms", "stock finalize"] * 2
+    assert mods.log == ["sort(tile=64)", "gemms", stock_line] * 2
     assert result.out is None and not result.routed and not fold.done
     assert not fold.joined
     assert transport.calls == [] and transport.route_tiles == {}
@@ -354,16 +405,19 @@ def test_tuning_trials_keep_flashinfer_sort_and_finalize(fi, stream, caplog):
     assert _stock(mods) == stock
 
 
+@pytest.mark.parametrize("layout", _LAYOUTS)
 @pytest.mark.parametrize("hook_sort", [False, True])
-def test_the_stock_names_come_back_when_the_expert_body_raises(fi, stream, hook_sort):
-    mods = fi()
+def test_the_stock_names_come_back_when_the_expert_body_raises(
+    fi, stream, hook_sort, layout
+):
+    mods = fi(**_LAYOUTS[layout][0])
     stream.log = mods.log
     stock = _stock(mods)
     extra = dict(route=_route(), learn_route=True) if hook_sort else {}
     tail = _tail(_Transport(mods.log), **extra)
     with pytest.raises(RuntimeError, match="expert body failed"):
         with fused_push_tail(tail):
-            assert (mods.core.moe_sort is not stock[1]) is hook_sort
+            assert (mods.core.moe_sort is not stock[2]) is hook_sort
             raise RuntimeError("expert body failed")
     assert _stock(mods) == stock
 
@@ -584,8 +638,9 @@ def test_the_engaged_lines_are_logged_once_on_rank_0(fi, caplog):
     ]
 
 
-def test_a_flashinfer_with_the_hook_points_is_hookable(fi):
-    fi()
+@pytest.mark.parametrize("layout", _LAYOUTS)
+def test_a_flashinfer_with_the_hook_points_is_hookable(fi, layout):
+    fi(**_LAYOUTS[layout][0])
     assert hook_reason() is None
     assert route_hook_reason() is None
 
@@ -594,12 +649,18 @@ def test_a_flashinfer_with_the_hook_points_is_hookable(fi):
     "files, check, reason",
     [
         (
-            dict(core=_CORE_BOUND_FINALIZE),
+            dict(core=_CORE_FOREIGN_FINALIZE),
             hook_reason,
-            "does not run 'from .blackwell.moe_finalize import moe_unpermute' per call",
+            "neither runs 'from .blackwell.moe_finalize import moe_unpermute' per call nor "
+            "calls the moe_unpermute its module imported",
         ),
         (
             dict(finalize=_FINALIZE_WIDER),
+            hook_reason,
+            "the push tail replaces one taking",
+        ),
+        (
+            dict(core=_CORE_MODULE_FINALIZE, finalize=_FINALIZE_WIDER),
             hook_reason,
             "the push tail replaces one taking",
         ),
