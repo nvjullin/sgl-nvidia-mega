@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""The draft top-1 as SGLang's argmax partials (CPU, the kernel launch faked): the
-distributed argmax gets the partials row pointer as its 7th argument (0 for the
-one-hot path), the partials are [rows, 4] fp32, and draft_logits asks for them only
-under SGLang's draft_argmax_only flag; the lazy zero allocator makes no buffer until
-its first allocate."""
+"""The draft top-1 as a one-hot logits row (CPU, the kernel launch faked): the
+distributed argmax gets the shard, the ids output 5th and the row count 7th, and the
+one-hot keeps 0 at the winning token and the fill elsewhere; the lazy zero allocator
+makes no buffer until its first allocate."""
 
 import ctypes
 
@@ -36,7 +35,7 @@ def _draft(monkeypatch, calls):
     def fn(*args):
         calls.append(args)
         # the kernel's ids output: token 0 on every row
-        ctypes.memset(_ptr(args[4]), 0, 8 * int(_ptr(args[12])))
+        ctypes.memset(_ptr(args[4]), 0, 8 * int(_ptr(args[6])))
 
     fd._top1 = {name: (_Kernel(), fn, mailbox, ctrl) for name in ("decode", "extend")}
     monkeypatch.setattr(ds.FusedDraft, "engaged", lambda self: True)
@@ -51,29 +50,17 @@ def _ptr(arg) -> int:
         return int(arg.value)
 
 
-def test_partials_pointer_and_shape(monkeypatch):
+@pytest.mark.parametrize("extend", [False, True])
+def test_one_hot_of_the_distributed_argmax(monkeypatch, extend):
     calls = []
     fd = _draft(monkeypatch, calls)
     shard = torch.zeros(2, 19360, dtype=torch.bfloat16)
-    partials = fd.top1_partials(shard, 19360, extend=False)
-    assert partials.shape == (2, ds.PARTIAL_LANES) and partials.dtype == torch.float32
-    assert _ptr(calls[-1][6]) == partials.data_ptr()
-    one_hot = fd.top1_one_hot(shard, 19360, 154880, extend=True)
-    assert one_hot.shape == (2, 154880)
-    assert _ptr(calls[-1][6]) == 0
-
-
-def test_partials_requested_follows_sglang_flag():
-    class LP:
-        def __init__(self, on):
-            self.on = on
-
-        def _draft_argmax_requested(self):
-            return self.on
-
-    assert ds._argmax_partials_requested(LP(True))
-    assert not ds._argmax_partials_requested(LP(False))
-    assert not ds._argmax_partials_requested(object())
+    one_hot = fd.top1_one_hot(shard, 19360, 154880, extend=extend)
+    assert len(calls) == 1
+    assert _ptr(calls[0][0]) == shard.data_ptr() and _ptr(calls[0][6]) == 2
+    assert one_hot.shape == (2, 154880) and one_hot.dtype == torch.float32
+    assert one_hot[:, 0].tolist() == [0.0, 0.0]
+    assert bool((one_hot[:, 1:] == ds.ONE_HOT_FILL).all())
 
 
 def test_lazy_zero_allocator():
