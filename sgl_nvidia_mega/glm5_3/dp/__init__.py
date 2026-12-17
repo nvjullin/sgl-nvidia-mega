@@ -363,17 +363,16 @@ def _indexer_split(model, ctx, widths, slots, rank0):
 
 
 def _tp1_proj(model, ctx, rank0) -> None:
-    """Slot ``dp.tp1_proj_tgv`` (``dp.tp1_proj``): at attention TP 1 with TP >=
-    ``tp1_proj.MIN_TP``, registers SGLang's TGV routing for the o_proj and q_b shapes and
-    moves each o_proj weight into padded storage; each reason it does not is logged.
-    Every rank decides alike: the attention TP, the TP size and the BF16 backend are
-    global."""
+    """Slot ``dp.tp1_proj_tgv`` (``dp.tp1_proj``): at attention TP 1, registers SGLang's
+    TGV routing for the o_proj and q_b shapes and moves each o_proj weight into padded
+    storage; each reason it does not is logged. Every rank decides alike: the attention
+    TP, the model's shapes and the BF16 backend are global."""
     from sgl_nvidia_mega.glm5_3.dp import tp1_proj
     from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
     if tp1_proj.SLOT not in SLOTS:
         return
-    why = tp1_proj.build_reason()
+    why = tp1_proj.build_reason(model.config)
     if why is None and ctx.binding is None:
         why = "SGLang passed no binding (its relayout_weights moves the weights)"
     if why is not None:

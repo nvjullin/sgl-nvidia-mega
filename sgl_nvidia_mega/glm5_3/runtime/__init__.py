@@ -84,8 +84,8 @@ DP_SLOTS = (
     "dp.router_tiny_gemm",
     # the router masks the CUDA graph's padded rows in its own launch (dp.router)
     "dp.router_mask_padded_rows",
-    # at attention TP 1 with TP >= 8: the attention's o_proj and q_b GEMMs on SGLang's
-    # TGV kernel, the o_proj rows padded (dp.tp1_proj)
+    # at attention TP 1: the attention's o_proj and q_b GEMMs on SGLang's TGV kernel,
+    # the o_proj rows padded (dp.tp1_proj)
     "dp.tp1_proj_tgv",
     # the shared expert's gate_up GEMM and SiLU-mul in one launch (dp.shared_mlp)
     "dp.shared_gate_up_silu",
