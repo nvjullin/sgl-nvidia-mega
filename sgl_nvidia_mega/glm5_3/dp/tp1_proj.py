@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Slot ``dp.tp1_proj_tgv``: at attention TP 1 with TP >= ``MIN_TP``, the attention's
-o_proj [hidden, heads * v_head_dim] and q_b [heads * qk_head_dim, q_lora_rank] BF16
-GEMMs run on SGLang's CuTe DSL TGV kernel at decode rows, where SGLang's BF16 picker
+"""Slot ``dp.tp1_proj_tgv``: at attention TP 1, the attention's o_proj [hidden, heads *
+v_head_dim] and q_b [heads * qk_head_dim, q_lora_rank] BF16 GEMMs run on SGLang's CuTe
+DSL TGV kernel at ``M_LO``-``M_HI`` decode rows a rank, where SGLang's BF16 picker
 takes cuBLAS, and each target layer's o_proj weight is stored with its row stride
 padded by ``O_PROJ_ROW_PAD`` elements (the same values, read through a [:, :K] view).
 
@@ -12,11 +12,9 @@ the last bits (declared numerics change). The TGV routing is SGLang's per-shape
 registry (``register_tgv_m_ranges``), so every GEMM of these shapes at these rows takes
 it, the NextN draft's included.
 
-Where it runs: the decode layouts of the GB300 GLM-5.3 release recipes that run DP
-attention at attention TP 1 (DEP8 and DEP16) run it. At TP4 with attention DP 4 it is
-off: there a forced-token comparison against native SGLang measured the reference
-solutions' log-likelihood a little lower with it on, for a decode step gain of at most
-1%.
+Where it runs: wherever a rank runs the whole attention projections (attention TP 1, at
+any TP size) and TGV can load both weights (each shape's K a multiple of 8, TMA's 16 B
+rows), on the cutedsl BF16 GEMM backend.
 """
 
 from __future__ import annotations
@@ -48,7 +46,6 @@ SGLANG_READS = {
         "weight",
     ),
     "srt/arg_groups/fields/*.py": (
-        "tp_size",
         "load_format",
         "remote_instance_weight_loader_start_seed_via_transfer_engine",
     ),
@@ -60,8 +57,6 @@ M_LO, M_HI = 32, 128
 # Extra elements per o_proj row: one 256 B line; GB300 GLM-5.3 o_proj [6144, 16384]
 # streams 1.6-1.9 us faster with it
 O_PROJ_ROW_PAD = 128
-# The smallest TP size it runs at (with attention TP 1): DEP8 and DEP16
-MIN_TP = 8
 
 
 def tgv_shapes(config) -> dict:
@@ -74,16 +69,21 @@ def tgv_shapes(config) -> dict:
     }
 
 
-def build_reason() -> Optional[str]:
-    """Why the slot does not apply on this setup, or None."""
+def build_reason(config) -> Optional[str]:
+    """Why the slot does not apply on this setup (``config``: the model's), or None."""
     from sglang.srt.layers.quantization.unquant import get_bf16_gemm_backend
     from sglang.srt.runtime_context import get_model, get_parallel
 
-    parallel = get_parallel()
-    if parallel.attn_tp_size != 1:
-        return "attention TP is not 1"
-    if parallel.tp_size < MIN_TP:
-        return f"TP{parallel.tp_size} (it runs at TP >= {MIN_TP})"
+    if get_parallel().attn_tp_size != 1:
+        return "attention TP is not 1 (its shapes are the whole attention projections)"
+    misaligned = [
+        f"{name} [{n}, {k}]" for name, (n, k) in tgv_shapes(config).items() if k % 8
+    ]
+    if misaligned:
+        return (
+            "TGV loads weight rows of a multiple of 8 BF16 values (16 B), not "
+            + ", ".join(misaligned)
+        )
     if not get_bf16_gemm_backend().is_cutedsl():
         return "the BF16 GEMM backend is not cutedsl"
     # remote-instance weight transfer registers the target's parameter addresses at

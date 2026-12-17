@@ -1,9 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """Slot dp.tp1_proj_tgv (glm5_3/dp/tp1_proj.py) on CPU with SGLang faked: where it
-applies (attention TP 1, TP >= 8, the cutedsl BF16 backend, no remote-instance weight
-transfer), the shapes it routes to TGV, its build (the TGV registration and the padded
-o_proj storage) and the DP build's call of it."""
+applies (attention TP 1 at any TP size, weight rows TGV can load, the cutedsl BF16
+backend, no remote-instance weight transfer), the shapes it routes to TGV, its build
+(the TGV registration and the padded o_proj storage) and the DP build's call of it."""
 
 import sys
 from types import ModuleType, SimpleNamespace
@@ -42,10 +42,10 @@ _TRANSFER = "remote_instance_weight_loader_start_seed_via_transfer_engine"
 @pytest.mark.parametrize(
     "tp, attn_tp, cutedsl, model, want",
     [
+        (2, 1, True, {}, None),
+        (4, 1, True, {}, None),
         (8, 1, True, {}, None),
         (16, 1, True, {}, None),
-        # DEP4 runs without it
-        (4, 1, True, {}, "TP4 (it runs at TP >= 8)"),
         (32, 4, True, {}, "attention TP"),
         (8, 1, False, {}, "BF16 GEMM backend"),
         # remote-instance weight transfer: the slot declines, the server still starts
@@ -53,7 +53,7 @@ _TRANSFER = "remote_instance_weight_loader_start_seed_via_transfer_engine"
         (8, 1, True, {"load_format": "remote_instance"}, "remote-instance"),
     ],
 )
-def test_the_slot_applies_at_attention_tp1_from_tp8(
+def test_the_slot_applies_at_attention_tp1(
     monkeypatch, tp, attn_tp, cutedsl, model, want
 ):
     cfg = SimpleNamespace(**{"load_format": "auto", _TRANSFER: False, **model})
@@ -68,8 +68,30 @@ def test_the_slot_applies_at_attention_tp1_from_tp8(
         "sglang.srt.layers.quantization.unquant",
         get_bf16_gemm_backend=lambda: SimpleNamespace(is_cutedsl=lambda: cutedsl),
     )
-    why = tp1_proj.build_reason()
+    why = tp1_proj.build_reason(_GLM)
     assert why is None if want is None else want in why
+
+
+def test_the_slot_needs_weight_rows_tgv_can_load(monkeypatch):
+    cfg = SimpleNamespace(load_format="auto", **{_TRANSFER: False})
+    _module(
+        monkeypatch,
+        "sglang.srt.runtime_context",
+        get_parallel=lambda: SimpleNamespace(attn_tp_size=1, tp_size=4),
+        get_model=lambda: cfg,
+    )
+    _module(
+        monkeypatch,
+        "sglang.srt.layers.quantization.unquant",
+        get_bf16_gemm_backend=lambda: SimpleNamespace(is_cutedsl=lambda: True),
+    )
+    # q_lora_rank 2044: the q_b weight's rows are not 16 B multiples
+    config = SimpleNamespace(**{**vars(_GLM), "q_lora_rank": 2044})
+    why = tp1_proj.build_reason(config)
+    assert why == (
+        "TGV loads weight rows of a multiple of 8 BF16 values (16 B), not "
+        "q_b [16384, 2044]"
+    )
 
 
 def test_the_build_registers_tgv_and_pads_each_bf16_o_proj(monkeypatch):
@@ -123,7 +145,7 @@ def test_the_build_registers_tgv_and_pads_each_bf16_o_proj(monkeypatch):
     [
         (True, None, object(), True),
         (False, None, object(), False),
-        (True, "TP4 (it runs at TP >= 8)", object(), False),
+        (True, "attention TP is not 1", object(), False),
         (True, None, None, False),
     ],
 )
@@ -134,14 +156,15 @@ def test_the_dp_build_runs_it_where_it_applies(
 
     slots = {tp1_proj.SLOT} if listed else set()
     monkeypatch.setattr(runtime, "SLOTS", frozenset(slots))
-    monkeypatch.setattr(tp1_proj, "build_reason", lambda: why)
+    monkeypatch.setattr(tp1_proj, "build_reason", lambda config: why)
     calls = []
     monkeypatch.setattr(
         tp1_proj, "build", lambda model, b: calls.append((model, b)) or "built"
     )
+    model = SimpleNamespace(config=_GLM)
     with caplog.at_level("INFO", logger=dp.logger.name):
-        dp._tp1_proj("model", SimpleNamespace(binding=binding), True)
-    assert calls == ([("model", binding)] if built else [])
+        dp._tp1_proj(model, SimpleNamespace(binding=binding), True)
+    assert calls == ([(model, binding)] if built else [])
     if built:
         assert "dp.tp1_proj_tgv: built" in caplog.text
     elif listed:
