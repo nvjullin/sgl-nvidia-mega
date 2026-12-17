@@ -65,10 +65,20 @@ def isa(monkeypatch):
 
 @pytest.mark.parametrize(
     "tp, dp_size",
-    [(4, 4), (4, 2), (8, 8), (16, 16), (32, 8)],
-    ids=["dep4", "tp4-dp2", "dep8", "dep16", "tp32-dp8"],
+    [
+        (2, 2),
+        (4, 4),
+        (4, 2),
+        (8, 8),
+        (8, 2),
+        (16, 16),
+        (16, 4),
+        (32, 8),
+        (32, 32),
+        (32, 2),
+    ],
 )
-def test_the_served_layouts_are_admitted(isa, tp, dp_size):
+def test_every_attention_dp_dividing_a_served_tp_is_admitted(isa, tp, dp_size):
     assert dp.config_reasons(_cfg(tp, dp_size), None) == []
     assert dp.config_reasons(_cfg(tp, dp_size, disaggregation_mode="null"), None) == []
 
@@ -77,9 +87,8 @@ def test_the_served_layouts_are_admitted(isa, tp, dp_size):
     "cfg, why",
     [
         (_cfg(4, 3), "attention DP 3 does not divide TP4"),
-        (_cfg(2, 2), "TP2 with attention DP 2: served at (TP, attention DP)"),
-        (_cfg(8, 4), "TP8 with attention DP 4: served at (TP, attention DP)"),
-        (_cfg(32, 32), "TP32 with attention DP 32"),
+        (_cfg(6, 2), "TP6: DP attention is served at TP [2, 4, 8, 16, 32]"),
+        (_cfg(64, 8), "TP64: DP attention is served at TP [2, 4, 8, 16, 32]"),
         (_cfg(4, 4, ep=2), "EP size 2"),
         (_cfg(4, 4, moe_runner_backend="flashinfer_trtllm"), "moe_runner_backend"),
         (_cfg(4, 4, moe_a2a_backend="deepep"), "moe_a2a_backend"),
@@ -299,18 +308,18 @@ def test_the_qkv_a_gather_names_why_it_is_not_applied(monkeypatch, caplog):
     assert got == (False, {})
     assert (
         "dp.attn_tp_qkv_a_gather not applied: attention TP 1 (it runs at attention TP "
-        ">= 4); SGLang passed no binding (its relayout_weights moves the weights); "
+        "> 1); SGLang passed no binding (its relayout_weights moves the weights); "
         "two-batch overlap"
     ) in caplog.text
-    # attention TP 2 is served without it
+    # attention TP 2 runs it
     monkeypatch.setattr(qkv_a, "setup_reasons", lambda parallel, config: [])
     parallel = SimpleNamespace(attn_tp_size=2, moe_dense_tp_size=1)
     ctx = SimpleNamespace(binding=object())
     caplog.clear()
     with caplog.at_level("INFO", logger=dp.logger.name):
         got = dp._qkv_a(model, ctx, parallel, frozenset({qkv_a.GATHER_SLOT}), True)
-    assert got == (False, {})
-    assert "attention TP 2 (it runs at attention TP >= 4)" in caplog.text
+    assert got == (True, {})
+    assert caplog.text == ""
     # admitted, the push needs the push collectives' setup
     monkeypatch.setattr(qkv_a, "setup_reasons", lambda parallel, config: [])
     parallel = SimpleNamespace(attn_tp_size=4, moe_dense_tp_size=2)
@@ -322,8 +331,10 @@ def test_the_qkv_a_gather_names_why_it_is_not_applied(monkeypatch, caplog):
     assert "dp.attn_tp_qkv_a_push not applied: the dense layers' MLP" in caplog.text
 
 
-@pytest.mark.parametrize("attn_tp, split", [(1, False), (2, False), (4, True)])
-def test_the_indexer_split_runs_at_attention_tp_4(monkeypatch, caplog, attn_tp, split):
+@pytest.mark.parametrize("attn_tp, split", [(1, False), (2, True), (4, True)])
+def test_the_indexer_split_runs_at_attention_tp_above_1(
+    monkeypatch, caplog, attn_tp, split
+):
     from sgl_nvidia_mega.glm5_3.dp import indexer_split
 
     _parallel(monkeypatch, attn_dp_enabled=True, attn_tp_size=attn_tp)
@@ -339,7 +350,7 @@ def test_the_indexer_split_runs_at_attention_tp_4(monkeypatch, caplog, attn_tp, 
         )
     else:
         assert got is None
-        assert f"attention TP {attn_tp} (it runs at attention TP >= 4)" in caplog.text
+        assert "attention TP 1 (it runs at attention TP > 1)" in caplog.text
 
 
 class _Mode:

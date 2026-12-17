@@ -4,10 +4,11 @@
 DP-attention branch (``spec._config_disable_reasons`` / ``_build`` select it whenever
 the server runs DP attention, before any TP-size branch).
 
-Layouts (``LAYOUTS``): TP 4 as attention DP 4 or 2, TP 8 as attention DP 8, TP 16 as
-attention DP 16, and TP 32 as attention DP 8 (attention TP 4); the MoE expert-parallel
-over the whole TP group on FlashInfer's one-sided NVLink all-to-all with the CuTe DSL runner (the NextN draft's MoE
-on TRT-LLM), MTP with top-1 drafts.
+Layouts: TP 2 to 32 (``TP_SIZES``) split into DP groups of any attention TP size, the
+MoE expert-parallel over the whole TP group on FlashInfer's one-sided NVLink all-to-all
+with the CuTe DSL runner (the NextN draft's MoE on TRT-LLM), MTP with top-1 drafts. Each
+slot decides from what its kernels take (the attention TP, the heads a rank, the row
+counts) and logs where it does not run.
 
 The built objects (``executor.DpVerify``, ``draft.DpDraft``) run SGLang's own target
 verify and draft forwards, with this package's kernels in SGLang's slots
@@ -75,17 +76,11 @@ ISA = "sm_103"
 # steps of a kernel run its stock body). DEP4, DEP8 and DEP16 decode at 32 requests a
 # rank and 6 tokens a request verifies 192 rows a step.
 MAX_ROWS = 1024
-# The (TP, attention DP) layouts served: TP4 with attention DP 4 and 2, and the decode
-# layouts of the GB300 GLM-5.3 release recipes (DEP8, DEP16, and TP32 as 8 DP groups of
-# attention TP 4). Any other pair stops at startup. (The push all-to-all serves EP 2-32;
-# EP = TP.)
-LAYOUTS = frozenset({(4, 4), (4, 2), (8, 8), (16, 16), (32, 8)})
-TP_SIZES = frozenset(tp for tp, _ in LAYOUTS)
-# The attention TP from which a layer projects its slice of the rows and gathers the
-# projection (dp.qkv_a: the gather, its push GEMM and the early input norm) and splits
-# the indexer's top-k over the group (dp.indexer_split): the release recipes run them at
-# attention TP 4 (TP32 as 8 DP groups); attention TP 2 is served without them
-ATTN_TP_SLICE_MIN = 4
+# The TP sizes the DP path serves: the MoE runs expert-parallel over the TP group (EP =
+# TP) on the push all-to-all, which serves EP 2-32. Any attention DP size that divides TP
+# is admitted; the attention-TP slots take attention TP 2-16 (dp.collectives), uk_qpack
+# and kmla up to 16 heads a rank, and each logs where it does not run.
+TP_SIZES = frozenset({2, 4, 8, 16, 32})
 # The bound of every cross-GPU wait in the DP kernels (kWaitTimeoutNs in
 # sm103/ep/push_a2a.cuh and sm103/attn_tp/sp_push.cuh, pinned by a unit test): past it
 # the waiting rank traps. The hops' bound (sm103/hop/constants.py TIMEOUT_NS).
@@ -149,13 +144,10 @@ def config_reasons(cfg, hf_config) -> list[str]:
     tp = int(cfg.tp_size)
     dp = int(cfg.attn_dp_size)
     ep = int(cfg.ep_size)
+    if tp not in TP_SIZES:
+        reasons.append(f"TP{tp}: DP attention is served at TP {sorted(TP_SIZES)}")
     if tp % dp:
         reasons.append(f"attention DP {dp} does not divide TP{tp}")
-    elif (tp, dp) not in LAYOUTS:
-        reasons.append(
-            f"TP{tp} with attention DP {dp}: served at (TP, attention DP) "
-            f"{sorted(LAYOUTS)}"
-        )
     if ep != tp:
         reasons.append(f"EP size {ep}: the MoE spans the TP group (EP = TP = {tp})")
     reasons += pinned_reasons(cfg, SERVER_ARGS, ENV)
@@ -238,20 +230,17 @@ def _shared_gate_up(model, widths, parallel, rank0):
 
 
 def _qkv_a(model, ctx, parallel, slots, rank0):
-    """(gather, push GEMM flags) of the qkv_a slots (``dp.qkv_a``) at attention TP >=
-    ``ATTN_TP_SLICE_MIN``: whether the target's layers project their slice and gather
-    it, and the ``AttnTpPush`` flags of its push GEMM ({}: none); each slot not applied
-    is logged."""
+    """(gather, push GEMM flags) of the qkv_a slots (``dp.qkv_a``) at attention TP > 1:
+    whether the target's layers project their slice and gather it, and the
+    ``AttnTpPush`` flags of its push GEMM ({}: none); each slot not applied is
+    logged."""
     from sgl_nvidia_mega.glm5_3.dp import collectives, qkv_a
 
     if qkv_a.GATHER_SLOT not in slots:
         return False, {}
     why = []
-    if parallel.attn_tp_size < ATTN_TP_SLICE_MIN:
-        why.append(
-            f"attention TP {parallel.attn_tp_size} (it runs at attention TP >= "
-            f"{ATTN_TP_SLICE_MIN})"
-        )
+    if parallel.attn_tp_size == 1:
+        why.append("attention TP 1 (it runs at attention TP > 1)")
     if ctx.binding is None:
         why.append("SGLang passed no binding (its relayout_weights moves the weights)")
     why += qkv_a.setup_reasons(parallel, model.config) + qkv_a.layer_reasons(model)
@@ -349,22 +338,19 @@ def _push_tail_flags(slots, rank0) -> dict:
 
 
 def _indexer_split(model, ctx, widths, slots, rank0):
-    """The indexer top-k split (``dp.indexer_split``, not built) at attention TP >=
-    ``ATTN_TP_SLICE_MIN``, or None (logged)."""
+    """The indexer top-k split (``dp.indexer_split``, not built) at attention TP > 1, or
+    None (logged)."""
     from sglang.srt.runtime_context import get_parallel
 
     from sgl_nvidia_mega.glm5_3.dp import indexer_split
 
     if indexer_split.SLOT not in slots:
         return None
-    attn_tp = get_parallel().attn_tp_size
-    if attn_tp < ATTN_TP_SLICE_MIN:
+    if get_parallel().attn_tp_size == 1:
         _log(
             rank0,
-            "%s not applied: attention TP %d (it runs at attention TP >= %d)",
+            "%s not applied: attention TP 1 (it runs at attention TP > 1)",
             indexer_split.SLOT,
-            attn_tp,
-            ATTN_TP_SLICE_MIN,
         )
         return None
     first = indexer_split.first_indexer_layer(model)

@@ -101,15 +101,15 @@ DP_SLOTS = (
     # MLA over 8 or 4 KV splits), each at up to 16 attention heads a rank (dp.attention)
     "dp.attn_tp_uk_qpack",
     "dp.attn_tp_kmla",
-    # at attention TP >= 4 (dp.ATTN_TP_SLICE_MIN): the qkv_a projection of the layer's
-    # slice of the rows, gathered after the GEMM with the indexer's key / gate
-    # (dp.qkv_a; its weights move into one storage per layer at build), the GEMM pushing
+    # at attention TP > 1: the qkv_a projection of the layer's slice of the rows,
+    # gathered after the GEMM with the indexer's key / gate (dp.qkv_a; its weights move
+    # into one storage per layer at build), the GEMM pushing
     # its rows into the gather, and the push layers' input add + RMSNorm letting that
     # GEMM launch at its start (dp.qkv_a.EarlyNorm)
     "dp.attn_tp_qkv_a_gather",
     "dp.attn_tp_qkv_a_push",
     "dp.attn_tp_input_norm_early",
-    # at attention TP >= 4: the indexer's top-k computed on each rank's share of the
+    # at attention TP > 1: the indexer's top-k computed on each rank's share of the
     # verify rows and gathered (dp.indexer_split, from MIN_ROWS rows a DP group)
     "dp.attn_tp_indexer_split",
     # the indexer's top-k on the build that drops its scores from L2 after their last
