@@ -29,6 +29,7 @@ SGLANG_READS = {
         '"tp_group"',
         '"attn_tp_size"',
         "get_exec",
+        "get_spec",
     ),
     "srt/model_executor/cuda_graph_config.py": ("decode", "bs", "max_bs"),
     "srt/kernel_plugins/nvidia/binding.py": ("device_isa",),
@@ -65,6 +66,7 @@ SGLANG_READS = {
         "enable_deterministic_inference",
         "enable_two_batch_overlap",
         "enable_single_batch_overlap",
+        "speculative_pad_verify_graph_rows",
     ),
     "srt/environ.py": ("SGLANG_BLACKWELL_OVERLAP_SHARED_EXPERTS_OUTSIDE_SBO",),
 }
@@ -174,6 +176,60 @@ def captured_widths(widths, tokens_per_request: int) -> tuple:
     sizes = set(decode.bs or ()) or set(range(1, int(decode.max_bs or 0) + 1))
     captured = {bs * tokens_per_request for bs in sizes}
     return tuple(w for w in widths if w in captured)
+
+
+# SGLANG_NVIDIA_MEGAKERNEL_GLM_PADDED_VERIFY=1 (default off): with SGLang's
+# --speculative-pad-verify-graph-rows at attention TP > 1, the verify step also serves
+# the padded widths SGLang then captures. A batch size whose rows (batch size x tokens a
+# request) are not a multiple of the attention TP size gets its own graph with the rows
+# rounded up to that multiple; the pad rows belong to no request (zero positions and
+# cache locations, zero-length attention rows, router-masked). Without this, such a
+# graph runs SGLang's stock forward. Every slot takes the padded row count as any other
+# width, except the indexer split, which keys on the real rows (its metadata) and pads
+# its query rows itself.
+PADDED_VERIFY_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM_PADDED_VERIFY"
+
+
+def padded_verify_widths(widths, attn_tp: int, rank0: bool) -> tuple:
+    """The padded verify widths to serve beside the captured ``widths``
+    (``PADDED_VERIFY_ENV``): each width rounded up to a multiple of ``attn_tp``, where
+    that is not already a width; () when the gate is off or inactive (logged)."""
+    import os
+
+    if os.environ.get(PADDED_VERIFY_ENV, "0") != "1":
+        return ()
+    from sglang.srt.runtime_context import get_spec
+
+    if not getattr(get_spec(), "speculative_pad_verify_graph_rows", False):
+        _log(
+            rank0,
+            "%s=1 set but inactive: SGLang's --speculative-pad-verify-graph-rows is off "
+            "(its verify graphs hold whole requests only)",
+            PADDED_VERIFY_ENV,
+        )
+        return ()
+    if attn_tp <= 1:
+        _log(
+            rank0,
+            "%s=1 set but inactive: attention TP 1 (verify rows need no padding)",
+            PADDED_VERIFY_ENV,
+        )
+        return ()
+    real = set(widths)
+    padded = sorted(
+        {-(-w // attn_tp) * attn_tp for w in real if w % attn_tp} - real - {0}
+    )
+    padded = tuple(w for w in padded if w <= MAX_ROWS)
+    _log(
+        rank0,
+        "padded verify widths %s served beside %d captured widths (%s=1, "
+        "--speculative-pad-verify-graph-rows, attention TP %d)",
+        list(padded),
+        len(real),
+        PADDED_VERIFY_ENV,
+        attn_tp,
+    )
+    return padded
 
 
 def is_dp_attention(cfg=None) -> bool:
@@ -396,8 +452,16 @@ def build_target(model, hf_config, ctx):
     parallel = get_parallel()
     rank0 = parallel.tp_rank == 0
     # only the captured widths: SGLang offers every multiple of the request's rows up to
-    # MAX_ROWS, and only captured verify graphs run the step
-    widths = captured_widths(ctx.widths, ctx.tokens_per_request)
+    # MAX_ROWS, and only captured verify graphs run the step; with PADDED_VERIFY_ENV also
+    # the padded widths of SGLang's padded verify graphs (the indexer split keeps the
+    # real ones: it keys on the metadata's rows)
+    real_widths = captured_widths(ctx.widths, ctx.tokens_per_request)
+    widths = tuple(
+        sorted(
+            set(real_widths)
+            | set(padded_verify_widths(real_widths, parallel.attn_tp_size, rank0))
+        )
+    )
     _tp1_proj(model, ctx, rank0)
     fields = {}
     if "dp.push_a2a" in SLOTS:
@@ -440,7 +504,7 @@ def build_target(model, hf_config, ctx):
     ):
         oproj = attention.oproj_push_gemm(model, widths, parallel.attn_tp_size)
     gather_qkv_a, qkv_a_flags = _qkv_a(model, ctx, parallel, SLOTS, rank0)
-    split = _indexer_split(model, ctx, widths, SLOTS, rank0)
+    split = _indexer_split(model, ctx, real_widths, SLOTS, rank0)
     # the split's top-k all-gather runs on the push collectives at its own row counts
     rows = sorted(set(widths) | (split.gathered_rows() if split is not None else set()))
     push = collectives.build(parallel, SLOTS, rows, oproj_push=oproj, **qkv_a_flags)

@@ -575,3 +575,95 @@ def test_the_build_serves_the_widths_the_decode_graphs_capture(
     assert dp.captured_widths(offered, 6) == want
     # DEP8 decode (32 requests a rank, 6 tokens) verifies 192 rows a step
     assert spec.SPEC.max_rows >= dp.MAX_ROWS >= 192
+
+
+def _pad_spec(monkeypatch, *, flag, attn_tp, bs=None, max_bs=8):
+    """SGLang's state for the padded verify widths: --speculative-pad-verify-graph-rows
+    (``flag``), the attention TP size, the decode graph sizes."""
+    mod = ModuleType("sglang.srt.runtime_context")
+    par = SimpleNamespace(
+        attn_dp_enabled=True, tp_rank=0, attn_tp_size=attn_tp, moe_dense_tp_size=1
+    )
+    mod.get_parallel = lambda: par
+    decode = SimpleNamespace(max_bs=max_bs, bs=bs)
+    mod.get_exec = lambda: SimpleNamespace(
+        graph=SimpleNamespace(cuda_graph_config=SimpleNamespace(decode=decode))
+    )
+    mod.get_spec = lambda: SimpleNamespace(
+        speculative_num_draft_tokens=7, speculative_pad_verify_graph_rows=flag
+    )
+    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+
+
+# MID: 7 rows a request (MTP6), attention TP 4: batch sizes 1-8 verify 7..56 rows
+_MID_WIDTHS = tuple(range(7, 57, 7))
+
+
+@pytest.mark.parametrize(
+    "env, flag, attn_tp, want",
+    [
+        (None, True, 4, ()),  # gate off
+        ("0", True, 4, ()),
+        ("1", False, 4, ()),  # SGLang does not pad its verify graphs
+        ("1", True, 1, ()),  # attention TP 1: nothing to pad
+        # bs 1/2/3/5/6/7 -> 7/14/21/35/42/49 rows rounded up to 8/16/24/36/44/52;
+        # bs 4 and 8 (28, 56 rows) are aligned already
+        ("1", True, 4, (8, 16, 24, 36, 44, 52)),
+        ("1", True, 2, (8, 22, 36, 50)),  # attention TP 2: odd rows only
+    ],
+)
+def test_padded_verify_widths_follow_the_gate_and_sglangs_flag(
+    monkeypatch, caplog, env, flag, attn_tp, want
+):
+    if env is None:
+        monkeypatch.delenv(dp.PADDED_VERIFY_ENV, raising=False)
+    else:
+        monkeypatch.setenv(dp.PADDED_VERIFY_ENV, env)
+    _pad_spec(monkeypatch, flag=flag, attn_tp=attn_tp)
+    with caplog.at_level("INFO", logger=dp.logger.name):
+        got = dp.padded_verify_widths(_MID_WIDTHS, attn_tp, rank0=True)
+    assert got == want
+    if env == "1":
+        # one rank-0 line either way: engaged with its widths, or set but inactive
+        line = "padded verify widths" if want else "set but inactive"
+        assert line in caplog.text
+
+
+def test_padded_verify_widths_stay_within_the_spec_rows(monkeypatch):
+    monkeypatch.setenv(dp.PADDED_VERIFY_ENV, "1")
+    _pad_spec(monkeypatch, flag=True, attn_tp=4)
+    assert dp.padded_verify_widths((dp.MAX_ROWS - 1,), 4, rank0=False) == (dp.MAX_ROWS,)
+    assert dp.padded_verify_widths((dp.MAX_ROWS + 1,), 4, rank0=False) == ()
+
+
+def test_the_build_serves_padded_verify_widths_beside_the_captured_ones(
+    monkeypatch, caplog, capture
+):
+    from sgl_nvidia_mega.glm5_3 import runtime
+
+    monkeypatch.setattr(runtime, "SLOTS", ROUTER)
+    monkeypatch.setenv(dp.PADDED_VERIFY_ENV, "1")
+    _pad_spec(monkeypatch, flag=True, attn_tp=4)
+    ctx = SimpleNamespace(widths=_MID_WIDTHS, binding=None, tokens_per_request=7)
+    with caplog.at_level("INFO", logger=dp.logger.name):
+        built = spec._build(SimpleNamespace(), None, ctx)
+    assert built.widths == tuple(sorted(set(_MID_WIDTHS) | {8, 16, 24, 36, 44, 52}))
+    capture.mode = capture.stream = True
+    # bs 5 at attention TP 4: SGLang's padded graph replays 36 rows
+    assert built.plan(_ids(36), _batch()).slots is built.slots
+    assert built.plan(_ids(35), _batch()).slots is built.slots
+    assert built.plan(_ids(37), _batch()) is None
+    assert "padded verify widths [8, 16, 24, 36, 44, 52]" in caplog.text
+
+
+def test_without_the_gate_padded_rows_stay_on_sglangs_forward(monkeypatch, capture):
+    from sgl_nvidia_mega.glm5_3 import runtime
+
+    monkeypatch.setattr(runtime, "SLOTS", ROUTER)
+    monkeypatch.delenv(dp.PADDED_VERIFY_ENV, raising=False)
+    _pad_spec(monkeypatch, flag=True, attn_tp=4)
+    ctx = SimpleNamespace(widths=_MID_WIDTHS, binding=None, tokens_per_request=7)
+    built = spec._build(SimpleNamespace(), None, ctx)
+    assert built.widths == _MID_WIDTHS
+    capture.mode = capture.stream = True
+    assert built.plan(_ids(36), _batch()) is None
