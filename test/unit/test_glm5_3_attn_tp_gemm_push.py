@@ -181,6 +181,13 @@ def fake(monkeypatch):
     try:
         state.qa = importlib.import_module(_QA)
         state.oproj = importlib.import_module(_OPROJ)
+        # The push GEMM compiles through SGLang's persistent CuTe cache; under the
+        # fake DSL it compiles in process only.
+        monkeypatch.setattr(
+            importlib.import_module("sgl_nvidia_mega.glm5_3.runtime.compile"),
+            "compile_cached",
+            lambda kernel, constexprs, compile_fn: compile_fn(),
+        )
         yield state
     finally:
         for name in _RELOADED:

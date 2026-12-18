@@ -638,18 +638,34 @@ _BUILT: dict = {}
 
 def _compile(weight: _torch.Tensor, tactic: tuple, use_pdl: bool):
     # The weight fixes the static [N, K] row-major operand, as a fresh tensor of its
-    # shape would; the activation is a [MAX_M, K] stand-in with M dynamic.
-    with _torch.cuda.device(weight.device):
-        return cute_ext.compile(
-            _AllGatherPushWarpSplitKKernel(WarpSplitKTactic(*tactic), use_pdl),
-            _from_dlpack(weight),
-            _from_dlpack(weight.new_empty((MAX_M, weight.shape[1])), dynamic_m=True),
-            cutlass.Int64(0),
-            cutlass.Int64(0),
-            cutlass.Int64(0),
-            cutlass.Int64(0),
-            _cuda.CUstream(_torch.cuda.current_stream(weight.device).cuda_stream),
-        )
+    # shape would; the activation is a [MAX_M, K] stand-in with M dynamic. Through
+    # SGLang's persistent CuTe cache, keyed by the kernel class, the shape, the tactic
+    # and PDL; the device only keys the in-process table.
+    from sgl_nvidia_mega.glm5_3.runtime.compile import compile_cached
+
+    kernel = _AllGatherPushWarpSplitKKernel(WarpSplitKTactic(*tactic), use_pdl)
+    n, k = weight.shape
+
+    def compile_on_device():
+        with _torch.cuda.device(weight.device):
+            return cute_ext.compile(
+                kernel,
+                _from_dlpack(weight),
+                _from_dlpack(
+                    weight.new_empty((MAX_M, weight.shape[1])), dynamic_m=True
+                ),
+                cutlass.Int64(0),
+                cutlass.Int64(0),
+                cutlass.Int64(0),
+                cutlass.Int64(0),
+                _cuda.CUstream(_torch.cuda.current_stream(weight.device).cuda_stream),
+            )
+
+    return compile_cached(
+        kernel,
+        {"n": n, "k": k, "max_m": MAX_M, "tactic": tuple(tactic), "pdl": use_pdl},
+        compile_on_device,
+    )
 
 
 def build(

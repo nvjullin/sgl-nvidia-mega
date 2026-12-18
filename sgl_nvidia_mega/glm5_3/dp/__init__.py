@@ -477,4 +477,14 @@ def build_target(model, hf_config, ctx):
     )
     built = DpVerify(slots, widths=widths, summary=summary)
     _log(rank0, "%s", built.summary())
+    from sgl_nvidia_mega.glm5_3.runtime.compile import compile_stats
+
+    logger.info(
+        "NVIDIA megakernel: GLM-5.3 DP attention: CuTe kernels compiled %d, loaded "
+        "from cache %d (rank %d), not stored in the cache %d",
+        compile_stats["compiled"],
+        compile_stats["cached"],
+        parallel.tp_rank,
+        compile_stats["not_stored"],
+    )
     return built

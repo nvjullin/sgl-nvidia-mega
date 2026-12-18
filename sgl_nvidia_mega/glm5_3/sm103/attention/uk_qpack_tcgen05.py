@@ -1181,14 +1181,32 @@ def compile_uk_qpack_tcgen05(
     )
     if (dev, key) in _COMPILED:
         return
+    from sgl_nvidia_mega.glm5_3.runtime.compile import compile_cached
+
     gemm = UkQpackKernel(tactic=tactic, num_heads=q_nope.shape[1])
+    tactic_, leading, num_heads, aux_dtypes, aux_leading, aux_dims = key
+    # Through SGLang's persistent CuTe cache, keyed by the kernel class and the whole
+    # compile key (sizes and strides stay dynamic); the device only keys this table.
+    constexprs = {
+        "entry": _uk_call.__name__,
+        "tactic": dataclasses.astuple(tactic_),
+        "leading": leading,
+        "num_heads": num_heads,
+        "aux_dtypes": aux_dtypes,
+        "aux_leading": aux_leading,
+        "aux_dims": aux_dims,
+    }
     with torch.cuda.device(dev):
-        _COMPILED[(dev, key)] = cute_ext.compile(
-            _uk_call,
+        _COMPILED[(dev, key)] = compile_cached(
             gemm,
-            *args,
-            Int32(0),
-            _cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+            constexprs,
+            lambda: cute_ext.compile(
+                _uk_call,
+                gemm,
+                *args,
+                Int32(0),
+                _cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+            ),
         )
 
 

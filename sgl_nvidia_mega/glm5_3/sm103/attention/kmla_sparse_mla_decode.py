@@ -1316,7 +1316,16 @@ def compile_decode(device_index: int, heads: int, splits: int) -> None:
         )
         _check(q, kv, idx, out, ws, splits)
         args = _arguments(q, kv, idx, out, ws, 1.0, 1.0)
-        compiled = cute.compile(KmlaDecode(heads, splits), *args)
+        # Through SGLang's persistent CuTe cache, keyed by the kernel class and its
+        # constants; the device only keys the in-process table.
+        from sgl_nvidia_mega.glm5_3.runtime.compile import compile_cached
+
+        kernel = KmlaDecode(heads, splits)
+        compiled = compile_cached(
+            kernel,
+            {"heads": heads, "splits": splits},
+            lambda: cute.compile(kernel, *args),
+        )
         compiled(*args)
         torch.cuda.synchronize(device)
     _COMPILED[key] = compiled

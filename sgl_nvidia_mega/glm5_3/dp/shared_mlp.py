@@ -287,7 +287,13 @@ class SharedGateUpSilu:
     (``build``)."""
 
     def __init__(
-        self, mlps: frozenset, probes: dict, shapes: tuple, rows: tuple, kernels: int
+        self,
+        mlps: frozenset,
+        probes: dict,
+        shapes: tuple,
+        rows: tuple,
+        kernels: int,
+        cached: int = 0,
     ) -> None:
         # id() of the shared experts' DeepseekV2MLP modules the build serves
         self.mlps = mlps
@@ -298,12 +304,15 @@ class SharedGateUpSilu:
         self.shapes = shapes
         self.rows = rows
         self.kernels = kernels
+        # of ``kernels``, those SGLang's persistent CuTe cache served (not compiled)
+        self.cached = cached
 
     def summary(self) -> str:
         shapes = ", ".join(f"[{n}, {k}]" for n, k in self.shapes)
         return (
             f"{SLOT}: shared gate_up {shapes} with SiLU-mul in the warp split-K "
-            f"epilogue at {list(self.rows)} rows ({self.kernels} kernels compiled)"
+            f"epilogue at {list(self.rows)} rows ({self.kernels} kernels: "
+            f"{self.kernels - self.cached} compiled, {self.cached} from the CuTe cache)"
         )
 
     def __call__(self, mlp, x: torch.Tensor) -> Optional[torch.Tensor]:
@@ -368,6 +377,7 @@ def build(model, rows) -> SharedGateUpSilu:
     from sglang.srt.layers.quantization.unquant import Bf16GemmKind, bf16_gemm_route
     from sglang.srt.models.deepseek_v2 import DeepseekV2MoE
 
+    from sgl_nvidia_mega.glm5_3.runtime.compile import compile_stats
     from sgl_nvidia_mega.glm5_3.sm103.ep.warp_splitk import compile_silu_mul
 
     reasons = refusals(model)
@@ -383,6 +393,7 @@ def build(model, rows) -> SharedGateUpSilu:
         (m.gate_up_proj.weight.device, *m.gate_up_proj.weight.shape) for m in mlps
     }
     probes, kernels, built = {}, 0, set()
+    cached_before = compile_stats["cached"]
     for device, n, k in sorted(shapes, key=str):
         low_m = []
         for m in sorted({int(r) for r in rows if int(r) > 0}):
@@ -410,4 +421,5 @@ def build(model, rows) -> SharedGateUpSilu:
         tuple(sorted({(n, k) for _, n, k in shapes})),
         tuple(sorted(built)),
         kernels,
+        compile_stats["cached"] - cached_before,
     )
