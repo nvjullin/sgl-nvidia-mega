@@ -733,19 +733,36 @@ def _compile(
     tactic: WarpSplitKTactic,
     use_pdl: bool,
 ):
-    device = _torch.device("cuda", device_index)
-    with _torch.cuda.device(device):
-        kernel = CpAsyncWarpSplitKKernel(tactic, use_pdl)
-        tensors = tuple(
-            _from_dlpack(tensor)
-            for tensor in (
-                _torch.empty((n, k), device=device, dtype=_torch.bfloat16),
-                _torch.empty((m, k), device=device, dtype=_torch.bfloat16),
-                _torch.empty((m, n // 2), device=device, dtype=_torch.bfloat16),
+    """The kernel for these static shapes, through SGLang's persistent CuTe cache
+    (``runtime.compile.compile_cached``), keyed by the kernel class and every
+    compile-time constant. A miss compiles from scratch CUDA operands of the launch
+    layouts on ``device_index``; a hit loads the stored object and touches no device."""
+    from sgl_nvidia_mega.glm5_3.runtime.compile import compile_cached
+
+    kernel = CpAsyncWarpSplitKKernel(tactic, use_pdl)
+    constexprs = {
+        "m": m,
+        "n": n,
+        "k": k,
+        "tactic": dataclasses.astuple(tactic),
+        "pdl": use_pdl,
+    }
+
+    def compile_on_device():
+        device = _torch.device("cuda", device_index)
+        with _torch.cuda.device(device):
+            tensors = tuple(
+                _from_dlpack(tensor)
+                for tensor in (
+                    _torch.empty((n, k), device=device, dtype=_torch.bfloat16),
+                    _torch.empty((m, k), device=device, dtype=_torch.bfloat16),
+                    _torch.empty((m, n // 2), device=device, dtype=_torch.bfloat16),
+                )
             )
-        )
-        stream = _cuda.CUstream(_torch.cuda.current_stream(device).cuda_stream)
-        return cute_ext.compile(kernel, *tensors, stream)
+            stream = _cuda.CUstream(_torch.cuda.current_stream(device).cuda_stream)
+            return cute_ext.compile(kernel, *tensors, stream)
+
+    return compile_cached(kernel, constexprs, compile_on_device)
 
 
 def _check_tactic(tactic: WarpSplitKTactic, m: int, n: int, k: int) -> None:
