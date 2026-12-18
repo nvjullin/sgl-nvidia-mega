@@ -287,6 +287,11 @@ def build_kmla(
     from sgl_nvidia_mega.glm5_3.dp import kmla as kmla_mod
 
     if kmla_mod.SLOT not in slots:
+        if kmla_mod.wide_on():
+            _log_once(
+                f"{kmla_mod.WIDE_ENV}: set but inactive for the {role}: slot "
+                f"{kmla_mod.SLOT} is off"
+            )
         return None
     from sglang.srt.runtime_context import get_parallel
 
@@ -308,9 +313,26 @@ def build_kmla(
     )
     if why:
         _log_once(f"{kmla_mod.SLOT} not applied to the {role}: {'; '.join(why)}")
+        if kmla_mod.wide_on():
+            _log_once(
+                f"{kmla_mod.WIDE_ENV}: set but inactive for the {role}: "
+                f"{kmla_mod.SLOT} not applied"
+            )
         return None
     kmla = kmla_mod.build(device=device, heads=attn.num_local_heads, rows=rows)
     _log_once(f"{kmla_mod.SLOT} ({role}): {kmla.summary()}")
+    if kmla_mod.wide_on():
+        wide = kmla.wide_rows()
+        if wide:
+            _log_once(
+                f"{kmla_mod.WIDE_ENV}: engaged for the {role}: "
+                + "; ".join(f"rows {r} on {s} KV splits" for s, r in wide.items())
+            )
+        else:
+            _log_once(
+                f"{kmla_mod.WIDE_ENV}: set but inactive for the {role}: no row count "
+                f"from {kmla_mod.WIDE_MIN_ROWS} past the 4-split wave"
+            )
     return KmlaSlot(kmla, role=role)
 
 

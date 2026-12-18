@@ -21,7 +21,9 @@ Where it runs is decided at build and per call, before any launch:
 - ``build`` takes the row counts to serve and picks a KV split count per row count:
   the finest of ``SPLITS`` whose clusters (one per row) fit one wave on the GPU.
   Rows past the 4-split wave are not served (``KmlaSparseMLA.serves``): those widths
-  keep the TRT-LLM call. It compiles each split variant the row counts select and
+  keep the TRT-LLM call, unless ``SGLANG_NVIDIA_MEGAKERNEL_GLM_KMLA_WIDE=1``
+  (``wide_on``) also serves rows from ``WIDE_MIN_ROWS`` on 2 and then 1 KV splits
+  (``WIDE_SPLITS``), still one wave. It compiles each split variant the row counts select and
   allocates one FP32 workspace per split count, sized for the largest row count that
   selects it (every launch rewrites the slots it reads, so layers share it).
 - ``KmlaSparseMLA.forward`` launches; it raises for a row count the build did not
@@ -34,6 +36,7 @@ softmax and a split reduction; see the kernel module). Deterministic.
 from __future__ import annotations
 
 import math
+import os
 from typing import Iterable, Mapping, Optional
 
 import torch
@@ -70,6 +73,16 @@ KV_ROW = KV_LORA_RANK + QK_ROPE_HEAD_DIM
 #: error: 8 splits ~1x, 4 ~1.1-1.3x, 2 and 1 ~1.25-1.3x); rows past the 4-split wave
 #: keep TRT-LLM.
 SPLITS = (8, 4)
+#: SGLANG_NVIDIA_MEGAKERNEL_GLM_KMLA_WIDE=1 (default off): the rows past the 4-split
+#: wave run on 2 and then 1 KV splits (one wave) from WIDE_MIN_ROWS rows on, instead of
+#: TRT-LLM. GB300, 16 heads, top-k 2048, verify rows, one call in a CUDA graph with
+#: cold L2: 56 rows 19.9 -> 17.7 us (2 splits), 84 rows 28.6 -> 25.6 us and 140 rows
+#: 29.8 -> 27.9 us (1 split); the error against an exact FP64 softmax is 1.10-1.12x
+#: trtllm-gen's at these splits.
+WIDE_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM_KMLA_WIDE"
+WIDE_SPLITS = (2, 1)
+#: The fewest rows the wide splits serve (below, past the 4-split wave, TRT-LLM).
+WIDE_MIN_ROWS = 49
 
 _LOG2E = math.log2(math.e)
 
@@ -140,19 +153,35 @@ def heads_reason(heads: int) -> Optional[str]:
     return f"{heads} query heads per rank (it runs at <= {SHIPPED_MAX_HEADS})"
 
 
+def wide_on() -> bool:
+    """Whether ``WIDE_ENV`` asks for the wide splits."""
+    return os.environ.get(WIDE_ENV, "0") == "1"
+
+
+def served_splits() -> tuple:
+    """The split counts ``build`` may pick, finest first."""
+    return SPLITS + WIDE_SPLITS if wide_on() else SPLITS
+
+
 def max_clusters(device: torch.device) -> dict[int, int]:
     """Clusters per wave on ``device`` for each served split count (one CTA per SM). A
     cluster's CTAs share one GPC, so this falls short of SMs / splits."""
     from sglang.kernels.jit.utils.occupancy import get_max_active_clusters
 
     with torch.cuda.device(device):
-        return {s: get_max_active_clusters(cluster_size=s, occupancy=1) for s in SPLITS}
+        return {
+            s: get_max_active_clusters(cluster_size=s, occupancy=1)
+            for s in served_splits()
+        }
 
 
 def splits_for(rows: int, clusters: Mapping[int, int]) -> Optional[int]:
     """The finest served split count whose ``rows`` clusters (one per row) fit one wave
-    (``clusters``: ``max_clusters``); None: not served."""
-    for s in SPLITS:
+    (``clusters``: ``max_clusters``); the wide splits only from ``WIDE_MIN_ROWS`` rows;
+    None: not served."""
+    for s in served_splits():
+        if s in WIDE_SPLITS and rows < WIDE_MIN_ROWS:
+            continue
         if 0 < rows <= clusters[s]:
             return s
     return None
@@ -196,6 +225,14 @@ class KmlaSparseMLA:
         """The KV split count of a served row count."""
         return self._splits[rows]
 
+    def wide_rows(self) -> dict:
+        """The served row counts on the wide splits (``WIDE_SPLITS``), by split count."""
+        out: dict = {}
+        for r, s in sorted(self._splits.items()):
+            if s in WIDE_SPLITS:
+                out.setdefault(s, []).append(r)
+        return out
+
     def summary(self) -> str:
         by_splits: dict = {}
         for r, s in sorted(self._splits.items()):
@@ -205,9 +242,11 @@ class KmlaSparseMLA:
             for s, rows in sorted(by_splits.items(), reverse=True)
         ]
         if self.unserved:
+            last = served_splits()[-1]
             parts.append(
-                f"rows {list(self.unserved)} on TRT-LLM (past the {SPLITS[-1]}-split "
-                f"wave of {self.clusters[SPLITS[-1]]} clusters)"
+                f"rows {list(self.unserved)} on TRT-LLM (past the {last}-split "
+                f"wave of {self.clusters[last]} clusters"
+                + (f", or wide rows below {WIDE_MIN_ROWS})" if wide_on() else ")")
             )
         return f"kmla sparse MLA ({self.heads} heads): " + "; ".join(parts)
 

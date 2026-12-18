@@ -153,6 +153,35 @@ def test_split_count_by_cluster_wave():
     }
 
 
+WIDE_CLUSTERS = {8: 16, 4: 37, 2: 74, 1: 148}
+
+
+def test_wide_splits_are_off_by_default(monkeypatch):
+    monkeypatch.delenv(kmla.WIDE_ENV, raising=False)
+    assert kmla.served_splits() == (8, 4)
+    assert [kmla.splits_for(r, WIDE_CLUSTERS) for r in (49, 84, 148)] == [None] * 3
+
+
+def test_wide_split_count_by_cluster_wave(monkeypatch):
+    monkeypatch.setenv(kmla.WIDE_ENV, "1")
+    assert kmla.served_splits() == (8, 4, 2, 1)
+    rows = (16, 37, 38, 48, 49, 74, 75, 84, 140, 148, 149)
+    picks = {r: kmla.splits_for(r, WIDE_CLUSTERS) for r in rows}
+    assert picks == {
+        16: 8,
+        37: 4,
+        38: None,  # past the 4-split wave, below WIDE_MIN_ROWS
+        48: None,
+        49: 2,
+        74: 2,
+        75: 1,
+        84: 1,
+        140: 1,
+        148: 1,
+        149: None,
+    }
+
+
 def test_cluster_wave_is_queried_per_split_at_one_cta_per_sm(monkeypatch):
     calls = []
 
