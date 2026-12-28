@@ -19,7 +19,6 @@ output). With bit 1 clear the scratch buffers are the output (the fold ABI: ``pa
 
 from __future__ import annotations
 
-import os
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
@@ -34,90 +33,6 @@ REQUEST_ROWS = 4
 SHARED_PARTS = 4
 MIN_CLUSTERS_SHARED = 8
 ENGINE_SMEM = {"g1": 227440, "g2": 229968, "g4": 223664}
-
-# Opt-in forms of the four-request engine (mode g4, 9..16 rows), read at build; the
-# defaults are the served form. Every form leaves each output bit unchanged.
-#   ..._MOE16_XPIPE=1         per unit, push all groups' K-split partials before waiting
-#   ..._MOE16_RECV_BUFS=n     exchange receive buffers (default 5)
-#   ..._MOE16_LOOKAHEAD=n     FC2(k) after FC1(k + n) (default 2)
-#   ..._MOE16_PRE=n           unit 0's first n FC1 chunks issue before the unit table
-#                             is built (1..3, default 1)
-#   ..._MOE16_FASTTAB=1       lane-parallel unit table (batched id loads, no union list)
-#   ..._MOE16_XGATE=1         (with FASTTAB) unit 0's first chunks wait for the x loads' issue
-#   ..._MOE16_SHARED_WEIGHT=w schedule weight of the shared quarter in units (default 4)
-#   ..._MOE16_SHARED_FILL=1   the shared clusters also take up to cap - weight routed units
-#   ..._MOE16_XTMA=n          (with FASTTAB, no XGATE) routed clusters stage x with bulk copies
-#                             in ring slot 3 right after the id loads; n = 1: unrolled
-#                             quantization, n = 2..4: rolled, n - 1 warp tiles per iteration
-#   ..._MOE16_SNAKE=1         snake order of the routed experts over the routed clusters
-MOE16_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM_MOE16_"
-# Opt-in form of the one- and two-request engines (modes g1 / g2), read at build; the
-# default is the served form and the form leaves each output bit unchanged.
-#   SGLANG_NVIDIA_MEGAKERNEL_GLM_MOE_PRE3=1  unit 0's three FC1 chunks issue as soon as
-#                                            unit 0 is resolved (engine ``pre`` = 3); the
-#                                            die-local g1 / g2 forms ignore it
-MOE_PRE3_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM_MOE_PRE3"
-
-
-def _env_int(name: str, default: int) -> int:
-    raw = os.environ.get(MOE16_ENV + name, "").strip()
-    return int(raw) if raw else default
-
-
-def g4_knobs() -> dict:
-    """The g4 engine's build-time choices from the environment (defaults: served)."""
-    from .engine import LOOKAHEAD
-    from .engine16 import RECV_BUFS
-
-    return {
-        "xpipe": _env_int("XPIPE", 0) != 0,
-        "recv_bufs": _env_int("RECV_BUFS", RECV_BUFS),
-        "lookahead": _env_int("LOOKAHEAD", LOOKAHEAD),
-        "pre": _env_int("PRE", 1),
-        "fasttab": _env_int("FASTTAB", 0) != 0,
-        "xgate": _env_int("XGATE", 0) != 0,
-        "xtma": _env_int("XTMA", 0),
-    }
-
-
-def g4_schedule_knobs() -> dict:
-    """The g4 schedule's choices from the environment: shared-quarter weight, shared
-    fill and snake order (``schedule.g4_table`` keywords)."""
-    return {
-        "shared_weight": _env_int("SHARED_WEIGHT", S.G4_SHARED_WEIGHT),
-        "fill_shared": _env_int("SHARED_FILL", 0) != 0,
-        "snake": _env_int("SNAKE", 0) != 0,
-    }
-
-
-def g12_pre3_requested() -> bool:
-    """``SGLANG_NVIDIA_MEGAKERNEL_GLM_MOE_PRE3`` is 1 (0 or unset: no; else ValueError)."""
-    raw = os.environ.get(MOE_PRE3_ENV, "").strip()
-    if raw not in ("", "0", "1"):
-        raise ValueError(f"{MOE_PRE3_ENV}={raw!r}: expected 0 or 1")
-    return raw == "1"
-
-
-def g12_knobs(localize: bool = False) -> dict:
-    """The g1 / g2 engines' build-time choices from the environment (default: served):
-    ``pre`` 3 with ``SGLANG_NVIDIA_MEGAKERNEL_GLM_MOE_PRE3=1``, else 1; the die-local
-    forms (``localize``) keep 1 (their unit 0 comes from the claimed slot, after the
-    table)."""
-    return {"pre": 3 if g12_pre3_requested() and not localize else 1}
-
-
-G12_SHARED_WEIGHT_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM_MOE_SHARED_WEIGHT_G"
-
-
-def g12_schedule_knobs(mode: str) -> dict:
-    """The g1 / g2 schedule's shared-quarter weight in routed units from
-    ``SGLANG_NVIDIA_MEGAKERNEL_GLM_MOE_SHARED_WEIGHT_G1`` / ``..._G2`` (default: served,
-    ``schedule.G12_SHARED_WEIGHT``); only the unit-to-cluster assignment changes."""
-    raw = os.environ.get(G12_SHARED_WEIGHT_ENV + mode[1:], "").strip()
-    w = int(raw) if raw else S.G12_SHARED_WEIGHT
-    if not 0 <= w <= 8:
-        raise ValueError(f"{G12_SHARED_WEIGHT_ENV}{mode[1:]}={raw!r}: expected 0..8")
-    return {"shared_weight": w}
 
 
 @dataclass
@@ -234,10 +149,11 @@ def compile_specs(
     shared: bool = True,
     quarters: int = 4,
     include_g4: bool | None = None,
-    pre3_default: bool = False,
+    pre3: bool = False,
 ) -> dict[str, tuple[object, tuple]]:
     """The served compile units: name -> (kernel object, example arguments for
-    ``cute.compile``)."""
+    ``cute.compile``). ``pre3``: the one- and two-request engines issue unit 0's three
+    FC1 chunks as soon as unit 0 is resolved, not only its first (the same outputs)."""
     from cutlass import Float32, Int32, Int64
     from cutlass.cute.runtime import make_fake_stream
 
@@ -278,14 +194,10 @@ def compile_specs(
             make_fake_stream(),
         )
 
-    k12 = (
-        {"pre": 3}
-        if pre3_default and not os.environ.get(MOE_PRE3_ENV, "").strip()
-        else g12_knobs()
-    )
+    pre = 3 if pre3 else 1
     specs: dict[str, tuple[object, tuple]] = {
-        "g1": (Nvfp4MoeSmallM("g1", shared, quarters=quarters, **k12), eng(4, 4)),
-        "g2": (Nvfp4MoeSmallM("g2", shared, quarters=quarters, **k12), eng(8, 4)),
+        "g1": (Nvfp4MoeSmallM("g1", shared, quarters=quarters, pre=pre), eng(4, 4)),
+        "g2": (Nvfp4MoeSmallM("g2", shared, quarters=quarters, pre=pre), eng(8, 4)),
         "finalize": (
             MoeFinalize(shared, quarters=quarters),
             (z, z, z, z, z, z, Int32(1), make_fake_stream()),
@@ -297,7 +209,7 @@ def compile_specs(
     }
     if include_g4:
         specs["g4"] = (
-            Nvfp4MoeSmallM16(shared, **g4_knobs()),
+            Nvfp4MoeSmallM16(shared),
             eng(16, pack_rows((4, 4, 4, 4))),
         )
     return specs
@@ -330,17 +242,12 @@ class SmallMMoe:
         self.quarters = int(quarters)
         self.device = device
         self.scratch = Scratch(device, quarters=self.quarters)
-        sk = g4_schedule_knobs()
         self.tables = {}
         modes = [("g1", S.g1_table), ("g2", S.g2_table)]
         if "g4" in compiled and self.quarters == 4:
             modes.append(("g4", S.g4_table))
         for mode, build in modes:
-            kw = (
-                sk
-                if mode == "g4"
-                else {**g12_schedule_knobs(mode), "quarters": self.quarters}
-            )
+            kw = {} if mode == "g4" else {"quarters": self.quarters}
             ncs = (
                 sorted({nclusters, min(nclusters, 32)}) if mode == "g1" else [nclusters]
             )

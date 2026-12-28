@@ -21,7 +21,7 @@ output rows). One cluster of four CTAs runs a unit; CTA rank c owns K range ``15
   its raw FC2 partial into the token's top-k slot of ``partials``; the shared quarter
   goes to ``shared_partials``.
 * Pipeline: stream / MMA / epilogue order FC1(0), FC1(1), FC2(0), FC1(2), FC2(1), ... so
-  the h chain of unit k overlaps the FC1 weight stream of unit k + 1. Opt-in ``pre`` = 3:
+  the h chain of unit k overlaps the FC1 weight stream of unit k + 1. ``pre`` = 3 (TP 4):
   unit 0's three FC1 chunks issue as soon as unit 0 is resolved.
 
 Mode g2: image rows 0..3 hold request A, rows 4..7 request B (MMA N stays 8). The expert
@@ -224,7 +224,7 @@ class Nvfp4MoeSmallM:
     pointers, ``gs1`` / ``gs2`` the FC1 / FC2 activation global scales (1 / input
     scale), ``split`` the rows of the first request (g2; ignored by g1).
 
-    ``pre`` = 3 (opt-in; g1, or g2 with ``merge``): unit 0's three
+    ``pre`` = 3 (served at TP 4; g1, or g2 with ``merge``): unit 0's three
     FC1 chunks issue as soon as unit 0 is resolved from the bitmap words and the schedule
     row, instead of chunk 0 there (g2) or after the unit table (g1) and chunks 1, 2 after
     the unit table; same output bits. Default 1: the stock form."""

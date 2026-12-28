@@ -33,7 +33,6 @@ Dense layers (0-2): the stock ``gate_up_proj`` and SiLU-and-mul, then
 from __future__ import annotations
 
 import logging
-import os
 from dataclasses import dataclass
 from typing import Any, Dict, Optional
 
@@ -412,12 +411,8 @@ class LlMoeFamily:
         self.sm103_packed_wts: Optional[torch.Tensor] = None
 
     def _compile_sm103(self) -> None:
-        want_small = os.environ.get(
-            "SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_SM103_HOP_MOE", "1"
-        ) == "1" and any(1 <= w <= 8 for w in self.widths)
-        want_packed = os.environ.get(
-            "SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_SM103_PACKED_MOE", "1"
-        ) == "1" and any(9 <= w <= 32 for w in self.widths)
+        want_small = any(1 <= w <= 8 for w in self.widths)
+        want_packed = any(9 <= w <= 32 for w in self.widths)
         if (
             (not want_small and not want_packed)
             or self.tp != 4
@@ -478,7 +473,7 @@ class LlMoeFamily:
                     shared=True,
                     quarters=quarters,
                     include_g4=False,
-                    pre3_default=True,
+                    pre3=True,
                 )
             W.layout_self_test(_process_like_server, dev, inter=inter)
         except Exception as e:  # noqa: BLE001
@@ -556,8 +551,6 @@ class LlMoeFamily:
             z = Int64(0)
             one = Float32(1.0)
             fstr = make_fake_stream()
-            nc_env = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_PACKED_NC", "")
-            nc_packed = int(nc_env) if nc_env else nclusters
             pfn: Dict[str, object] = {}
             k_route = sm103_route.MoeRouteTop8(max_rows=32, multi_cta=True)
             a_route = (z, z, one, z, z, Int32(28), fstr)
@@ -581,7 +574,7 @@ class LlMoeFamily:
                     z,
                     z,
                     z,
-                    Int32(nc_packed),
+                    Int32(nclusters),
                     fstr,
                 )
                 pfn[f"packed_q{qa}"] = compile_cached(
@@ -590,7 +583,7 @@ class LlMoeFamily:
                     lambda k=k_pk, a=a_pk: cute.compile(k, *a),
                 )
             self.sm103_packed_fn = pfn
-            self.sm103_packed_nc = nc_packed
+            self.sm103_packed_nc = nclusters
             self.sm103_packed_out = torch.zeros(
                 (32, HIDDEN), dtype=torch.float32, device=dev
             )
@@ -605,7 +598,7 @@ class LlMoeFamily:
                     "GLM LL MoE: SM103 TP4 Nvfp4MoePacked (quarters=%d, inter=%d, q_acc=1/2, nclusters=%d) compiled for %d layers (9 <= rows <= 32)",
                     quarters,
                     inter,
-                    nc_packed,
+                    nclusters,
                     len(sm103_layers),
                 )
 
@@ -640,16 +633,10 @@ class LlMoeFamily:
         self._compile_sm103()
         from sgl_nvidia_mega.glm5_3 import units
 
-        # listed in units.KNOWN (OPTIONS) and switched on (slot or additive env)
+        # listed in units.KNOWN (OPTIONS) and switched on by its slot
         if (
             PRIORITY_UNIT in units.KNOWN
-            and (
-                units.enabled(PRIORITY_UNIT)
-                or os.environ.get(
-                    "SGLANG_NVIDIA_MEGAKERNEL_GLM_ALT_STREAM_PRIORITY", "0"
-                )
-                == "1"
-            )
+            and units.enabled(PRIORITY_UNIT)
             and any(w <= PRIORITY_MAX_ROWS for w in self.widths)
         ):
             self.shared_stream = priority_stream()
@@ -864,11 +851,7 @@ class LlMlp(MlpSteps):
         self.shared_stream = family.shared_stream if rows <= PRIORITY_MAX_ROWS else None
         self.use_sm103 = rows <= 8 and family.sm103_engine is not None
         self.use_sm103_packed = (9 <= rows <= 32) and bool(family.sm103_packed_fn)
-        qa_env = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_PACKED_QACC", "auto")
-        if qa_env in ("1", "2"):
-            self._packed_key = f"packed_q{qa_env}"
-        else:
-            self._packed_key = "packed_q1" if (19 <= rows <= 25) else "packed_q2"
+        self._packed_key = "packed_q1" if (19 <= rows <= 25) else "packed_q2"
         if self.use_sm103:
             from sgl_nvidia_mega.glm5_3.moe import moe_split
 
