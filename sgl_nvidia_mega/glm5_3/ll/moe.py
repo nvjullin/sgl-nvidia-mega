@@ -61,6 +61,7 @@ SGLANG_READS = {
     ),
     "srt/layers/moe/fused_moe_triton/layer.py": ("moe_runner_config",),
     "srt/layers/moe/utils.py": ("RoutingMethodType",),
+    "srt/layers/linear.py": ("RowParallelLinear", "reduce_results"),
     "srt/models/deepseek_v2.py": (
         "DeepseekV2MLP",
         "DeepseekV2MoE",
@@ -296,7 +297,7 @@ def dense_reason(mlp) -> Optional[str]:
         w = getattr(getattr(mlp, name, None), "weight", None)
         if not isinstance(w, torch.Tensor) or w.dtype != torch.bfloat16:
             return f"dense {name} is not a bf16 linear"
-    if getattr(mlp, "swiglu_limit", None) is not None:
+    if mlp.swiglu_limit is not None:
         return "a clamped SwiGLU"
     if getattr(mlp, "_enable_nvfp4_gemm_swiglu_fusion", False):
         return "the NVFP4 GEMM + SwiGLU fusion"
@@ -683,9 +684,7 @@ class LlMoeFamily:
                 why = dense_reason(mlp)
                 if why is None:
                     dense[i] = mlp
-                elif not getattr(
-                    getattr(mlp, "down_proj", None), "reduce_results", False
-                ):
+                elif not mlp.down_proj.reduce_results:
                     # Quantized dense layers (e.g. GLM-5.3 NVFP4 FP8 layers 0-2) keep
                     # MlpSteps.forward (returns un-reduced partial to ll.hops) so all
                     # 75 MoE layers still run ll.moe / ll.moe.nvfp4.
@@ -729,14 +728,11 @@ def _bf16_shared_mlp(sh) -> bool:
     ``ll.linear("shared_gate_up" / "shared_down")``."""
     if sh is None:
         return False
-    gu = getattr(sh, "gate_up_proj", None)
-    dn = getattr(sh, "down_proj", None)
-    if gu is None or dn is None or getattr(sh, "act_fn", None) is None:
-        return False
+    gu, dn = sh.gate_up_proj, sh.down_proj
     if (
-        getattr(sh, "swiglu_limit", None) is not None
+        sh.swiglu_limit is not None
         or getattr(sh, "_enable_nvfp4_gemm_swiglu_fusion", False)
-        or getattr(dn, "reduce_results", False)
+        or dn.reduce_results
     ):
         return False
     return (
