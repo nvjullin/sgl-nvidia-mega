@@ -327,7 +327,7 @@ def test_each_setup_the_fused_launch_cannot_reproduce_is_refused(
 
 
 @pytest.mark.parametrize(
-    "version", ["0.7.4+cu130", "0.7.5.post1", "0.7.6", "0.7.6+cu130", "0.7.6.post1"]
+    "version", ["0.7.4+cu130", "0.7.5.post1", "0.7.6+cu130", "0.7.6.post1", "0.7.8"]
 )
 def test_a_validated_flashinfer_keeps_the_slot(sg, monkeypatch, version):
     monkeypatch.setattr(sg.flashinfer, "__version__", version)
@@ -380,7 +380,7 @@ def test_the_lookup_names_flashinfers_cached_warp_splitk_pick(sg):
     assert _calls(sg, "warp_runner") == [("warp_runner", 103, False)]
 
 
-@pytest.mark.parametrize("version", ["0.7.5.post1", "0.7.6+cu130"])
+@pytest.mark.parametrize("version", ["0.7.5.post1", "0.7.6+cu130", "0.7.8"])
 @pytest.mark.parametrize(
     "skip, op",
     [(frozenset(), "bf16_gemm_pdl"), (frozenset({"bf16_gemm"}), "bf16_gemm")],

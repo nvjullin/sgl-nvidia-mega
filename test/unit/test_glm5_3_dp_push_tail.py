@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 """The fused push MoE tail (glm5_3/dp/push_tail.py), on CPU with FlashInfer faked by a
-package on disk whose CuTe DSL MoE body has FlashInfer's call structure (moe_sort by
-keyword through its module, moe_unpermute imported per call):
+package on disk whose CuTe DSL MoE body has FlashInfer's call structure (moe_sort and
+moe_unpermute by keyword through its module):
 
 - inside the block the finalize runs the transport's fused finalize + combine once,
   with the expert body's routing, and the stock names come back after the block, also
@@ -51,13 +51,14 @@ def moe_unpermute(
     top_k,
     enable_pdl=False,
     input_is_expanded=False,
+    expected_active_slots=None,
 ):
-    flashinfer.LOG.append("stock finalize")
+    flashinfer.LOG.append(f"stock finalize(active={expected_active_slots})")
 """
 
 # moe_unpermute with a parameter the replacement finalize does not take
 _FINALIZE_WIDER = _FINALIZE.replace(
-    "input_is_expanded=False,", "input_is_expanded=False,\n    scale_out=None,"
+    "expected_active_slots=None,", "expected_active_slots=None,\n    scale_out=None,"
 )
 
 _SORT = """
@@ -82,6 +83,7 @@ def moe_sort(
 _CORE = """
 import flashinfer
 
+from .blackwell.moe_finalize import moe_unpermute
 from .moe_utils import moe_sort
 
 
@@ -121,8 +123,6 @@ def _moe_core_impl(
     flashinfer.LOG.append("gemms")
     moe_output = x.new_zeros(x.shape)
     if not use_fused_finalize:
-        from .blackwell.moe_finalize import moe_unpermute
-
         moe_unpermute(
             permuted_input=x,
             output=moe_output,
@@ -132,15 +132,16 @@ def _moe_core_impl(
             top_k=top_k,
             input_is_expanded=not swap_ab,
             enable_pdl=True,
+            expected_active_slots=2,
         )
     return moe_output
 """
 
-# moe_unpermute bound once at import: the hook cannot replace it per call
-_CORE_BOUND_FINALIZE = _CORE.replace(
-    "from .moe_utils import moe_sort",
-    "from .blackwell.moe_finalize import moe_unpermute\nfrom .moe_utils import moe_sort",
-).replace("        from .blackwell.moe_finalize import moe_unpermute\n", "")
+# moe_unpermute called through its own module: a hook on this module's name never runs
+_CORE_FOREIGN_FINALIZE = _CORE.replace(
+    "from .blackwell.moe_finalize import moe_unpermute",
+    "from .blackwell import moe_finalize",
+).replace("        moe_unpermute(", "        moe_finalize.moe_unpermute(")
 
 # moe_sort called through its own module: a hook on this module's name never runs
 _CORE_FOREIGN_SORT = _CORE.replace(
@@ -297,7 +298,7 @@ def _body(mods, tail, *, ids=None, tile=128, offset=None, num_local=None, **kwar
 
 
 def _stock(mods):
-    return mods.finalize.moe_unpermute, mods.core.moe_sort
+    return mods.core.moe_unpermute, mods.core.moe_sort
 
 
 def test_a_push_call_finalizes_and_combines_once_in_the_fused_kernel(fi):
@@ -308,7 +309,7 @@ def test_a_push_call_finalizes_and_combines_once_in_the_fused_kernel(fi):
     with fused_push_tail(tail) as result:
         # no shared stream to join and no routing: moe_sort is not hooked
         assert mods.core.moe_sort is stock[1]
-        assert mods.finalize.moe_unpermute is not stock[0]
+        assert mods.core.moe_unpermute is not stock[0]
         _body(mods, tail)
     assert _stock(mods) == stock
     assert mods.log == ["sort(tile=128)", "gemms", "tail"]
@@ -346,7 +347,7 @@ def test_tuning_trials_keep_flashinfer_sort_and_finalize(fi, stream, caplog):
     with caplog.at_level(logging.WARNING), fused_push_tail(tail) as result:
         _body(mods, tail, tile=64)
         _body(mods, tail, tile=64)
-    assert mods.log == ["sort(tile=64)", "gemms", "stock finalize"] * 2
+    assert mods.log == ["sort(tile=64)", "gemms", "stock finalize(active=2)"] * 2
     assert result.out is None and not result.routed and not fold.done
     assert not fold.joined
     assert transport.calls == [] and transport.route_tiles == {}
@@ -594,9 +595,9 @@ def test_a_flashinfer_with_the_hook_points_is_hookable(fi):
     "files, check, reason",
     [
         (
-            dict(core=_CORE_BOUND_FINALIZE),
+            dict(core=_CORE_FOREIGN_FINALIZE),
             hook_reason,
-            "does not run 'from .blackwell.moe_finalize import moe_unpermute' per call",
+            "does not call its module's moe_unpermute",
         ),
         (
             dict(finalize=_FINALIZE_WIDER),

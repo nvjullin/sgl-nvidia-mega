@@ -77,6 +77,9 @@ PICK_LOOKUP = {
     "0.7.6": ("bf16_gemm_pdl", ()),
     # 0.7.6.post1 changes only the SM90 AOT MoE module over 0.7.6
     "0.7.6.post1": ("bf16_gemm_pdl", ()),
+    # 0.7.8 compiles the same warp split-K kernels through an on-disk cache; the pick is
+    # 0.7.6's
+    "0.7.8": ("bf16_gemm_pdl", ()),
 }
 # FlashInfer versions whose picks the replay reproduces and whose warp split-K GEMM the
 # fused kernel reproduces; on another one the slot declines

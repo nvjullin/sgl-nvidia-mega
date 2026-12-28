@@ -43,6 +43,7 @@ import contextlib
 import functools
 import inspect
 import logging
+import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Iterator, Optional
 
@@ -64,11 +65,10 @@ SGLANG_READS = {
 }
 
 # The FlashInfer internals this module hooks (hook_reason and route_hook_reason name what a FlashInfer
-# lacks): flashinfer.fused_moe.cute_dsl.fused_moe._moe_core_impl imports
-# flashinfer.fused_moe.cute_dsl.blackwell.moe_finalize.moe_unpermute on every call and calls its module's
+# lacks): flashinfer.fused_moe.cute_dsl.fused_moe._moe_core_impl calls its module's moe_unpermute and
 # moe_sort by keyword; fused_push_tail replaces those two module attributes while its block runs.
 _CORE = "flashinfer.fused_moe.cute_dsl.fused_moe._moe_core_impl"
-_FINALIZE_LOOKUP = "from .blackwell.moe_finalize import moe_unpermute"
+_FINALIZE_CALL = re.compile(r"^\s*moe_unpermute\(", re.MULTILINE)
 _SORT_CALL = "= moe_sort("
 # moe_unpermute's parameters, which the replacement finalize takes
 _FINALIZE_PARAMS = (
@@ -80,6 +80,7 @@ _FINALIZE_PARAMS = (
     "top_k",
     "enable_pdl",
     "input_is_expanded",
+    "expected_active_slots",
 )
 # moe_sort's arguments other than its preallocated output buffers (a call passing those keeps moe_sort)
 _SORT_ARGS = frozenset(
@@ -147,21 +148,20 @@ class TailResult:
 
 
 def hook_reason() -> Optional[str]:
-    """Why this FlashInfer's CuTe DSL MoE cannot take the tail (it does not look its ``moe_unpermute`` up per
-    call, with the parameters the tail takes), or None."""
+    """Why this FlashInfer's CuTe DSL MoE cannot take the tail (it does not call its module's
+    ``moe_unpermute``, with the parameters the tail takes), or None."""
     try:
         from flashinfer.autotuner import AutoTuner  # noqa: F401
         from flashinfer.fused_moe.cute_dsl import fused_moe
-        from flashinfer.fused_moe.cute_dsl.blackwell import moe_finalize
     except ImportError as e:
         return f"the push tail hooks FlashInfer's CuTe DSL MoE, which does not import here: {e}"
     source = inspect.getsource(fused_moe._moe_core_impl)
-    if _FINALIZE_LOOKUP not in source or "moe_unpermute(" not in source:
+    if "moe_unpermute" not in vars(fused_moe) or not _FINALIZE_CALL.search(source):
         return (
-            f"{_CORE} does not run {_FINALIZE_LOOKUP!r} per call in this FlashInfer, so the push tail "
+            f"{_CORE} does not call its module's moe_unpermute in this FlashInfer, so the push tail "
             "cannot replace its finalize"
         )
-    params = tuple(inspect.signature(moe_finalize.moe_unpermute).parameters)
+    params = tuple(inspect.signature(fused_moe.moe_unpermute).parameters)
     if params != _FINALIZE_PARAMS:
         return (
             f"this FlashInfer's moe_unpermute takes {params}; the push tail replaces one taking "
@@ -237,10 +237,10 @@ def fused_push_tail(tail: PushTail) -> Iterator[TailResult]:
     CuTe DSL MoE's finalize runs the push finalize + combine instead and leaves the combined output in the
     yielded result; AutoTuner trials keep FlashInfer's finalize."""
     from flashinfer.autotuner import AutoTuner
-    from flashinfer.fused_moe.cute_dsl.blackwell import moe_finalize
+    from flashinfer.fused_moe.cute_dsl import fused_moe
 
     result = TailResult()
-    stock = moe_finalize.moe_unpermute
+    stock = fused_moe.moe_unpermute
     transport = tail.transport
     join = tail.shared is not None and tail.shared.ready is not None
     joined = False
@@ -295,6 +295,7 @@ def fused_push_tail(tail: PushTail) -> Iterator[TailResult]:
         top_k: int,
         enable_pdl: bool = False,
         input_is_expanded: bool = False,
+        expected_active_slots: Optional[int] = None,
     ) -> None:
         if AutoTuner.get().is_tuning_mode:
             stock(
@@ -306,6 +307,7 @@ def fused_push_tail(tail: PushTail) -> Iterator[TailResult]:
                 top_k=top_k,
                 enable_pdl=enable_pdl,
                 input_is_expanded=input_is_expanded,
+                expected_active_slots=expected_active_slots,
             )
             return
         if result.out is not None:
@@ -356,15 +358,13 @@ def fused_push_tail(tail: PushTail) -> Iterator[TailResult]:
             "from GEMM2",
         )
     if hook_sort:
-        from flashinfer.fused_moe.cute_dsl import fused_moe
-
         stock_sort = fused_moe.moe_sort
         fused_moe.moe_sort = sort_hook
-    moe_finalize.moe_unpermute = finalize_and_combine
+    fused_moe.moe_unpermute = finalize_and_combine
     try:
         yield result
     finally:
-        moe_finalize.moe_unpermute = stock
+        fused_moe.moe_unpermute = stock
         if hook_sort:
             fused_moe.moe_sort = stock_sort
     if AutoTuner.get().is_tuning_mode:
