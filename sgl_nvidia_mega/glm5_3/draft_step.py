@@ -198,8 +198,10 @@ SGLANG_MIRRORS = {
         "e1252fa344af3720",
         # Sharded logits layouts apply to target verify, not to this full-vocab draft.
         "0e5c746c153dc91b",
-        # sgl-project/sglang#56754's vocab-reduce slot (stock without a slot table)
-        "00f186077a7f44d3",
+        # sgl-project/sglang#42739: a greedy draft's logits kept on vocab shards under pure
+        # attention DP (this step serves plain TP), and the LM-head VP verify (DSpark).
+        # sgl-project/sglang#56754: the vocab-reduce slot (stock without a slot table)
+        "58741f9d61081b71",
     ),
     "srt/layers/logits_processor.py:LogitsProcessor._get_logits": (
         "0bfb8f2f72aa5755",
