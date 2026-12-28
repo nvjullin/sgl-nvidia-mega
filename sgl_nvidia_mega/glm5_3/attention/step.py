@@ -394,10 +394,9 @@ class AttentionStep:
             with attn.maybe_use_decode_attn_tp(fb):
                 qkv_latent = self.qkv_a(attn, x, step)
                 run_indexer = attn.should_run_indexer(prev_topk_indices)
-                fork = self.indexer_split(attn, step, run_indexer)
-                if fork is not None:
+                if run_indexer and self.splits_prologue(attn, step):
                     pro, topk_indices = self._split_indexer_layer(
-                        attn, x, qkv_latent, prev_topk_indices, step, fork
+                        attn, x, qkv_latent, prev_topk_indices, step
                     )
                 else:
                     pro = self.prologue(attn, qkv_latent, step)
@@ -420,33 +419,26 @@ class AttentionStep:
             step.index_kw = step.q_fp8 = None
         return out, (topk_indices if attn.next_skip_topk else None)
 
-    def indexer_split(self, attn, step: StepContext, run_indexer: bool):
-        """Where a layer with its own indexer forks the rest of its prologue onto a
-        side stream (``"qkv"``: after the q_a / kv_a projection; ``"iq"``: after the
-        indexer query projection), or None: the steps run in order on one stream (the
-        stock steps never split)."""
-        return None
+    def splits_prologue(self, attn, step: StepContext) -> bool:
+        """Whether a layer that runs its own indexer forks the rest of its prologue onto
+        a side stream (``_split_indexer_layer``); the stock steps never do."""
+        return False
 
     def _split_indexer_layer(
-        self, attn, x, qkv_latent, prev_topk_indices, step: StepContext, fork: str
+        self, attn, x, qkv_latent, prev_topk_indices, step: StepContext
     ):
         """(prologue out, top-k indices) of a layer whose prologue splits: the
         indexer's share (``prologue_front``: the q_a norm out and the index-K rows), the
         indexer query and the indexer (logits + top-k) on the current stream; the rest
         (``prologue_back``) on the side stream, forked after the q_a / kv_a projection
-        or after the indexer query projection and joined before the sparse MLA. Every
-        output is the unsplit steps' bit for bit."""
+        and joined before the sparse MLA. Every output is the unsplit steps' bit for
+        bit."""
         main = torch.cuda.current_stream()
         side = self.split_stream(attn)
-        if fork == "qkv":
-            side.wait_stream(main)
+        side.wait_stream(main)
         q_lora = self.prologue_front(attn, x, qkv_latent, step)
-        if fork == "qkv":
-            pro = self.prologue_back(attn, qkv_latent, step, side)
+        pro = self.prologue_back(attn, qkv_latent, step, side)
         index_q = self.index_q(attn, x, q_lora, step)
-        if fork != "qkv":
-            side.wait_stream(main)
-            pro = self.prologue_back(attn, qkv_latent, step, side)
         topk_indices = self.indexer(attn, index_q, prev_topk_indices, step)
         main.wait_stream(side)
         return pro, topk_indices

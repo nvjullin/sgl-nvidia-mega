@@ -43,7 +43,6 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 from dataclasses import dataclass, replace
 from typing import Any, Dict, Optional, Sequence, Tuple
 
@@ -79,19 +78,13 @@ SGLANG_READS = {
 NAME = "ll.sparse_mla_fd"
 UV_NAME = "ll.uv_proj"
 STEPS = ("sparse_mla", "uv_proj")
-# Mid-batch (rows > 8) SM103 TP4 uv_proj ceiling: default 16 (single-chunk
-# MlaUvProj(16, vpc=64), covering TP4 bs=2 K=5/6/7 at 12-16 rows). Setting
-# SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_MIDBAND_MAX_ROWS=32 enables the 2-chunk
-# 32-row form (measured slower than cuBLAS nvjet on GB300 152 SMs at 18-28 rows).
-UV32_MAX_ROWS = 32
-
-
-def _midband_max_rows() -> int:
-    raw = os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_MIDBAND_MAX_ROWS", "16")
-    val = int(raw or "16")
-    return max(8, min(UV32_MAX_ROWS, val))
-
-
+# The rows the SM103 TP4 uv_proj serves (MlaUvProj(16): TP4 at two requests of 6-8 tokens
+# has 12-16). SGLang's cuBLAS bmm is faster above (GB300, 152 SMs, 18-28 rows).
+UV_MAX_ROWS = 16
+# values per CTA of that kernel (32 CTAs, no extra weight memory), and the bytes of each
+# GEMV CTA's o_proj slab it prefetches
+UV_VALUES_PER_CTA = 64
+OPROJ_STAGE_PREFIX_BYTES = 96 * 1024
 HEAD_DIM_QK = 576  # 512 latent + 64 RoPE, one FP8 byte each
 HEAD_DIM_V = 512
 V_HEAD_DIM = 256
@@ -480,7 +473,7 @@ def covers(profile, rows: int, mode: str) -> Optional[str]:
 
 
 def covers_uv(profile, rows: int, mode: str) -> Optional[str]:
-    """None when ``ll.uv_proj`` serves ``rows`` rows (8..32) at 16 heads."""
+    """None when ``ll.uv_proj`` serves ``rows`` rows (8..16) at 16 heads."""
     from sgl_nvidia_mega.glm5_3.ll import target as ll_target
 
     why = ll_target.reason(profile)
@@ -488,13 +481,8 @@ def covers_uv(profile, rows: int, mode: str) -> Optional[str]:
         return why
     if profile.heads != 16:
         return f"{profile.heads} heads per rank (16 heads only)"
-    if os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_UV_PROJ", "1") == "0":
-        return "TP4 uv_proj disabled by env"
-    if os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_MIDBAND_UV", "1") == "0":
-        return "TP4 midband uv_proj disabled by env"
-    max_r = _midband_max_rows()
-    if not (8 <= rows <= max_r):
-        return f"{rows} rows outside 8..{max_r}"
+    if not (8 <= rows <= UV_MAX_ROWS):
+        return f"{rows} rows outside 8..{UV_MAX_ROWS}"
     return None
 
 
@@ -538,29 +526,20 @@ class SparseMlaFdFamily:
         self.plan: Optional[Plan] = None
         # width -> why it declines (a derived target that cannot launch it in one wave)
         self.declined: Dict[int, str] = {}
-        # SM103 TP4 (16 heads, rows <= 8 and 9..uv16_mid_max) PDL CuTe DSL uv_proj (replaces cuBLAS torch.bmm)
-        self.uv16_fn = None
-        self.uv16_fn32 = None
-        self.uv16_mid_max = 8
+        # SM103 TP4 (16 heads) PDL CuTe DSL uv_proj, which replaces cuBLAS torch.bmm: its
+        # kernels at up to 8 rows and at 9..UV_MAX_ROWS, over the same packed weights
+        self.uv16_fn8 = None
+        self.uv16_fn16 = None
         self.uv16_weights: Dict[int, int] = {}
-        self.uv16_weights32: Dict[int, int] = {}
         self.uv16_stages: Dict[int, tuple] = {}
         self._uv16_keep: list = []
 
     def _compile_uv16(self, widths: Sequence[int]) -> None:
-        if (
-            self.heads != 16
-            or tuple(self.profile.sm) != (10, 3)
-            or os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_UV_PROJ", "1") == "0"
-        ):
+        if self.heads != 16 or tuple(self.profile.sm) != (10, 3):
             return
-        midband_on = (
-            os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_MIDBAND_UV", "1") != "0"
-        )
-        mid_max = _midband_max_rows() if midband_on else 8
         need8 = any(1 <= w <= 8 for w in widths)
-        need32 = mid_max > 8 and any(9 <= w <= mid_max for w in widths)
-        if not (need8 or need32):
+        need16 = any(9 <= w <= UV_MAX_ROWS for w in widths)
+        if not (need8 or need16):
             return
         import cutlass.cute as cute
 
@@ -573,32 +552,9 @@ class SparseMlaFdFamily:
         from sgl_nvidia_mega.glm5_3.sm103.attention.mla_uv_proj import MlaUvProj
         from sgl_nvidia_mega.glm5_3.sm103.packing import pack_uv_proj_from_w_vc
 
-        vpc = int(
-            os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_UV_VPC", "64") or "64"
-        )
-        # Single-chunk MlaUvProj(16) fits vpc=64 (32 CTAs, zero extra weight memory);
-        # 2-chunk MlaUvProj(32) needs vpc=32 to fit 228 KiB SMEM.
-        mid_target = 16 if mid_max <= 16 else 32
-        default_vpc_mid = "64" if mid_target == 16 else "32"
-        vpc32 = int(
-            os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_UV32_VPC", default_vpc_mid)
-            or default_vpc_mid
-        )
-        if vpc not in (16, 32, 64):
-            raise ValueError(f"SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_UV_VPC={vpc}")
-        if vpc32 not in (16, 32, 64):
-            raise ValueError(f"SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_UV32_VPC={vpc32}")
-        stage_prefix_kb = int(
-            os.environ.get(
-                "SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_OPROJ_STAGE_PREFIX_KB", "96"
-            )
-            or "96"
-        )
         slab_bytes = 48 * 4096 * 2  # one GEMV CTA's o_proj weight slab at TP4
-        prefix_bytes = min(max(0, stage_prefix_kb * 1024), slab_bytes)
 
         weights: Dict[int, int] = {}
-        weights32: Dict[int, int] = {}
         stages: Dict[int, tuple] = {}
         keep: list = []
         for idx, layer in enumerate(self.layers):
@@ -610,23 +566,13 @@ class SparseMlaFdFamily:
                 or tuple(w_vc.shape) != (16, HEAD_DIM_V, V_HEAD_DIM)
             ):
                 return
-            if need8:
-                packed = pack_uv_proj_from_w_vc(w_vc, values_per_cta=vpc)
-                if self.derived is not None:
-                    packed = self.derived.add("ll.uv_proj_16", packed)
-                keep.append(packed)
-                weights[attn.layer_id] = packed.data_ptr()
-            if need32:
-                if need8 and vpc32 == vpc:
-                    weights32[attn.layer_id] = weights[attn.layer_id]
-                else:
-                    packed32 = pack_uv_proj_from_w_vc(w_vc, values_per_cta=vpc32)
-                    if self.derived is not None:
-                        packed32 = self.derived.add("ll.uv_proj_16_32", packed32)
-                    keep.append(packed32)
-                    weights32[attn.layer_id] = packed32.data_ptr()
+            packed = pack_uv_proj_from_w_vc(w_vc, values_per_cta=UV_VALUES_PER_CTA)
+            if self.derived is not None:
+                packed = self.derived.add("ll.uv_proj_16", packed)
+            keep.append(packed)
+            weights[attn.layer_id] = packed.data_ptr()
             s0, s1 = NO_SLOT, NO_SLOT
-            if not self.draft and prefix_bytes > 0:
+            if not self.draft:
                 wo = getattr(getattr(attn, "o_proj", None), "weight", None)
                 if (
                     isinstance(wo, torch.Tensor)
@@ -634,7 +580,10 @@ class SparseMlaFdFamily:
                     and tuple(wo.shape) == (6144, 4096)
                 ):
                     s0 = _prefetch_slot(
-                        wo, wo.numel() * wo.element_size(), slab_bytes, prefix_bytes
+                        wo,
+                        wo.numel() * wo.element_size(),
+                        slab_bytes,
+                        OPROJ_STAGE_PREFIX_BYTES,
                     )
                 if idx + 1 < len(self.layers):
                     nxt_w = getattr(
@@ -650,36 +599,30 @@ class SparseMlaFdFamily:
                         s1 = _prefetch_slot(nxt_w, 4 * 1024 * 1024)
             stages[attn.layer_id] = (s0, s1)
         args = example_args()["uv"]
+
+        def build(max_rows: int):
+            knobs = {
+                "max_rows": max_rows,
+                "heads": 16,
+                "values_per_cta": UV_VALUES_PER_CTA,
+            }
+            kernel = MlaUvProj(**knobs)
+            return compile_cached(kernel, knobs, lambda: cute.compile(kernel, *args))
+
         if need8:
-            kernel = MlaUvProj(max_rows=8, heads=16, values_per_cta=vpc)
-            self.uv16_fn = compile_cached(
-                kernel,
-                {"max_rows": 8, "heads": 16, "values_per_cta": vpc},
-                lambda k=kernel, a=args: cute.compile(k, *a),
-            )
-        if need32:
-            kernel32 = MlaUvProj(max_rows=mid_target, heads=16, values_per_cta=vpc32)
-            self.uv16_fn32 = compile_cached(
-                kernel32,
-                {"max_rows": mid_target, "heads": 16, "values_per_cta": vpc32},
-                lambda k=kernel32, a=args: cute.compile(k, *a),
-            )
-            self.uv16_mid_max = mid_max
+            self.uv16_fn8 = build(8)
+        if need16:
+            self.uv16_fn16 = build(UV_MAX_ROWS)
         self.uv16_weights = weights
-        self.uv16_weights32 = weights32
         self.uv16_stages = stages
         self._uv16_keep = keep
         logger.info(
-            "%s: SM103 TP4 MlaUvProj16 compiled for %d layers (uv8=%s vpc=%d, uv_mid=%s target=%d max=%d vpc_mid=%d, stage_prefix=%d KiB)",
+            "%s: SM103 TP4 MlaUvProj16 compiled for %d layers (up to 8 rows: %s, 9-%d rows: %s)",
             NAME,
             len(self.layers),
-            self.uv16_fn is not None,
-            vpc,
-            self.uv16_fn32 is not None,
-            mid_target,
-            self.uv16_mid_max,
-            vpc32,
-            prefix_bytes // 1024,
+            need8,
+            UV_MAX_ROWS,
+            need16,
         )
 
     def compile(self, widths: Sequence[int]) -> None:
@@ -779,7 +722,7 @@ class SparseMlaFdFamily:
 
     def provider(self, candidate, rows: int, mode: str) -> SparseMlaFdSteps:
         if candidate is not None and candidate.name == UV_NAME:
-            if self.uv16_fn32 is None:
+            if self.uv16_fn16 is None:
                 if derived_caps(self.profile):
                     raise Decline(f"{UV_NAME}: not compiled for derived target")
                 raise RuntimeError(f"{UV_NAME}: provider before compile")
@@ -905,21 +848,14 @@ class SparseMlaFdSteps:
                 )
             return folded
         rows = attn_output.shape[0]
-        if 1 <= rows <= 8 and self.family.uv16_fn is not None:
-            uv_fn = self.family.uv16_fn
-            w_ptr = self.family.uv16_weights.get(attn.layer_id)
-        elif (
-            9 <= rows <= self.family.uv16_mid_max and self.family.uv16_fn32 is not None
-        ):
-            uv_fn = self.family.uv16_fn32
-            w_ptr = self.family.uv16_weights32.get(attn.layer_id)
-        else:
+        if rows > UV_MAX_ROWS:
             uv_fn = None
-            w_ptr = None
+        else:
+            uv_fn = self.family.uv16_fn8 if rows <= 8 else self.family.uv16_fn16
+        w_ptr = self.family.uv16_weights.get(attn.layer_id)
         if (
             uv_fn is not None
             and w_ptr is not None
-            and 1 <= rows <= max(8, self.family.uv16_mid_max)
             and attn_output.dtype == torch.bfloat16
             and attn_output.dim() == 3
             and tuple(attn_output.shape[1:]) == (16, HEAD_DIM_V)

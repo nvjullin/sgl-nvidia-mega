@@ -15,12 +15,10 @@ VALUE_DIM = 256  # v_head_dim
 KV_B_ROWS_PER_HEAD = NOPE + VALUE_DIM
 
 
-def pack_uv_proj(
-    kv_b_weight: torch.Tensor, values_per_cta: int = 16, heads: int = HEADS
-) -> torch.Tensor:
+def pack_uv_proj(kv_b_weight: torch.Tensor, values_per_cta: int = 16) -> torch.Tensor:
     """W_UV tiles for ``attn.mla_uv_proj``.
 
-    ``kv_b_weight``: ``kv_b_proj.weight`` of one rank, ``[heads * 448, 512]`` BF16 (rows
+    ``kv_b_weight``: ``kv_b_proj.weight`` of one rank, ``[8 * 448, 512]`` BF16 (rows
     ``[448 h + 192, 448 h + 448)`` are head ``h``'s value rows, each a contiguous
     512-element latent row). Result: flat BF16, ordered
     ``[head][value tile j][latent step s][value row r][32 latent]``, so the tile of
@@ -28,15 +26,15 @@ def pack_uv_proj(
     """
     if kv_b_weight.dtype != torch.bfloat16:
         raise ValueError(f"kv_b_proj weight must be bf16, got {kv_b_weight.dtype}")
-    if tuple(kv_b_weight.shape) != (heads * KV_B_ROWS_PER_HEAD, LATENT):
+    if tuple(kv_b_weight.shape) != (HEADS * KV_B_ROWS_PER_HEAD, LATENT):
         raise ValueError(
-            f"kv_b_proj weight must be [{heads * KV_B_ROWS_PER_HEAD}, {LATENT}], "
+            f"kv_b_proj weight must be [{HEADS * KV_B_ROWS_PER_HEAD}, {LATENT}], "
             f"got {tuple(kv_b_weight.shape)}"
         )
-    if values_per_cta not in (16, 32, 64):
-        raise ValueError(f"values_per_cta must be 16, 32 or 64, got {values_per_cta}")
-    w = kv_b_weight.view(heads, KV_B_ROWS_PER_HEAD, LATENT)[:, NOPE:, :]
-    w = w.reshape(heads, VALUE_DIM // values_per_cta, values_per_cta, LATENT // 32, 32)
+    if values_per_cta != 16:
+        raise ValueError("values_per_cta must be 16")
+    w = kv_b_weight.view(HEADS, KV_B_ROWS_PER_HEAD, LATENT)[:, NOPE:, :]
+    w = w.reshape(HEADS, VALUE_DIM // values_per_cta, values_per_cta, LATENT // 32, 32)
     return w.permute(0, 1, 3, 2, 4).contiguous().view(-1)
 
 

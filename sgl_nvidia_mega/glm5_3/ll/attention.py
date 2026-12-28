@@ -34,7 +34,6 @@ from __future__ import annotations
 
 import functools
 import logging
-import os
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -132,6 +131,8 @@ QKV_A_WIDE_MAX_ROWS = 24
 Q_B_LL_ROWS = (9, 16)
 # Rows of the 1-16-row forms and of the split-K form (the kernels' own limits).
 LL_MAX_ROWS = 16
+# the SM103 CuTe DSL prologue and index_q serve up to this many rows
+MID_MAX_ROWS = 16
 WIDE_MAX_ROWS = 48
 # Verify rows the family serves (profile ACCEPTED at TP4).
 MAX_ROWS = 48
@@ -458,8 +459,8 @@ class LLAttention(AttentionStep):
             else:
                 qkv = fused_a_wide(x, w, form[1])
         if (
-            self.family.prologue32_fn is not None
-            and 9 <= x.shape[0] <= self.family.prologue_mid_max
+            self.family.prologue_mid_fn is not None
+            and 9 <= x.shape[0] <= MID_MAX_ROWS
             and self._runs_indexer(attn, step)
             and step.index_kw is None
         ):
@@ -484,19 +485,12 @@ class LLAttention(AttentionStep):
     def _wq_b(self, indexer, q_lora: torch.Tensor) -> torch.Tensor:
         return ll.linear("wq_b", indexer.wq_b, q_lora)
 
-    def indexer_split(
-        self, attn, step: StepContext, run_indexer: bool
-    ) -> Optional[str]:
-        if (
-            self.rows > max(8, self.family.prologue_mid_max)
-            and run_indexer
+    def splits_prologue(self, attn, step: StepContext) -> bool:
+        return (
+            self.rows > (8 if self.family.prologue_mid_fn is None else MID_MAX_ROWS)
             and self._runs_indexer(attn, step)
             and attn.alt_stream is not None
-            and os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_INDEXER_SPLIT", "1")
-            == "1"
-        ):
-            return "qkv"
-        return None
+        )
 
     def split_stream(self, attn):
         return attn.alt_stream
@@ -538,11 +532,7 @@ class LLAttention(AttentionStep):
         p16 = (
             self.family.prologue16_fn
             if 1 <= rows <= 8
-            else (
-                self.family.prologue32_fn
-                if 9 <= rows <= self.family.prologue_mid_max
-                else None
-            )
+            else (self.family.prologue_mid_fn if 9 <= rows <= MID_MAX_ROWS else None)
         )
         p16_la = (
             self.family.prologue16_layers.get(attn.layer_id)
@@ -552,7 +542,6 @@ class LLAttention(AttentionStep):
         if (
             p16 is not None
             and p16_la is not None
-            and 1 <= rows <= max(8, self.family.prologue_mid_max)
             and qkv_latent.dtype == torch.bfloat16
             and qkv_latent.is_contiguous()
         ):
@@ -723,9 +712,7 @@ class LLAttention(AttentionStep):
         iq_fn = (
             self.family.sm103_iq
             if (self._use_sm103_front and 1 <= rows <= 8)
-            else (
-                self.family.sm103_iq32 if 9 <= rows <= self.family.iq_mid_max else None
-            )
+            else (self.family.sm103_iq_mid if 9 <= rows <= MID_MAX_ROWS else None)
         )
         if iq_fn is not None:
             la = self.family.sm103_layers.get(attn.layer_id)
@@ -925,56 +912,22 @@ class AttentionFamily:
         self.kw_gemm = ""
         self._served: Dict[int, LLAttention] = {}
         self.prologue16_fn = None
-        self.prologue32_fn = None
-        self.prologue_mid_max = 8
-        self.prologue16_end_fn = None
+        self.prologue_mid_fn = None  # at 9..MID_MAX_ROWS rows
         self.prologue16_layers: Dict[int, tuple] = {}
         self.prologue16_ones: Optional[torch.Tensor] = None
         self.sm103_front: Optional[Dict[str, object]] = None
         self.sm103_layers: Dict[int, dict] = {}
         self.sm103_iq = None
-        self.sm103_iq32 = None
-        self.iq_mid_max = 8
+        self.sm103_iq_mid = None  # at 9..MID_MAX_ROWS rows
         self._p16_keep: list = []
 
     def _compile_prologue16(self, widths: Sequence[int]) -> None:
-        attn_front_on = (
-            os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_SM103_ATTN_FRONT", "1")
-            == "1"
-        )
-        p16_on = attn_front_on or (
-            os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_PROLOGUE", "0") == "1"
-        )
-        mid_max = max(
-            8,
-            min(
-                32,
-                int(
-                    os.environ.get(
-                        "SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_MIDBAND_MAX_ROWS", "16"
-                    )
-                    or "16"
-                ),
-            ),
-        )
-        mid_target = 16 if mid_max <= 16 else 32
-        midband_prologue_on = (
-            mid_max > 8
-            and os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_MIDBAND_PROLOGUE", "1")
-            == "1"
-        )
-        midband_iq_on = (
-            mid_max > 8
-            and os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_MIDBAND_INDEX_Q", "1")
-            == "1"
-        )
         has_le8 = any(1 <= m <= 8 for m in widths)
-        has_mid = any(9 <= m <= mid_max for m in widths)
+        has_mid = any(9 <= m <= MID_MAX_ROWS for m in widths)
         if (
-            not p16_on
-            or self.profile is None
+            self.profile is None
             or tuple(self.profile.sm) != (10, 3)
-            or not (has_le8 or (has_mid and (midband_prologue_on or midband_iq_on)))
+            or not (has_le8 or has_mid)
         ):
             return
         import dataclasses
@@ -1052,59 +1005,56 @@ class AttentionFamily:
                 "w_scale": 0.0,
                 "in_eps": float(layer.input_layernorm.variance_epsilon),
             }
-            if attn_front_on:
-                qkv_a_w = attn.fused_qkv_a_proj_with_mqa.weight
-                ix = getattr(attn, "indexer", None)
+            qkv_a_w = attn.fused_qkv_a_proj_with_mqa.weight
+            ix = getattr(attn, "indexer", None)
+            if (
+                ix is not None
+                and isinstance(getattr(ix, "k_norm", None), LayerNorm)
+                and ix.k_norm.weight.dtype == torch.float32
+                and ix.k_norm.bias is not None
+                and ix.n_heads == 32
+                and ix.head_dim == 128
+            ):
+                wkw = ix.wk_weights_proj.weight
                 if (
-                    ix is not None
-                    and isinstance(getattr(ix, "k_norm", None), LayerNorm)
-                    and ix.k_norm.weight.dtype == torch.float32
-                    and ix.k_norm.bias is not None
-                    and ix.n_heads == 32
-                    and ix.head_dim == 128
+                    isinstance(wkw, torch.Tensor)
+                    and wkw.dtype == torch.bfloat16
+                    and tuple(wkw.shape) == (160, HIDDEN)
+                    and wkw.is_contiguous()
                 ):
-                    wkw = ix.wk_weights_proj.weight
-                    if (
-                        isinstance(wkw, torch.Tensor)
-                        and wkw.dtype == torch.bfloat16
-                        and tuple(wkw.shape) == (160, HIDDEN)
-                        and wkw.is_contiguous()
-                    ):
-                        pk = pack_qkv_a(torch.cat([qkv_a_w, wkw], dim=0), grid)
-                        if self.derived is not None:
-                            pk = self.derived.add("ll.attention.qkv_a_index", pk)
-                        keep.append(pk)
-                        entry["w_qkva"] = pk.data_ptr()
-                        has_idx_qa = True
-                        entry["ik_w"] = ix.k_norm.weight
-                        entry["ik_b"] = ix.k_norm.bias
-                        entry["ik_eps"] = float(ix.k_norm.variance_epsilon)
-                        entry["index_rope"] = ix.rotary_emb.cos_sin_cache
-                        index_rope_f32 = entry["index_rope"].dtype == torch.float32
-                        entry["w_scale"] = float(ix.softmax_scale * ix.n_heads**-0.5)
-                    wq_b = ix.wq_b.weight
-                    if (
-                        is_target
-                        and isinstance(wq_b, torch.Tensor)
-                        and wq_b.dtype == torch.bfloat16
-                        and tuple(wq_b.shape) == (32 * 128, Q_LORA)
-                        and wq_b.is_contiguous()
-                    ):
-                        piq = pack_indexer_q(wq_b)
-                        if self.derived is not None:
-                            piq = self.derived.add("ll.attention.index_q", piq)
-                        keep.append(piq)
-                        entry["w_iq"] = piq.data_ptr()
-                        has_iq = True
-                if (ix is None and getattr(attn, "skip_topk", False)) or (
-                    not is_target
-                ):
-                    pks = pack_qkv_a(qkv_a_w, grid)
+                    pk = pack_qkv_a(torch.cat([qkv_a_w, wkw], dim=0), grid)
                     if self.derived is not None:
-                        pks = self.derived.add("ll.attention.qkv_a_shared", pks)
-                    keep.append(pks)
-                    entry["w_qkva_s"] = pks.data_ptr()
-                    has_shared_qa = True
+                        pk = self.derived.add("ll.attention.qkv_a_index", pk)
+                    keep.append(pk)
+                    entry["w_qkva"] = pk.data_ptr()
+                    has_idx_qa = True
+                    entry["ik_w"] = ix.k_norm.weight
+                    entry["ik_b"] = ix.k_norm.bias
+                    entry["ik_eps"] = float(ix.k_norm.variance_epsilon)
+                    entry["index_rope"] = ix.rotary_emb.cos_sin_cache
+                    index_rope_f32 = entry["index_rope"].dtype == torch.float32
+                    entry["w_scale"] = float(ix.softmax_scale * ix.n_heads**-0.5)
+                wq_b = ix.wq_b.weight
+                if (
+                    is_target
+                    and isinstance(wq_b, torch.Tensor)
+                    and wq_b.dtype == torch.bfloat16
+                    and tuple(wq_b.shape) == (32 * 128, Q_LORA)
+                    and wq_b.is_contiguous()
+                ):
+                    piq = pack_indexer_q(wq_b)
+                    if self.derived is not None:
+                        piq = self.derived.add("ll.attention.index_q", piq)
+                    keep.append(piq)
+                    entry["w_iq"] = piq.data_ptr()
+                    has_iq = True
+            if (ix is None and getattr(attn, "skip_topk", False)) or (not is_target):
+                pks = pack_qkv_a(qkv_a_w, grid)
+                if self.derived is not None:
+                    pks = self.derived.add("ll.attention.qkv_a_shared", pks)
+                keep.append(pks)
+                entry["w_qkva_s"] = pks.data_ptr()
+                has_shared_qa = True
             sm103_map[attn.layer_id] = entry
 
         num = _prologue_numerics()
@@ -1116,149 +1066,121 @@ class AttentionFamily:
                 **dataclasses.asdict(num),
                 "rope_cache_fp32": True,
                 "index_rope_cache_fp32": index_rope_f32,
-                "overlap8": True,
-                "push": True,
-                "f32x2": True,
-                "early_arm8": True,
+                "overlapped": True,
             }
             kernel = MlaPrologue(
                 8,
                 num,
                 rope_cache_fp32=True,
                 index_rope_cache_fp32=index_rope_f32,
-                overlap8=True,
-                push=True,
-                f32x2=True,
-                early_arm8=True,
+                overlapped=True,
                 heads=HEADS,
             )
             self.prologue16_fn = compile_cached(
                 kernel, p_key, lambda k=kernel, a=args["prologue"]: cute.compile(k, *a)
             )
-        if has_mid and midband_prologue_on:
-            p32_key = {
-                "max_rows": mid_target,
+        if has_mid:
+            mid_key = {
+                "max_rows": MID_MAX_ROWS,
                 "heads": HEADS,
                 **dataclasses.asdict(num),
                 "rope_cache_fp32": True,
                 "index_rope_cache_fp32": index_rope_f32,
-                "overlap16": True,
-                "kv_split": True,
-                "push": True,
-                "f32x2": True,
-                "row_norm": True,
-                "early_arm": True,
+                "overlapped": True,
             }
-            kernel32 = MlaPrologue(
-                mid_target,
+            kernel_mid = MlaPrologue(
+                MID_MAX_ROWS,
                 num,
                 rope_cache_fp32=True,
                 index_rope_cache_fp32=index_rope_f32,
-                overlap16=True,
-                kv_split=True,
-                push=True,
-                f32x2=True,
-                row_norm=True,
-                early_arm=True,
+                overlapped=True,
                 heads=HEADS,
             )
-            self.prologue32_fn = compile_cached(
-                kernel32,
-                p32_key,
-                lambda k=kernel32, a=args["prologue"]: cute.compile(k, *a),
+            self.prologue_mid_fn = compile_cached(
+                kernel_mid,
+                mid_key,
+                lambda k=kernel_mid, a=args["prologue"]: cute.compile(k, *a),
             )
-            self.prologue_mid_max = mid_max
 
         front: Dict[str, object] = {}
-        if attn_front_on:
-            if has_le8 and has_idx_qa:
-                qa_k = QkvAProjSmallM(QKV_A_SHAPE[0] + 160, QKV_A_SHAPE[0], grid=grid)
-                front["qkv_a.8"] = compile_cached(
-                    qa_k,
+        if has_le8 and has_idx_qa:
+            qa_k = QkvAProjSmallM(QKV_A_SHAPE[0] + 160, QKV_A_SHAPE[0], grid=grid)
+            front["qkv_a.8"] = compile_cached(
+                qa_k,
+                {
+                    "total": QKV_A_SHAPE[0] + 160,
+                    "main": QKV_A_SHAPE[0],
+                    "grid": grid,
+                },
+                lambda k=qa_k, a=args["qkv_a"]: cute.compile(k, *a),
+            )
+        if has_le8 and has_shared_qa:
+            qas_k = QkvAProjSmallM(QKV_A_SHAPE[0], QKV_A_SHAPE[0], grid=grid)
+            front["qkv_a_shared.8"] = compile_cached(
+                qas_k,
+                {"total": QKV_A_SHAPE[0], "main": QKV_A_SHAPE[0], "grid": grid},
+                lambda k=qas_k, a=args["qkv_a"]: cute.compile(k, *a),
+            )
+            dnorm_on = (
+                is_target and "dnorm" in SLOTS and "qkv_a_small_m_shared" in SLOTS
+            )
+            if dnorm_on:
+                qadn_k = QkvAProjSmallMDn(QKV_A_SHAPE[0], QKV_A_SHAPE[0], grid=grid)
+                front["qkv_a_shared_dn.8"] = compile_cached(
+                    qadn_k,
                     {
-                        "total": QKV_A_SHAPE[0] + 160,
+                        "total": QKV_A_SHAPE[0],
                         "main": QKV_A_SHAPE[0],
                         "grid": grid,
+                        "dnorm": True,
                     },
-                    lambda k=qa_k, a=args["qkv_a"]: cute.compile(k, *a),
+                    lambda k=qadn_k, a=args["qkv_a_dn"]: cute.compile(k, *a),
                 )
-            if has_le8 and has_shared_qa:
-                qas_k = QkvAProjSmallM(QKV_A_SHAPE[0], QKV_A_SHAPE[0], grid=grid)
-                front["qkv_a_shared.8"] = compile_cached(
-                    qas_k,
-                    {"total": QKV_A_SHAPE[0], "main": QKV_A_SHAPE[0], "grid": grid},
-                    lambda k=qas_k, a=args["qkv_a"]: cute.compile(k, *a),
+        if has_iq:
+            if has_le8:
+                iq_k = IndexerQProj(
+                    8, rope_form=INDEX_Q_ROPE_FORM, rope_cache_fp32=index_rope_f32
                 )
-                dnorm_on = (
-                    is_target
-                    and os.environ.get(
-                        "SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_SM103_HOP_MOE", "1"
-                    )
-                    == "1"
-                    and os.environ.get(
-                        "SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_SM103_DNORM", "1"
-                    )
-                    == "1"
-                    and "dnorm" in SLOTS
-                    and "qkv_a_small_m_shared" in SLOTS
+                self.sm103_iq = compile_cached(
+                    iq_k,
+                    {
+                        "max_rows": 8,
+                        "rope_form": INDEX_Q_ROPE_FORM,
+                        "rope_cache_fp32": index_rope_f32,
+                    },
+                    lambda k=iq_k, a=args["index_q"]: cute.compile(k, *a),
                 )
-                if dnorm_on:
-                    qadn_k = QkvAProjSmallMDn(QKV_A_SHAPE[0], QKV_A_SHAPE[0], grid=grid)
-                    front["qkv_a_shared_dn.8"] = compile_cached(
-                        qadn_k,
-                        {
-                            "total": QKV_A_SHAPE[0],
-                            "main": QKV_A_SHAPE[0],
-                            "grid": grid,
-                            "dnorm": True,
-                        },
-                        lambda k=qadn_k, a=args["qkv_a_dn"]: cute.compile(k, *a),
-                    )
-            if has_iq:
-                if has_le8:
-                    iq_k = IndexerQProj(
-                        8, rope_form=INDEX_Q_ROPE_FORM, rope_cache_fp32=index_rope_f32
-                    )
-                    self.sm103_iq = compile_cached(
-                        iq_k,
-                        {
-                            "max_rows": 8,
-                            "rope_form": INDEX_Q_ROPE_FORM,
-                            "rope_cache_fp32": index_rope_f32,
-                        },
-                        lambda k=iq_k, a=args["index_q"]: cute.compile(k, *a),
-                    )
-                if has_mid and midband_iq_on:
-                    iq32_k = IndexerQProj(
-                        mid_target,
-                        rope_form=INDEX_Q_ROPE_FORM,
-                        rope_cache_fp32=index_rope_f32,
-                    )
-                    self.sm103_iq32 = compile_cached(
-                        iq32_k,
-                        {
-                            "max_rows": mid_target,
-                            "rope_form": INDEX_Q_ROPE_FORM,
-                            "rope_cache_fp32": index_rope_f32,
-                        },
-                        lambda k=iq32_k, a=args["index_q"]: cute.compile(k, *a),
-                    )
-                    self.iq_mid_max = mid_max
-            self.sm103_front = front
+            if has_mid:
+                iq_mid_k = IndexerQProj(
+                    MID_MAX_ROWS,
+                    rope_form=INDEX_Q_ROPE_FORM,
+                    rope_cache_fp32=index_rope_f32,
+                )
+                self.sm103_iq_mid = compile_cached(
+                    iq_mid_k,
+                    {
+                        "max_rows": MID_MAX_ROWS,
+                        "rope_form": INDEX_Q_ROPE_FORM,
+                        "rope_cache_fp32": index_rope_f32,
+                    },
+                    lambda k=iq_mid_k, a=args["index_q"]: cute.compile(k, *a),
+                )
+        self.sm103_front = front
 
         self.prologue16_layers = la_map
         self.sm103_layers = sm103_map
         self.prologue16_ones = torch.ones(1, dtype=torch.float32, device=self.device)
         self._p16_keep = keep
         logger.info(
-            "ll.attention: SM103 TP4 front compiled for %d layers (p8=%s, p32=%s, qkv_a=%s, dnorm=%s, iq8=%s, iq32=%s)",
+            "ll.attention: SM103 TP4 front compiled for %d layers (prologue: %s up to 8 rows, %s at 9-%d; qkv_a=%s, dnorm=%s; index_q: %s, %s)",
             len(la_map),
             self.prologue16_fn is not None,
-            self.prologue32_fn is not None,
+            self.prologue_mid_fn is not None,
+            MID_MAX_ROWS,
             sorted(front.keys()),
             "qkv_a_shared_dn.8" in front,
             self.sm103_iq is not None,
-            self.sm103_iq32 is not None,
+            self.sm103_iq_mid is not None,
         )
 
     def compile(self, widths: Sequence[int]) -> None:
