@@ -175,7 +175,10 @@ SGLANG_MIRRORS = {
     "srt/models/qwen4_exp.py:Qwen4ExpLayerExtensionMixin._add_ple_embedding": "5e9187867c87d802",
     # Before and after sglang#43048, whose sequence-parallel branch config_reasons refuses
     "srt/models/qwen4_exp.py:Qwen4ExpPLELayer.forward": "29188f42635321ee",
-    "srt/models/qwen4_exp.py:Qwen4ExpPLELayer._short_conv": "cfab796bac9d7505",
+    # sgl-project/sglang#46421: the padded conv runs in pieces under the int32 element
+    # limit (rows and output columns independent, the same values) and frees the padded
+    # batch first; this module's chunked conv replaces only that padded path
+    "srt/models/qwen4_exp.py:Qwen4ExpPLELayer._short_conv": "16961758bdb284a4",
     "srt/models/qwen4_exp.py:Qwen4ExpPLELayer.start_prefetch": "439fc52bdbea4660",
     "srt/models/qwen4_exp.py:Qwen4ExpNGramEmbedding.forward": "655a10aade52c518",
     "srt/models/qwen4_exp.py:Qwen4ExpNGramEmbedding._embed_ngram_ids": "6d557fdc52f6d0a9",

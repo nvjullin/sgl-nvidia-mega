@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""DeepSeek-V4.1-Flash with --enable-nvidia-megakernel on GB300, TP4, DSpark, across
+"""DeepSeek-V4.1-Flash with --enable-megakernel on GB300, TP4, DSpark, across
 the switch point of the post hops: up to 8 requests (48 rows) the routed-expert pair
 and SGLang's fused posts, from 9 requests (54 rows) the two-shot hops; 12 and 16
 requests step across it and back: GSM8K runs across the switch point (gross

@@ -26,7 +26,7 @@ python -m sglang.launch_server \
   --engram-config '{"placement": "cpu"}' \
   --speculative-algorithm DSPARK \
   --speculative-dspark-block-size 5 \
-  --enable-nvidia-megakernel
+  --enable-megakernel
 ```
 
 `SGLANG_SPEC_TP_SYNC` and `--engram-config` are required by the DeepSeek-V4.1 spec; without them the server stops at startup, naming each.
@@ -129,7 +129,7 @@ python -m sglang.launch_server \
   --engram-config '{"placement": "cpu"}' \
   --speculative-algorithm DSPARK \
   --speculative-dspark-block-size 5 \
-  --enable-nvidia-megakernel
+  --enable-megakernel
 ```
 
 The default slot list serves this layout. `SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION=1` turns on SGLang's own runtime optimizations for megakernel serving (`SGLANG_OPT_SCHEDULER_SHM_SYNC_MULTIHOST`, `SGLANG_OPT_DSV41_DSPARK_PREPARE_INPUTS_ONCE`, `SGLANG_OPT_DSV41_DSPARK_MID_FOLD` and others in SGLang's `environ.py`). The TP8 numbers on this page were measured with it, before the package owned the DSpark round; TP8 inter-token latency since that move has not been measured yet. Each rank keeps its own Engram host table (`per_rank`), as at TP4.

@@ -17,7 +17,7 @@ Each op runs its slot's kernel where that kernel serves the step's width, and SG
 module everywhere else. The log records which implementation each op ran, once per new set
 for each (mode, width): `NVIDIA megakernel engagement: ...`.
 
-Every slot below runs by default, so `--enable-nvidia-megakernel` is the only setting the
+Every slot below runs by default, so `--enable-megakernel` is the only setting the
 model needs. A slot whose kernel cannot serve a setup (for example `qsa_pool_fp8` needs an
 FP8 KV pool) leaves that step to SGLang's module and logs the reason. At TP1 the executor
 runs each layer's HC read, mixer, HC write-back and MoE itself (the S1 layers, which `hc`,

@@ -34,7 +34,7 @@ SGLANG_READS = {
 SGLANG_MIRRORS = {
     # sgl-project/sglang#55936 moves it out of models/dflash.py unchanged
     "srt/speculative/dflash_candidate_topk.py:_project_candidate_logits": (
-        "e337f24566f91026"
+        "a3598d0b8280b904"
     ),
 }
 

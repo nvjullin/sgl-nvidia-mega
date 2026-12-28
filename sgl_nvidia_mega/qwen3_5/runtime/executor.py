@@ -29,8 +29,8 @@ from __future__ import annotations
 from functools import partial
 
 import torch
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
-from sgl_nvidia_mega._sglang_spec import Step
 from sgl_nvidia_mega.qwen3_5 import attention, boundary, gdn, logits, moe
 from sgl_nvidia_mega.qwen3_5.attention import route as _attention_route  # noqa: F401
 from sgl_nvidia_mega.qwen3_5.gdn import verify as _gdn_verify  # noqa: F401
@@ -40,7 +40,7 @@ from sgl_nvidia_mega.qwen3_5.runtime.state import StepState
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     # Step, and the BuiltMegakernel members SGLang reads
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "Step",
         "mode",
         "rows",

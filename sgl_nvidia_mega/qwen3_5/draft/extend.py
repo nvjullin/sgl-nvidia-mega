@@ -34,6 +34,7 @@ SGLANG_READS = {
         "tokens_per_request",
         "input_ids",
         "positions",
+        "mrope_positions",
         "hidden_states",
         "out_cache_loc",
         "select_index",
@@ -81,7 +82,7 @@ class DraftExtend:
         hidden = layer.layer(
             parts,
             x,
-            io.positions,
+            layer.draft_positions(parts, io.positions, io.mrope_positions),
             io.out_cache_loc,
             io.attn,
             io.kv,
@@ -119,7 +120,7 @@ class DraftExtend:
         hidden = layer.layer(
             parts,
             x,
-            io.positions,
+            layer.draft_positions(parts, io.positions, io.mrope_positions),
             io.out_cache_loc,
             io.attn,
             io.kv,

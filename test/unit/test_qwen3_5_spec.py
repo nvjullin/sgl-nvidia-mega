@@ -8,7 +8,8 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from sglang.srt.kernel_plugins.nvidia import binding as guards
+from provider_admission import admission
+from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.srt.model_executor.cuda_graph_config import (
     Backend,
     Phase,
@@ -18,7 +19,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
 from sglang.srt.server_args import ServerArgs
 
 from sgl_nvidia_mega import plugin
-from sgl_nvidia_mega._sglang_spec import load_spec
+from sgl_nvidia_mega.common.host import host_module
 from sgl_nvidia_mega.qwen3_5 import (
     TEXT_CONFIG,
     plan,
@@ -27,7 +28,7 @@ from sgl_nvidia_mega.qwen3_5 import (
     topology,
 )
 
-registry = load_spec()
+guards = host_module()
 
 
 @pytest.fixture(autouse=True)
@@ -41,7 +42,7 @@ def registered(monkeypatch):
 # The measured TP8 server (the speculative algorithm as resolved: NEXTN is EAGLE)
 DOCUMENTED = dict(
     model_path="dummy",
-    enable_nvidia_megakernel=True,
+    enable_megakernel=True,
     tp_size=8,
     nnodes=2,
     kv_cache_dtype="fp8_e4m3",
@@ -70,19 +71,12 @@ def _refusal(text=None, dtype="bfloat16", isa="sm_103", **args) -> str:
         text_config=SimpleNamespace(**{**TEXT_CONFIG, **(text or {})}),
     )
     with (
-        patch.object(guards, "plugin_reasons", return_value=[]),
-        patch.object(
-            guards,
-            "get_device_target"
-            if hasattr(guards, "get_device_target")
-            else "device_isa",
-            return_value=isa,
-        ),
+        admission(guards, isa) as resolve,
         patch.object(guards, "model_config_of") as model_config,
     ):
         model_config.return_value = SimpleNamespace(hf_config=hf_config, dtype=dtype)
         try:
-            guards.handle_nvidia_megakernel(ServerArgs(**{**DOCUMENTED, **args}))
+            resolve(ServerArgs(**{**DOCUMENTED, **args}))
         except ValueError as e:
             return str(e)
     return ""
@@ -605,7 +599,7 @@ def test_bal_internal_row_cap_selects_the_static_split(monkeypatch, rows, plain)
 
 
 def test_a_numeric_slot_turns_the_claim_into_its_tolerances():
-    from sgl_nvidia_mega._sglang_spec import NumericsKind
+    from sglang.kernels.plugin_kernels.megakernel.spec import NumericsKind
 
     route = spec.numerics(frozenset({"route", "hop"}))
     assert route.kind is NumericsKind.TOLERANCE
@@ -650,7 +644,8 @@ def test_a_numeric_slot_turns_the_claim_into_its_tolerances():
 
 
 def test_plugin_runtime_slot_declares_its_actual_numerics():
-    from sgl_nvidia_mega._sglang_spec import NumericsKind
+    from sglang.kernels.plugin_kernels.megakernel.spec import NumericsKind
+
     from sgl_nvidia_mega.qwen3_5 import draft
 
     sampled = spec.numerics(frozenset({"sharded_gumbel"}))
@@ -665,7 +660,8 @@ def test_plugin_runtime_slot_declares_its_actual_numerics():
 
 
 def test_the_shipped_policy_claims_bitwise_numerics():
-    from sgl_nvidia_mega._sglang_spec import NumericsKind
+    from sglang.kernels.plugin_kernels.megakernel.spec import NumericsKind
+
     from sgl_nvidia_mega.qwen3_5 import draft
 
     shipped = frozenset(runtime.SHIPPED_SLOTS)

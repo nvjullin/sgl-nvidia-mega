@@ -27,7 +27,7 @@ python -m sglang.launch_server \
   --enable-linear-replayssm-spec --mamba-ssm-dtype bfloat16 \
   --moe-runner-backend flashinfer_trtllm \
   --flashinfer-allreduce-fusion-backend cutedsl \
-  --enable-nvidia-megakernel
+  --enable-megakernel
 ```
 
 ## What a covered step runs

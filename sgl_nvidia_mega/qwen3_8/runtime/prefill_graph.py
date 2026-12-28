@@ -7,7 +7,7 @@
 # (_linear_attention_with_output_impl).
 """The graph breaks of the executor's prefill body in SGLang's breakable prefill CUDA graph.
 
-With ``MegakernelSpec.prefill_graph`` SGLang hands the layer module's forward to
+With ``NvidiaMegakernelSpec.prefill_graph`` SGLang hands the layer module's forward to
 ``Qwen3_8Executor.forward_body``, and a breakable prefill graph captures it once per
 token bucket. A captured segment may depend on the bucket's shapes only, so each op that
 reads the batch's host state (lengths, prefix lengths, request counts) is a graph break
@@ -31,11 +31,11 @@ capture's engagement record names each op ``break``; a break records what it ran
 from __future__ import annotations
 
 import torch
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 from sglang.srt.model_executor.runner_backend_utils.breakable_cuda_graph import (
     eager_on_graph,
 )
 
-from sgl_nvidia_mega._sglang_spec import Step
 from sgl_nvidia_mega.qwen3_8.runtime import gdn_prefill, ple, qsa_prefill
 from sgl_nvidia_mega.qwen3_8.runtime.state import StepState
 
@@ -43,7 +43,7 @@ BREAK = "break"
 _STEP = Step(mode="prefill", rows=0)
 
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": ("Step",),
+    "kernels/plugin_kernels/megakernel/spec.py": ("Step",),
     "srt/model_executor/runner_backend_utils/breakable_cuda_graph/__init__.py": (
         "eager_on_graph",
     ),

@@ -8,8 +8,8 @@ from typing import Any
 import msgspec
 from sglang.srt.runtime_context import get_model, get_parallel
 
-from sgl_nvidia_mega._sglang_spec import launch_options
-from sgl_nvidia_mega.kimi_k31.k3._host import BuildContext, MegakernelSpec
+from sgl_nvidia_mega.common.spec import NvidiaMegakernelSpec
+from sgl_nvidia_mega.kimi_k31.k3._host import BuildContext
 from sgl_nvidia_mega.kimi_k31.k3.spec import SPEC as K3_SPEC
 from sgl_nvidia_mega.kimi_k31.k3.spec import (
     WIDTHS,
@@ -20,12 +20,10 @@ from sgl_nvidia_mega.kimi_k31.k3.spec import (
     _model_disable_reasons as _k3_model_disable_reasons,
 )
 
-from .dsa.verify import build_from_tensors
-
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "server_args",
         "BuildContext",
-        "MegakernelSpec",
         "prepare",
     ),
     "srt/runtime_context.py": ("get_model", "get_parallel"),
@@ -39,21 +37,13 @@ SGLANG_READS = {
         "enable_linear_replayssm_spec",
     ),
     "srt/models/kimi_k3.py": ("KimiK31ForConditionalGeneration",),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
         "hybrid",
         "indexer",
         "caches",
         "page_size",
     ),
 }
-
-
-# SGLang before sgl-project/sglang#48414 has no Kimi K3.1 host bindings (the tensor
-# verify entry): the spec still imports there and refuses every configuration.
-_K31_HOST = "tensor_verify_binding_kind" in MegakernelSpec.__struct_fields__
-_NO_K31_HOST = (
-    "this SGLang has no Kimi K3.1 megakernel host bindings (sgl-project/sglang#48414)"
-)
 
 
 def _text_config(hf_config: Any) -> Any:
@@ -105,8 +95,6 @@ def _context_reasons(context_length: int, text: Any) -> list[str]:
 
 
 def _config_disable_reasons(cfg: Any, hf_config: Any) -> list[str]:
-    if not _K31_HOST:
-        return [_NO_K31_HOST]
     text = _text_config(hf_config)
     if getattr(cfg, "speculative_algorithm", None) is not None:
         from .verify_spec import config_disable_reasons
@@ -223,41 +211,41 @@ def _build(model: Any, hf_config: Any, context: BuildContext) -> _BuiltK31:
     return _BuiltK31(model, resources, widths)
 
 
-SPEC: MegakernelSpec = msgspec.structs.replace(
+def _build_from_tensors(weights, deadline_s):
+    # Resolving the spec only needs the entry signature, not the GPU toolchain.
+    from .dsa.verify import build_from_tensors
+
+    return build_from_tensors(weights, deadline_s)
+
+
+SPEC: NvidiaMegakernelSpec = msgspec.structs.replace(
     K3_SPEC,
     name="Kimi K3.1 packed-MXFP4 decode / TARGET_VERIFY Q5/Q8/Q16",
     # Decode context parallel only for TARGET_VERIFY (DCP8 at TP8, DCP16 at TP16) and PD only
     # in the decode role; verify_spec refuses the rest.
-    **launch_options(
-        msgspec.structs.replace(
-            K3_SPEC.requires,
-            server_args={
-                **{
-                    key: values
-                    for key, values in K3_SPEC.requires.server_args.items()
-                    if key
-                    not in ("prefill_attention_backend", "decode_attention_backend")
-                },
-                "dsa_prefill_backend": frozenset({"trtllm"}),
-                "dsa_decode_backend": frozenset({"trtllm"}),
-                "enable_linear_replayssm": frozenset({False}),
-                "enable_linear_replayssm_spec": frozenset({False, True}),
+    requires=msgspec.structs.replace(
+        K3_SPEC.requires,
+        server_args={
+            "speculative_algorithm": frozenset(),
+            "attn_cp_size": frozenset(),
+            "dcp_size": frozenset(),
+            "enable_prefill_cp": frozenset(),
+            "disaggregation_mode": frozenset(),
+            **{
+                key: values
+                for key, values in K3_SPEC.requires.server_args.items()
+                if key not in ("prefill_attention_backend", "decode_attention_backend")
             },
-        ),
-        "nnodes",
-        "speculative_algorithm",
-        "attn_cp_size",
-        "dcp_size",
-        "enable_prefill_cp",
-        "disaggregation_mode",
+            "dsa_prefill_backend": frozenset({"trtllm"}),
+            "dsa_decode_backend": frozenset({"trtllm"}),
+            "enable_linear_replayssm": frozenset({False}),
+            "enable_linear_replayssm_spec": frozenset({False, True}),
+        },
     ),
     build=_build,
     prepare=_prepare,
     config_disable_reasons=_config_disable_reasons,
     model_disable_reasons=_model_disable_reasons,
-    **(
-        {"tensor_verify_binding_kind": 31, "tensor_verify_build": build_from_tensors}
-        if _K31_HOST
-        else {}
-    ),
+    tensor_verify_binding_kind=31,
+    tensor_verify_build=_build_from_tensors,
 )

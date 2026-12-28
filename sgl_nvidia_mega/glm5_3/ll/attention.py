@@ -55,7 +55,7 @@ SGLANG_READS = {
     "kernels/jit/utils/__init__.py": ("is_arch_support_pdl",),
     "srt/model_executor/runner/__init__.py": ("get_is_capture_mode",),
     # the running forward's view (Step.view): its KV pool and DSA backend
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
         "kv_pool",
         "dsa",
         "pool",

@@ -13,7 +13,7 @@ requires-python = ">=3.10"
 # SGLang's CUDA image
 dependencies = []
 
-# SGLang loads the package as a general plugin; --enable-nvidia-megakernel turns the
+# SGLang loads the package as a general plugin; --enable-megakernel turns the
 # megakernel on
 [project.entry-points."sglang.srt.plugins"]
 nvidia_megakernel = "sgl_nvidia_mega.plugin:register"

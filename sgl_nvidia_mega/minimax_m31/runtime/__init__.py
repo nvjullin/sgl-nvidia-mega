@@ -25,7 +25,7 @@ from typing import Any
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": ("widths",),
+    "kernels/plugin_kernels/megakernel/spec.py": ("widths",),
     "srt/models/minimax_m3.py": (
         "MiniMaxM3DecoderLayer",
         "MiniMaxM3Model",
@@ -44,6 +44,12 @@ SGLANG_READS = {
 #   MoE (runtime/mega.py, sm103/), every MoE layer two persistent launches, with a
 #   copy of the routed experts in the kernels' layout (about 1 GiB a layer, built only
 #   with this slot). Not bitwise: spec.NUMERICS states its tolerances
+# - mega16: two requests' verify step (16 rows) on MegaAttention's sixteen-row build and
+#   the expert-grouped MoE at sixteen rows (runtime/mega.py), sharing slot mega's
+#   weights; every row's result is exactly that of the request's own eight-row kernels.
+#   Not bitwise against SGLang (spec.NUMERICS). Only a kernel directory with the
+#   sixteen-row builds (sm107/) serves it, on a GPU with the SMs its grids take, and only
+#   where the widths have two requests' rows; elsewhere width 16 keeps moe_nofill
 # - moe_nofill: at 2-16 requests (16-128 rows; at 8 rows too where mega is off) the
 #   routed experts' per-token NVFP4 input quantized into buffers built once, without
 #   the chain's fill launch (its global scale's torch.full) and allocations per MoE
@@ -54,7 +60,7 @@ SGLANG_READS = {
 #   on the alternate stream, swapping SGLang's two streams (moe/moe_swap.py). The same
 #   kernels on the same inputs: bitwise
 # - markov: a slot of the DSpark draft (DRAFT_SLOTS below)
-SHIPPED_SLOTS: tuple[str, ...] = ("mega", "moe_nofill", "moe_swap", "markov")
+SHIPPED_SLOTS: tuple[str, ...] = ("mega", "mega16", "moe_nofill", "moe_swap", "markov")
 # The DSpark draft's slots: the draft spec builds them (draft.SPEC, draft_step), not
 # the target's plan, and they replace SGLang's folded proposal, the tail of the draft's
 # CUDA graph, at 1-16 requests. Not bitwise (DRAFT_TOLERANCES, in draft.NUMERICS):
@@ -73,6 +79,8 @@ DRAFT_SLOTS: tuple[str, ...] = ("markov",)
 NEEDS: dict[str, tuple[str, ...]] = {
     # it swaps the streams of moe_nofill's MoE
     "moe_swap": ("moe_nofill",),
+    # slot mega's step builds both widths and shares their weights
+    "mega16": ("mega",),
 }
 # The slots whose kernels agree with SGLang's bit for bit; slot mega makes the spec's
 # numerics TOLERANCE (spec.NUMERICS)
@@ -201,20 +209,41 @@ def build(model: Any, hf_config: Any, ctx: Any):
             f"1-{MAX_REQUESTS} requests ({ROWS} rows a request)"
         )
     mega = None
+    sixteen, sixteen_off = False, None
     if "mega" in SLOTS:
         if ROWS not in widths:
             raise RuntimeError(
                 f"NVIDIA megakernel: slot mega serves one request's {ROWS} verify "
                 f"rows, which the widths {list(widths)} miss"
             )
-        from sgl_nvidia_mega.minimax_m31.runtime.mega import MegaStep
+        from sgl_nvidia_mega.minimax_m31.runtime.mega import (
+            MegaStep,
+            sixteen_row_reason,
+        )
 
-        mega = MegaStep(model, hf_config, ctx)
+        # slot mega16 serves two requests' rows where the GPU's kernels and the widths
+        # allow; elsewhere (SM103, or no 16-row width) it is off, not failed
+        if "mega16" in SLOTS:
+            sixteen_off = (
+                f"the widths miss {2 * ROWS} rows"
+                if 2 * ROWS not in widths
+                else sixteen_row_reason()
+            )
+        sixteen = "mega16" in SLOTS and sixteen_off is None
+        if sixteen:
+            mega = MegaStep(model, hf_config, ctx, sixteen=True)
+        else:
+            mega = MegaStep(model, hf_config, ctx)
     # each slot's build result (None with its slot off) and the widths it serves
     bound: dict[str, Any] = {"moe": moe.build(model, widths, SLOTS)}
     bound["moe_swap"] = moe.build_swap(model, widths, SLOTS, bound["moe"])
     facts = Facts(
         mega=frozenset({ROWS}) if mega is not None else frozenset(),
+        mega16=(
+            frozenset({2 * ROWS})
+            if mega is not None and sixteen and mega.serves(2 * ROWS)
+            else frozenset()
+        ),
         moe_nofill=frozenset(w for w in widths if moe.serves(bound["moe"], w)),
         moe_swap=frozenset(w for w in widths if moe.serves(bound["moe_swap"], w)),
     )
@@ -222,10 +251,13 @@ def build(model: Any, hf_config: Any, ctx: Any):
     agree_tp(facts, what="slot plans (widths per slot)")
     plan = slot_plan.plan(widths, facts)
     # a requested slot whose build serves no width refuses the server (one whose
-    # widths slot mega takes over is built, not failed); the draft's slots build with
-    # the draft spec (draft.SPEC), which refuses on its own
+    # widths slot mega takes over is built, not failed; slot mega16 is off where the GPU
+    # or the widths cannot take it, which the summary names); the draft's slots build
+    # with the draft spec (draft.SPEC), which refuses on its own
     draft = sorted(draft_slots(SLOTS))
-    missing = sorted(name for name in target_slots(SLOTS) if not getattr(facts, name))
+    missing = sorted(
+        name for name in target_slots(SLOTS) - {"mega16"} if not getattr(facts, name)
+    )
     if missing:
         why = {
             "mega": "built" if mega is not None else "not requested",
@@ -244,6 +276,8 @@ def build(model: Any, hf_config: Any, ctx: Any):
     )
     if mega is not None:
         summary += f"; mega: {mega.summary()}"
+        if sixteen_off:
+            summary += f"; mega16 off: {sixteen_off}"
     engagement = None
     if draft:
         from sgl_nvidia_mega.minimax_m31.draft import (

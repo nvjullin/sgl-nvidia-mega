@@ -11,12 +11,14 @@ constexpr size_t kShared16Amax = kShared16Counter + 128;
 constexpr size_t kShared16Flags = kShared16Amax + kShared * T * 16;
 static_assert(kShared16Flags + kShared * 16 <= kArenaBytes);
 static_assert(kActivationEnd <= kShared16Counter);
-__device__ inline void quantize_shared48(Context const &c, Args const &a, int role, int row) {
-  int id = role - kRouted, t = c.tid / 32, lane = c.tid & 31;
+// The bridge holds the gate/up exchange [T][64] and the activations [T][48].
+static_assert(kBridgeOffset + T * (64 + 48) * 4 <= kRingOffset);
+__device__ inline void quantize_shared48(Context const &c, Args const &a, int role, int row, int t) {
+  int id = role - kRouted, lane = c.tid & 31;
   bool odd = (id & 1) != 0;
-  float const *activated = c.bridge + 512;
+  float const *activated = c.bridge + T * 64;
   int cross = (odd ? 0 : 32) + lane;
-  float value = lane < 16 ? activated[t * 64 + cross] : 0.f;
+  float value = lane < 16 ? activated[t * 48 + cross] : 0.f;
   int magnitude = __float_as_int(fabsf(value));
   int ordered = magnitude > 0x7f800000 ? -1 : magnitude;
   int local_max = __reduce_max_sync(0xffffffffu, ordered);
@@ -33,7 +35,7 @@ __device__ inline void quantize_shared48(Context const &c, Args const &a, int ro
                  : "memory");
   }
   int local = (odd ? 16 : 0) + lane;
-  float full = activated[t * 64 + local];
+  float full = activated[t * 48 + local];
   shared_tc::quantize(full, a.shared_mid + size_t(t) * I, a.shared_mid_sf + size_t(t) * (I / 32),
                       row + local);
   int peer = 0;
@@ -102,46 +104,49 @@ __device__ inline void op_shared_upgate(Context &c, Args const &a, int role) {
   c.consumer.item = kSharedGuResumeItems;
   consumer_sync();
   asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
-  int const warp = c.tid >> 5, q = warp & 3, t0 = 4 * (warp >> 2);
+  // Warp w reads TMEM lane quarter w%4 (gate rows for quarters 0-1, up rows
+  // for 2-3) and the T/2 tokens of half w/4. Gate warps keep the first half
+  // of those tokens and send the rest; up warps the reverse.
+  constexpr int NT = T / 2, HALF = NT / 2;
+  int const warp = c.tid >> 5, q = warp & 3, t0 = NT * (warp >> 2);
   int const ch = 32 * (q & 1) + (c.tid & 31);
   bool const up = q >= 2;
   uint32_t const address = c.tmem + (uint32_t(q) << 21) + t0;
   // Sum the four K32-phase accumulator chains in FP32, in a fixed order.
-  float p0[4], p1[4], p2[4], p3[4];
+  float p[4][NT];
 #pragma unroll
   for (int acc = 0; acc < 4; ++acc)
-    asm volatile("tcgen05.ld.sync.aligned.32x32b.x4.b32 {%0,%1,%2,%3}, [%4];"
-                 : "=f"(p0[acc]), "=f"(p1[acc]), "=f"(p2[acc]), "=f"(p3[acc])
-                 : "r"(address + upgate_acc_column(acc))
-                 : "memory");
+    shared_tc::load_columns<NT>(address + upgate_acc_column(acc), p[acc]);
   asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
-  float const v0 = (p0[0] + p0[1]) + (p0[2] + p0[3]);
-  float const v1 = (p1[0] + p1[1]) + (p1[2] + p1[3]);
-  float const v2 = (p2[0] + p2[1]) + (p2[2] + p2[3]);
-  float const v3 = (p3[0] + p3[1]) + (p3[2] + p3[3]);
-  float const own0 = up ? v2 : v0, own1 = up ? v3 : v1;
-  int const exchange_t = t0 + (up ? 0 : 2);
-  c.bridge[exchange_t * 64 + ch] = up ? v0 : v2;
-  c.bridge[(exchange_t + 1) * 64 + ch] = up ? v1 : v3;
-  consumer_sync();
-  float activated[2];
+  float v[NT];
 #pragma unroll
-  for (int pass = 0; pass < 2; ++pass) {
-    int const t = t0 + (up ? 2 : 0) + pass;
-    float const own = pass ? own1 : own0, other = c.bridge[t * 64 + ch];
+  for (int i = 0; i < NT; ++i)
+    v[i] = (p[0][i] + p[1][i]) + (p[2][i] + p[3][i]);
+#pragma unroll
+  for (int i = 0; i < HALF; ++i)
+    c.bridge[(t0 + (up ? i : HALF + i)) * 64 + ch] = up ? v[i] : v[HALF + i];
+  consumer_sync();
+  float activated[HALF];
+#pragma unroll
+  for (int pass = 0; pass < HALF; ++pass) {
+    int const t = t0 + (up ? HALF : 0) + pass;
+    float const own = up ? v[HALF + pass] : v[pass], other = c.bridge[t * 64 + ch];
     float const h = up ? shared_tc::activation(other, own) : shared_tc::activation(own, other);
     activated[pass] = h;
   }
 #pragma unroll
-  for (int pass = 0; pass < 2; ++pass) {
-    int const t = t0 + (up ? 2 : 0) + pass;
+  for (int pass = 0; pass < HALF; ++pass) {
+    int const t = t0 + (up ? HALF : 0) + pass;
     // Keep gate/up exchange separate from activation output so outstanding
     // exchange reads never race this store.
     if (ch < 48)
-      c.bridge[512 + t * 64 + ch] = activated[pass];
+      c.bridge[T * 64 + t * 48 + ch] = activated[pass];
   }
   consumer_sync();
-  quantize_shared48(c, a, role, row);
+  // Warp w quantizes tokens w, w + 8, ...
+#pragma unroll
+  for (int j = 0; j < T / 8; ++j)
+    quantize_shared48(c, a, role, row, warp + 8 * j);
   asm volatile("fence.proxy.async.global;" ::: "memory");
   publish_local(c, a, kGuReady, role);
 }

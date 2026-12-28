@@ -56,7 +56,7 @@ SGLANG_READS = {
     "kernels/jit/utils/__init__.py": ("is_arch_support_pdl", "make_cpp_args"),
     "srt/distributed/parallel_state.py": ("get_tp_group", "cpu_group", "world_size"),
     # the running forward's view (Step.view): its metadata, KV pool and DSA backend
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
         "metadata",
         "kv_pool",
         "dsa",

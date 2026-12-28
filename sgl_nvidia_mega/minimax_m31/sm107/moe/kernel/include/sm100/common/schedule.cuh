@@ -13,8 +13,17 @@
 #ifndef MEGA_MOE_WAIT_TIMEOUT_NS
 #define MEGA_MOE_WAIT_TIMEOUT_NS 0
 #endif
+// MEGA_MOE_GROUPED=1 builds the expert-grouped routed path: routed CTA c serves
+// (group c/4, slab c%4), where group g is the g-th smallest distinct expert among
+// all T x K routes, and its MMA columns are the tokens that picked that expert.
+// Every per-column product and every reduction order equals the token-parallel
+// build's, so the two builds' outputs are bitwise identical.
+#ifndef MEGA_MOE_GROUPED
+#define MEGA_MOE_GROUPED 0
+#endif
 
 namespace mega_moe::token_parallel {
+constexpr bool kGrouped = MEGA_MOE_GROUPED != 0;
 struct RemoteWait {
   uint32_t polls = 0;
   unsigned long long started = 0;
@@ -34,11 +43,14 @@ struct RemoteWait {
 
 constexpr int kSlots = 4, kSlotBytes = 32768, kRingOffset = 8192;
 constexpr int kBridgeOffset = 1024;
-static_assert(T == 8 && K == 4 && I == 768 && H == 6144 && WORLD == 4);
+static_assert((T == 8 || T == 16) && K == 4 && I == 768 && H == 6144 && WORLD == 4);
+static_assert(T == 8 || kGrouped, "sixteen rows need the expert-grouped routed path");
 static_assert(I == 16 * 48 && H == 16 * 384, "sixteen shared CTAs cover FC1 and FC2");
 // Twelve K512 router jobs per 16-expert tile use otherwise route-blocked CTAs
 // while retaining full FP32 products and fixed-order FP32 partials.
-constexpr int kRouterSplits = 12, kRouterJobs = 8 * kRouterSplits;
+// Jobs run on routed CTAs kRouterFirst.. (the input-pack CTAs are 0..T-1).
+constexpr int kRouterSplits = 12, kRouterJobs = 8 * kRouterSplits, kRouterFirst = T;
+static_assert(kRouterFirst + kRouterJobs <= kRouted);
 
 __device__ inline uint8_t *arena(Args const &a, int rank) {
   return reinterpret_cast<uint8_t *>(a.ready[rank]);
@@ -101,6 +113,9 @@ constexpr int kRouterBar = 784, kRouteBar = 976, kRouteIds = 984, kRouteWeights 
 // down publications during routed FC2.
 constexpr int kSharedSeenBar = 1016;
 constexpr int kRouteScratch = 2560;
+// Grouped build: a one-shot barrier, the plan and group tables are ready
+// (op_grouped.cuh).
+constexpr int kGroupBar = 832;
 __device__ __forceinline__ uint8_t *dynamic_smem() {
   extern __shared__ __align__(1024) uint8_t dynamic_smem_base[];
   return dynamic_smem_base;
@@ -114,6 +129,19 @@ __device__ __forceinline__ int route_expert(int s) {
 __device__ __forceinline__ float route_weight(int s) {
   return reinterpret_cast<float const *>(dynamic_smem() + kRouteWeights)[s];
 }
+__device__ __forceinline__ void wait_group() {
+  wait_bar(smem_address(dynamic_smem() + kGroupBar), 0);
+}
+// Route selection and combine ownership. Token-parallel: every CTA selects its
+// token's routes and the (token, slab) CTAs of pick 0 own the combine. Grouped:
+// CTA c selects token c % T; the selectors c < T publish route records and the
+// owner of segment (token t, part q) is CTA q*T + t, all in pass-0-only CTAs.
+__device__ __forceinline__ int select_token(int role) { return kGrouped ? role % T : token(role); }
+__device__ __forceinline__ bool combine_owner(int role) {
+  return kGrouped ? role < T * 4 : selected(role) == 0;
+}
+__device__ __forceinline__ int owner_part(int role) { return kGrouped ? role / T : slab(role); }
+
 __device__ inline void producer_sync() { asm volatile("bar.sync 2,128;" ::: "memory"); }
 
 struct Ring {
@@ -195,7 +223,7 @@ struct Context {
 // rows combine thread j consumes. The epoch tag is the readiness signal, so a
 // combine owner reads data and readiness in one round trip.
 constexpr size_t kRoutedRecords = size_t(6) << 20;
-static_assert(kRoutedRecords + size_t(R) * 4 * 2 * kConsumers * 16 <= (size_t(7) << 20));
+static_assert(kRoutedRecords + size_t(R) * 4 * 2 * kConsumers * 16 <= (size_t(8) << 20));
 __device__ __forceinline__ uint4 *routed_record(Args const &a, int route, int part, int half,
                                                 int j) {
   return reinterpret_cast<uint4 *>(arena(a, a.rank) + kRoutedRecords) +
@@ -239,7 +267,30 @@ __device__ __forceinline__ void record_store_words(uint4 *p, uint32_t w0, uint32
       "l"(lo), "l"(hi)
       : "memory");
 }
+// Grouped build: the selector CTA of each token (role % 16 == 0) publishes its
+// four routes as epoch-tagged records {expert, FP32 weight bits, 0, epoch}
+// indexed by route; every routed CTA builds its group table from all of them.
+constexpr size_t kRouteRecords = (size_t(9) << 20) + (size_t(1) << 19);
+static_assert(kRouteRecords + size_t(R) * 16 <= (size_t(10) << 20));
+// Grouped build: routed FC2 outputs as per-tile records {row 2i, row 2i+1, 0,
+// epoch} indexed [route][FC2 tile 0..47 of the expert's H rows][pair 0..63].
+constexpr size_t kPairRecords = size_t(6) << 20;
+static_assert(!kGrouped || kPairRecords + size_t(R) * 48 * 64 * 16 <= (size_t(9) << 20));
+__device__ __forceinline__ uint4 *pair_record(Args const &a, int route, int tile, int pair) {
+  return reinterpret_cast<uint4 *>(arena(a, a.rank) + kPairRecords) +
+         (size_t(route) * 48 + tile) * 64 + pair;
+}
+__device__ __forceinline__ uint4 *route_record(Args const &a, int r) {
+  return reinterpret_cast<uint4 *>(arena(a, a.rank) + kRouteRecords) + r;
+}
 // FC2 epilogue thread tid<128 holds slab rows tid+128*tile, tile 0..11.
+__device__ __forceinline__ void store_route_records(Args const &a, int r, int q, int tid,
+                                                    float const (&v)[12], uint32_t epoch) {
+  routed_record_store(routed_record(a, r, q, 0, tid), v[0], v[2], v[4], epoch);
+  routed_record_store(routed_record(a, r, q, 1, tid), v[6], v[8], v[10], epoch);
+  routed_record_store(routed_record(a, r, q, 0, tid + 128), v[1], v[3], v[5], epoch);
+  routed_record_store(routed_record(a, r, q, 1, tid + 128), v[7], v[9], v[11], epoch);
+}
 __device__ __forceinline__ void store_routed_records(Args const &a, int role, int tid,
                                                      float const (&v)[12], uint32_t epoch) {
   int const r = route(role), q = slab(role);
@@ -253,7 +304,7 @@ __device__ __forceinline__ void store_routed_records(Args const &a, int role, in
 __device__ inline void acquire_shared_down(Context const &c, Args const &a, int role) {
   int const lane = c.tid & 31;
   if (lane < 4)
-    wait_local(a, kDownReady, kRouted + slab(role) * 4 + lane, c.local_epoch);
+    wait_local(a, kDownReady, kRouted + owner_part(role) * 4 + lane, c.local_epoch);
   __syncwarp();
   if (lane == 0)
     arrive_bar(smem_address(c.smem + kSharedSeenBar));

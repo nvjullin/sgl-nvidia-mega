@@ -8,6 +8,7 @@ request, moe_nofill and moe_swap at 2-16, the ranks' agreement on the plan and t
 refusal of a requested slot that serves no width."""
 
 import contextlib
+import inspect
 import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -17,9 +18,9 @@ import torch
 
 pytest.importorskip("sglang.srt.layers.quantization.minimax_m3_nvfp4")
 
+from sglang.kernels.plugin_kernels.megakernel.spec import Step  # noqa: E402
 from sglang.test.test_utils import CustomTestCase  # noqa: E402
 
-from sgl_nvidia_mega._sglang_spec import Step  # noqa: E402
 from sgl_nvidia_mega.minimax_m31 import moe as m31_moe  # noqa: E402
 from sgl_nvidia_mega.minimax_m31 import plan as m31_plan  # noqa: E402
 from sgl_nvidia_mega.minimax_m31 import runtime as m31_runtime  # noqa: E402
@@ -114,6 +115,33 @@ class TestSlotPlan(CustomTestCase):
         stock = m31_plan.plan(VERIFY_WIDTHS, m31_plan.Facts())
         self.assertEqual(m31_plan.describe(stock), "8-128: stock")
 
+    def test_mega16_takes_two_requests_steps(self):
+        every = frozenset(VERIFY_WIDTHS)
+        facts = m31_plan.Facts(
+            mega=frozenset({8}),
+            mega16=frozenset({16}),
+            moe_nofill=every,
+            moe_swap=every,
+        )
+        plan = m31_plan.plan(VERIFY_WIDTHS, facts)
+        self.assertEqual(plan[8], MEGA)
+        # the sixteen-row step: every MoE layer on mega16's kernels, SGLang's LM head
+        self.assertEqual(plan[16], m31_plan.Slots(mega16=True))
+        self.assertTrue(all(plan[w] == NOFILL_SWAP for w in VERIFY_WIDTHS[2:]))
+        self.assertEqual(
+            m31_plan.describe(plan), "8: mega; 16: mega16; 24-128: moe_nofill, moe_swap"
+        )
+        # only two requests' rows, whatever its build says
+        wide = m31_plan.Facts(mega16=every)
+        self.assertEqual(
+            [w for w in VERIFY_WIDTHS if m31_plan.slots(w, wide).mega16], [16]
+        )
+        # mega16 needs mega
+        self.assertIn(
+            "mega16", " ".join(m31_runtime.slot_reasons(frozenset({"mega16"})))
+        )
+        self.assertEqual(m31_runtime.slot_reasons(frozenset({"mega", "mega16"})), [])
+
     def test_bounds(self):
         # mega serves only 8 rows, whatever its build says
         facts = m31_plan.Facts(mega=frozenset(VERIFY_WIDTHS))
@@ -144,7 +172,7 @@ class TestSlotList(CustomTestCase):
 
     def test_the_list_and_its_two_specs(self):
         env = m31_runtime.SLOTS_ENV
-        shipped = frozenset({"mega", "moe_nofill", "moe_swap", "markov"})
+        shipped = frozenset({"mega", "mega16", "moe_nofill", "moe_swap", "markov"})
         self.assertEqual(m31_runtime.requested_slots({}), shipped)
         self.assertEqual(m31_runtime.requested_slots({env: ""}), frozenset())
         self.assertEqual(m31_runtime.requested_slots({env: " , "}), frozenset())
@@ -160,7 +188,7 @@ class TestSlotList(CustomTestCase):
         self.assertEqual(m31_runtime.slot_reasons(frozenset()), [])
 
     def test_the_targets_numerics(self):
-        from sgl_nvidia_mega._sglang_spec import NumericsKind
+        from sglang.kernels.plugin_kernels.megakernel.spec import NumericsKind
 
         shipped = m31_spec._numerics(frozenset(m31_runtime.SHIPPED_SLOTS))
         self.assertEqual(shipped.kind, NumericsKind.TOLERANCE)
@@ -491,7 +519,8 @@ class TestParity(CustomTestCase):
 def _builds(slots, *, moe=None, swap=None, agree=None, mega=None):
     """``runtime.build`` with ``slots`` requested, moe_nofill's build returning ``moe``
     and moe_swap's ``swap``, slot mega's step ``mega`` and the ranks' agreement
-    ``agree`` (one rank: nothing to disagree with)."""
+    ``agree`` (one rank: nothing to disagree with), on a GPU without the sixteen-row
+    builds whatever GPU runs the test (the mega16 tests patch the gate themselves)."""
     from sgl_nvidia_mega.minimax_m31.runtime import mega as m31_mega
 
     with (
@@ -500,6 +529,9 @@ def _builds(slots, *, moe=None, swap=None, agree=None, mega=None):
         patch.object(moe_swap, "build", return_value=swap),
         patch.object(m31_agree, "agree_tp", agree or (lambda value, what: None)),
         patch.object(m31_mega, "MegaStep", mega or Mock()),
+        patch.object(
+            m31_mega, "sixteen_row_reason", return_value="no 16-row build (test)"
+        ),
     ):
         yield
 
@@ -566,6 +598,62 @@ class TestBuild(CustomTestCase):
         self.assertEqual(built.widths, (16, 24))
         with _builds(set()), self.assertRaisesRegex(RuntimeError, "no width"):
             m31_runtime.build("model", "hf", SimpleNamespace(widths=(6, 12)))
+
+    def test_mega16_takes_two_requests_where_the_gpu_has_its_builds(self):
+        """Shipped: on a kernel directory with the sixteen-row builds (SM107) slot mega's
+        step builds both widths and mega16 takes two requests' steps."""
+        from sgl_nvidia_mega.minimax_m31.runtime import mega as m31_mega
+
+        mega = Mock()
+        mega.return_value.serves.side_effect = lambda rows: rows in (8, 16)
+        mega.return_value.summary.return_value = "MegaAttention"
+        with (
+            _builds(
+                m31_runtime.SHIPPED_SLOTS,
+                moe=mn.Bound(widths=VERIFY_WIDTHS),
+                swap=moe_swap.Bound(widths=VERIFY_WIDTHS),
+                mega=mega,
+            ),
+            patch.object(m31_mega, "sixteen_row_reason", return_value=None),
+        ):
+            built = m31_runtime.build("model", "hf", VERIFY)
+        mega.assert_called_once_with("model", "hf", VERIFY, sixteen=True)
+        self.assertEqual(built.slot_plan[16], m31_plan.Slots(mega16=True))
+        self.assertIn(
+            "slots by width 8: mega; 16: mega16; 24-128: moe_nofill, moe_swap",
+            built.summary(),
+        )
+        self.assertNotIn("mega16 off", built.summary())
+
+    def test_mega16_is_off_not_failed_where_it_cannot_serve(self):
+        """SM103 has no sixteen-row builds, a GPU may lack the SMs, a server may have no
+        two-request width: width 16 keeps the MoE slots and the summary says why."""
+        from sgl_nvidia_mega.minimax_m31.runtime import mega as m31_mega
+
+        for ctx, reason, why in (
+            (VERIFY, "kernel directory sm103 has no 16-row build", None),
+            (VERIFY, "the 16-row grids take 120 SMs, the GPU has 110", None),
+            (SimpleNamespace(widths=(8,)), None, "the widths miss 16 rows"),
+        ):
+            with self.subTest(why=reason or why):
+                mega = Mock()
+                mega.return_value.summary.return_value = "MegaAttention"
+                widths = tuple(ctx.widths)
+                with (
+                    _builds(
+                        m31_runtime.SHIPPED_SLOTS,
+                        moe=mn.Bound(widths=widths),
+                        swap=moe_swap.Bound(widths=widths),
+                        mega=mega,
+                    ),
+                    patch.object(m31_mega, "sixteen_row_reason", return_value=reason),
+                ):
+                    built = m31_runtime.build("model", "hf", ctx)
+                mega.assert_called_once_with("model", "hf", ctx)
+                self.assertTrue(not any(p.mega16 for p in built.slot_plan.values()))
+                self.assertIn(f"mega16 off: {reason or why}", built.summary())
+                if 16 in widths:
+                    self.assertEqual(built.slot_plan[16], NOFILL_SWAP)
 
     def test_one_request_server_with_the_default_slots(self):
         """--cuda-graph-max-bs-decode 1: mega takes the only width; moe_nofill built
@@ -664,6 +752,146 @@ class TestModelChecks(CustomTestCase):
                 m31_runtime.model_disable_reasons(model(), None, frozenset({"mega"})),
                 ["mega why"],
             )
+
+
+def _kernel_directories():
+    """Each kernel directory's MegaAttention and MoE modules: sm103/'s (GB300), sm107/'s
+    (Rubin)."""
+    from sgl_nvidia_mega.minimax_m31.sm103.attention import mega_attention as ma103
+    from sgl_nvidia_mega.minimax_m31.sm103.moe import token_parallel as tp103
+    from sgl_nvidia_mega.minimax_m31.sm107.attention import mega_attention as ma107
+    from sgl_nvidia_mega.minimax_m31.sm107.moe import token_parallel as tp107
+
+    return ((ma103, tp103), (ma107, tp107))
+
+
+class TestKernelDirectoryCalls(CustomTestCase):
+    """Slot mega's build calls bind against each kernel directory's signatures, at every
+    width the directory declares it builds: one request's rows in sm103/ (GB300, no
+    sixteen-row builds), one and two requests' rows in sm107/."""
+
+    @staticmethod
+    def _directories():
+        # the widths MegaAttention declares (TestSixteenRowGate checks the MoE's match)
+        return [(ma, tp, tuple(ma.BUILD_ROWS)) for ma, tp in _kernel_directories()]
+
+    @staticmethod
+    def _bound(function):
+        """``function``'s stand-in: binds the call to its signature (a TypeError where
+        the directory lacks an argument) and builds nothing."""
+        signature = inspect.signature(function)
+
+        def call(*args, **kwargs):
+            signature.bind(*args, **kwargs)
+            return Mock()
+
+        return call
+
+    def test_one_requests_rows_take_no_build_arguments(self):
+        from sgl_nvidia_mega.minimax_m31 import ROWS as rows
+        from sgl_nvidia_mega.minimax_m31.runtime import mega as m31_mega
+
+        self.assertEqual(m31_mega.attention_args(rows), {})
+        self.assertEqual(m31_mega.moe_args(rows), {})
+
+    def test_the_widths_bind_against_their_directory(self):
+        from sgl_nvidia_mega.minimax_m31.runtime import mega as m31_mega
+
+        for ma, tp, widths in self._directories():
+            attention = SimpleNamespace(
+                **{
+                    name: self._bound(getattr(ma, name))
+                    for name in ("create_workspace", "new_arena", "AttentionScratch")
+                }
+            )
+            moe = SimpleNamespace(H=tp.H, create_arena=self._bound(tp.create_arena))
+            for rows in widths:
+                with (
+                    self.subTest(directory=ma.__name__, rows=rows),
+                    patch.object(m31_mega, "mega_attention", attention),
+                    patch.object(m31_mega, "tp_moe", moe),
+                ):
+                    m31_mega._Width(rows, torch.device("cpu"), "group", 0, layers=2)
+                    # the MoE's build arguments are named parameters (not tensors)
+                    parameters = inspect.signature(tp.TokenParallelMoe).parameters
+                    for name in m31_mega.moe_args(rows):
+                        self.assertIn(name, parameters)
+                    inspect.signature(tp.TokenParallelMoe).bind(
+                        "arena", wait_timeout_ns=0, **m31_mega.moe_args(rows)
+                    )
+
+
+class TestSixteenRowGate(CustomTestCase):
+    """runtime.mega.sixteen_row_reason: slot mega16 needs a kernel directory with the
+    sixteen-row builds (sm107/) and the SMs their persistent grids take."""
+
+    def _reason(self, attention, moe, sms):
+        from sgl_nvidia_mega.minimax_m31.runtime import mega as m31_mega
+
+        props = SimpleNamespace(multi_processor_count=sms)
+        with (
+            patch.object(m31_mega, "mega_attention", attention),
+            patch.object(m31_mega, "tp_moe", moe),
+            patch.object(torch.cuda, "get_device_properties", return_value=props),
+        ):
+            return m31_mega.sixteen_row_reason("cuda:0")
+
+    def test_the_gate(self):
+        # made-up grids: the gate needs the larger of the two
+        def modules(attention_grid, moe_grid):
+            attention = SimpleNamespace(
+                BUILD_ROWS=(8, 16), SIXTEEN_ROW_BASE_GRID=attention_grid
+            )
+            moe = SimpleNamespace(
+                ROWS=(8, 16), Layout=lambda rows: SimpleNamespace(grid=moe_grid)
+            )
+            return attention, moe
+
+        # modules without a sixteen-row build: no CUDA query at all
+        self.assertRegex(
+            self._reason(
+                SimpleNamespace(BUILD_ROWS=(8,)), SimpleNamespace(ROWS=(8,)), None
+            ),
+            r"kernel directory \w+ has no 16-row build",
+        )
+        self.assertIsNone(self._reason(*modules(100, 120), 150))
+        self.assertIsNone(self._reason(*modules(100, 120), 120))
+        self.assertEqual(
+            self._reason(*modules(100, 120), 110),
+            "the 16-row grids take 120 SMs, the GPU has 110",
+        )
+        self.assertEqual(
+            self._reason(*modules(130, 120), 125),
+            "the 16-row grids take 130 SMs, the GPU has 125",
+        )
+
+    def test_the_kernel_directories_declare_their_builds(self):
+        """The gate on the real modules: a declaration renamed or dropped fails here (and
+        stops the server at startup), rather than reading as no sixteen-row build."""
+        from sgl_nvidia_mega.minimax_m31 import ROWS as rows
+
+        (ma103, tp103), (ma107, tp107) = _kernel_directories()
+        self.assertEqual(tuple(ma103.BUILD_ROWS), (rows,))
+        self.assertEqual(tuple(tp103.ROWS), (rows,))
+        self.assertEqual(tuple(ma107.BUILD_ROWS), (rows, 2 * rows))
+        self.assertEqual(tuple(tp107.ROWS), (rows, 2 * rows))
+        self.assertRegex(
+            self._reason(ma103, tp103, None),
+            r"kernel directory \w+ has no 16-row build",
+        )
+        need = max(ma107.SIXTEEN_ROW_BASE_GRID, tp107.Layout(2 * rows).grid)
+        self.assertIsNone(self._reason(ma107, tp107, need))
+        self.assertEqual(
+            self._reason(ma107, tp107, need - 1),
+            f"the 16-row grids take {need} SMs, the GPU has {need - 1}",
+        )
+
+    def test_the_sixteen_row_attention_takes_every_sm(self):
+        from sgl_nvidia_mega.minimax_m31.sm107.attention import mega_attention as ma
+
+        self.assertEqual(ma.sixteen_row_extra_ctas(ma.SIXTEEN_ROW_BASE_GRID + 20), 20)
+        self.assertEqual(ma.sixteen_row_extra_ctas(ma.SIXTEEN_ROW_BASE_GRID), 0)
+        self.assertEqual(ma.sixteen_row_extra_ctas(100), 0)
 
 
 if __name__ == "__main__":

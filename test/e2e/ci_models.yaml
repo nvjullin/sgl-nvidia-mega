@@ -48,3 +48,10 @@ qwen3_8:
   gpus: 1
   tests:
     - test_qwen3_8_server.py
+
+ernie55:
+  gpu: GB300
+  gpus: 4
+  tests:
+    - test_ernie55_acc.py
+    - test_ernie55_perf.py

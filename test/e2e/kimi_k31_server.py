@@ -6,11 +6,11 @@ DFlash with the Domino corrector drafter, one request at a time.
 The setup needs four hosts, which SGLang's GPU CI runner (one four-GPU host) cannot hold,
 so the servers are launched by hand and the tests score a server that is already up
 (``URL``). Each arm is launched on its own, one after the other, with the same arguments;
-the candidate adds ``--enable-nvidia-megakernel``. On host ``r`` of 0-3, with ``ENV`` set:
+the candidate adds ``--enable-megakernel``. On host ``r`` of 0-3, with ``ENV`` set:
 
     python -m sglang.launch_server --model-path $MODEL --speculative-draft-model-path $DRAFT \\
         $(python -c "import kimi_k31_server as s; print(' '.join(s.ARGS))") \\
-        --nnodes 4 --node-rank r --dist-init-addr <host 0>:20000 [--enable-nvidia-megakernel]
+        --nnodes 4 --node-rank r --dist-init-addr <host 0>:20000 [--enable-megakernel]
 
 Every argument below is part of the compared configuration: change it in both arms or in
 neither."""

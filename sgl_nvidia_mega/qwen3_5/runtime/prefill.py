@@ -9,15 +9,15 @@ from __future__ import annotations
 import logging
 
 import torch
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
-from sgl_nvidia_mega._sglang_spec import Step
 from sgl_nvidia_mega.qwen3_5.gdn import prefill as gdn_prefill
 from sgl_nvidia_mega.qwen3_5.runtime import parity
 
 logger = logging.getLogger(__name__)
 
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": ("Step",),
+    "kernels/plugin_kernels/megakernel/spec.py": ("Step",),
     "srt/models/qwen3_5.py": (
         "Qwen3_5LinearDecoderLayer",
         "residual_batch",

@@ -31,8 +31,10 @@ def mode() -> str:
     return os.environ.get(PARITY_ENV, "") or "0"
 
 
-def log_parity(what: str, want, got) -> None:
-    """SGLang's rows against the megakernel's on one eager step (the parity switch)."""
+def log_parity(what: str, want, got, of: int = 0) -> None:
+    """SGLang's rows against the megakernel's on one eager step (the parity switch);
+    ``of``: the step's rows when these are one request's part of a wider step (its
+    maxima then compare with one-request steps')."""
     import torch
 
     want, got = want.float(), got.float()
@@ -42,10 +44,11 @@ def log_parity(what: str, want, got) -> None:
     log_p, log_q = want.log_softmax(-1), got.log_softmax(-1)
     kl = (log_p.exp() * (log_p - log_q)).sum(-1).max()
     logger.info(
-        "NVIDIA megakernel parity %s rows=%d max_abs=%.4g rel=%.3g min_cosine=%.6f "
+        "NVIDIA megakernel parity %s rows=%d%s max_abs=%.4g rel=%.3g min_cosine=%.6f "
         "top1=%.3f max_kl=%.4g",
         what,
         want.shape[0],
+        f" of {of}" if of else "",
         diff.item(),
         (diff / want.abs().max().clamp_min(1e-30)).item(),
         cosine.item(),

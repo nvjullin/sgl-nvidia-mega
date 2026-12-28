@@ -14,13 +14,15 @@ import importlib.util
 import os
 from pathlib import Path
 
-from sgl_nvidia_mega._sglang_spec import (
-    MegakernelSpec,
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     Numerics,
     NumericsKind,
-    launch_options,
-    make_requirements,
-    provider_api_version,
+)
+
+from sgl_nvidia_mega.common.spec import (
+    API_VERSION,
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
 )
 from sgl_nvidia_mega.deepseek_v41 import HF_CONFIG
 from sgl_nvidia_mega.deepseek_v41.plan import max_rows
@@ -28,12 +30,12 @@ from sgl_nvidia_mega.deepseek_v41.runtime import SLOTS
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
-        "MegakernelSpec",
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "server_args",
+        "device_targets",
         "Numerics",
         "NumericsKind",
         "TOLERANCE",
-        "Requirements",
         "decode_graph_backends",
         "config_disable_reasons",
     ),
@@ -61,8 +63,6 @@ SGLANG_READS = {
 }
 
 ARCHITECTURE = "DeepseekV4ForCausalLM"
-# the SGLang megakernel contract this spec is written against
-API_VERSION = provider_api_version()
 # The FlashInfer low-latency GEMM file the wo_b publish and shared-expert SwiGLU
 # epilogues subclass, by the sha256 of its source. The epilogues follow 0.7.6.post1's
 # synchronization (the scale read after the PDL wait, the tcgen05 fence before the
@@ -155,13 +155,16 @@ def engram_reasons(cfg) -> list[str]:
     ]
 
 
-REQUIREMENTS = make_requirements(
+REQUIREMENTS = NvidiaRequirements(
     device_targets=frozenset({"sm_103"}),
     tp_sizes=frozenset(tp for tp, _ in TOPOLOGIES),
     resident_blocks=resident_blocks(),
     dtypes=frozenset({"bfloat16"}),
     decode_graph_backends=decode_graph_backends(),
     server_args={
+        "nnodes": frozenset(),
+        "ep_size": frozenset(),
+        "disaggregation_mode": frozenset(),
         "kv_cache_dtype": frozenset({"fp8_e4m3"}),
         # DSpark's target steps are uniform verify steps
         "speculative_algorithm": frozenset({"DSPARK"}),
@@ -351,15 +354,9 @@ def _build(model, hf_config, ctx):
     return built
 
 
-SPEC = MegakernelSpec(
+SPEC = NvidiaMegakernelSpec(
     name="DeepSeek-V4.1",
-    **launch_options(
-        REQUIREMENTS,
-        "speculative_algorithm",
-        "nnodes",
-        "ep_size",
-        "disaggregation_mode",
-    ),
+    requires=REQUIREMENTS,
     # TP8 spans two trays; its MoE runs TP4 x EP2 (topology_reasons admits only that)
     numerics=NUMERICS,
     # the two-shot slot alone covers the widths past the routed-expert pair

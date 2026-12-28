@@ -190,7 +190,7 @@ def test_split_candidates(kind):
     world, rank = group.world_size, group.rank_in_group
     if world not in (8, 16):
         pytest.skip(f"the merge runs at 8 or 16 ranks, not {world}")
-    # SGLang admits 16 ranks only under --enable-nvidia-megakernel (no server config here)
+    # SGLang admits 16 ranks only under --enable-megakernel (no server config here)
     with mock.patch(
         "sglang.srt.layers.attention.dsa.dsa_dcp_sharded.megakernel_enabled",
         return_value=True,

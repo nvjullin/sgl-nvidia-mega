@@ -35,10 +35,10 @@ python -m sglang.launch_server \
   --disable-shared-experts-fusion \
   --speculative-algorithm EAGLE --speculative-num-steps 3 \
   --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 \
-  --enable-nvidia-megakernel
+  --enable-megakernel
 ```
 
-Every GLM-5.3 slot runs with `--enable-nvidia-megakernel` alone; no slot list and no environment variable are needed. The GLM-5.3 NextN draft step (slot `draft`) reads the replicated embedding table, which the flag turns on at TP8 and TP4: it sets `SGLANG_ENABLE_EMBED_REPLICATION` when it is unset and logs it, and keeps a value you set (`0` stops the server at startup, naming it). The draft step also needs greedy draft acceptance (no `--speculative-use-rejection-sampling`, SGLang's default); without it the server stops at startup, naming it. SGLang's defaults give the rest of the environment the spec needs; a setup it does not serve stops at startup, naming each reason. Serving with HiCache (`--enable-hierarchical-cache`) is supported: the covered steps read only the running requests' device KV pages. At TP4 and TP8 so is the decode role of a PD-disaggregated deployment (`--disaggregation-mode decode`): the KV arrives through the transfer backend before a request's first verify step, outside the covered step; the prefill role runs without the flag.
+Every GLM-5.3 slot runs with `--enable-megakernel` alone; no slot list and no environment variable are needed. The GLM-5.3 NextN draft step (slot `draft`) reads the replicated embedding table, which the flag turns on at TP8 and TP4: it sets `SGLANG_ENABLE_EMBED_REPLICATION` when it is unset and logs it, and keeps a value you set (`0` stops the server at startup, naming it). The draft step also needs greedy draft acceptance (no `--speculative-use-rejection-sampling`, SGLang's default); without it the server stops at startup, naming it. SGLang's defaults give the rest of the environment the spec needs; a setup it does not serve stops at startup, naming each reason. Serving with HiCache (`--enable-hierarchical-cache`) is supported: the covered steps read only the running requests' device KV pages. At TP4 and TP8 so is the decode role of a PD-disaggregated deployment (`--disaggregation-mode decode`): the KV arrives through the transfer backend before a request's first verify step, outside the covered step; the prefill role runs without the flag.
 
 On two trays (GB300 NVL72, Rubin VR NVL72), launch the same command on each tray with `--nnodes 2 --node-rank <0|1> --dist-init-addr <tray-0 host>:<port>`. The covered steps need SGLang's FlashInfer all-reduce + RMSNorm fusion at verify sizes, which needs NVLink multicast; on nodes without it, set `SGLANG_NVIDIA_MEGAKERNEL_GLM_ALLOW_NO_AR_FUSION=1`: the covered steps then run anyway, the stock residual steps on SGLang's unfused all-reduce and slot `hops` on its own symmetric-memory all-reduce.
 
@@ -144,7 +144,7 @@ At TP16 on Rubin (VR200, SM107, four trays), one request, EAGLE 7 steps / topk 1
 8 draft tokens, the same flag runs `sgl_nvidia_mega/glm5_3/sm107` for GLM-5.2: the
 75-layer decoder chain, dense layers 0-2, the fused NextN draft and the fused verify
 tail, launched from prebuilt cubins. The GLM-5.3 specs select it by the TP size, and
-refuse TP16 on any other GPU. `--enable-nvidia-megakernel` is the only switch. It needs
+refuse TP16 on any other GPU. `--enable-megakernel` is the only switch. It needs
 `SGLANG_NVIDIA_MEGAKERNEL_GLM_SM107_CUBINS` set to the cubin directory
 (`{chain,d012,draft,tail}/{entry.cubin,CALL.json}`), `SGLANG_DSA_FUSE_TOPK=0`,
 `--kv-cache-dtype fp8_e4m3 --dsa-decode-backend trtllm
@@ -165,7 +165,7 @@ The end-to-end tests (`test/e2e/ci_models.yaml` key `glm5_3`, label
 checkpoint:
 
 - `test_glm5_3_server.py`: GSM8K (5 shots, all 1319 questions, greedy) on SGLang's
-  own path, then with `--enable-nvidia-megakernel`, at 8 concurrent requests (every
+  own path, then with `--enable-megakernel`, at 8 concurrent requests (every
   verify step within the kernel units) and 16 (across their boundary); a verdict per
   concurrency on accuracy and on the mean acceptance length, and the candidate's log
   checked for the kernel units and the armed NextN draft.

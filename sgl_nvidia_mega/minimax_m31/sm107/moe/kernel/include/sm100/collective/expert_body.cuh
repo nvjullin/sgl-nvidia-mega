@@ -36,9 +36,10 @@ __device__ inline void produce_shared_upgate(Context &c, KernelArgs const &k, in
   producer_sync();
   produce_upgate(c, k, (role - kRouted) * 48);
 }
-// Routed FC1 producer. Producer warp 1 issues the MMAs; lane zero of warp 0
-// owns every weight transfer. Routed producers already joined after their own
-// route selection; routed weights depend on no input-pack publication.
+// Routed FC1 producer (token-parallel). Producer warp 1 issues the MMAs; lane
+// zero of warp 0 owns every weight transfer. Routed producers already joined
+// after their own route selection; routed weights depend on no input-pack
+// publication.
 __device__ inline void produce_routed_upgate(Context &c, KernelArgs const &k, int role) {
   if (c.producer.ptid >= 32 && c.producer.ptid < 64) {
     routed_upgate_mapped_issue(c, k.a);
@@ -47,7 +48,7 @@ __device__ inline void produce_routed_upgate(Context &c, KernelArgs const &k, in
   if (c.producer.ptid != 0)
     return;
   constexpr int kpages = H / kUpgateK, slots = kUpgateMegaSlots;
-  int const first_row = slab(role) * 192;
+  int const first_row = slab(role) * 192, expert = route_expert(selected(role));
   uint32_t const full = smem_address(c.smem + kUpgateFull),
                  empty = smem_address(c.smem + kUpgateEmpty);
   // Sequential K per output tile keeps each weight row's 256B chunks
@@ -71,7 +72,7 @@ __device__ inline void produce_routed_upgate(Context &c, KernelArgs const &k, in
         wait_bar(full + (prior % slots) * 8, (prior / slots) & 1);
       }
       wait_bar(empty + slot * 8, phase ^ 1);
-      stage_routed_upgate(upgate_slot(c.smem, item, slots), k, role, first_row + tile * 64,
+      stage_routed_upgate(upgate_slot(c.smem, item, slots), k, expert, first_row + tile * 64,
                           page_index * kUpgateK, full + slot * 8,
                           smem_address(c.smem + kUpgateScaleReady) + slot * 8);
       asm volatile("fence.proxy.async.shared::cta;" ::: "memory");

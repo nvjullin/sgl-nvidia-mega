@@ -54,7 +54,8 @@ SGLANG_READS = {
         "attn_mqa",
         "attn_tp_size",
         "_multi_stream_bs_limit",
-        "_kernel_num_heads",
+        # the whole parameter list: the step calls it positionally
+        "_kernel_num_heads(self, num_tokens, attn_backend)",
         "_local_attn_sink",
         "maybe_use_decode_attn_tp",
         "_FP8_WO_A_UE8M0",
@@ -91,7 +92,7 @@ SGLANG_READS = {
         "forward_low_ratio_sources(run_indexer)",
         "forward_low_ratio_sources(run_compressor)",
     ),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
         "ForwardView",
         "metadata",
         "kv_pool",
@@ -103,6 +104,7 @@ SGLANG_READS = {
         "uniform_fp8",
         "set_swa_key_buffer_radix_fused_norm_rope",
     ),
+    "srt/model_executor/forward_context.py": ("get_attn_backend",),
     "srt/model_executor/runner/__init__.py": ("get_is_capture_mode",),
     "srt/model_executor/runner_backend_utils/breakable_cuda_graph/context.py": (
         "is_in_breakable_cuda_graph",
@@ -256,8 +258,10 @@ class AttentionStep:
     def _query_buffer(self, x, view):
         """The query buffer as ``MQALayer.forward`` lays it out: the local heads, or
         the zeroed 64-head FlashMLA pad shared through the step's metadata."""
+        from sglang.srt.model_executor.forward_context import get_attn_backend
+
         attn = self.attn
-        heads = attn._kernel_num_heads(x.shape[0])
+        heads = attn._kernel_num_heads(x.shape[0], get_attn_backend())
         if heads == attn.n_local_heads:
             return heads, None, None, slice(None)
         want = (x.shape[0], heads, attn.head_dim)

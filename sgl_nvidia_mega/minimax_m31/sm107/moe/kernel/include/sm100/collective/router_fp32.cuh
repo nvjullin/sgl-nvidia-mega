@@ -4,7 +4,7 @@
 #include "include/sm100/collective/op_router_pack.cuh"
 
 namespace mega_moe::token_parallel {
-// Router job: 16 experts x 8 tokens over one K512 split, full FP32 FMA
+// Router job: 16 experts x T tokens over one K512 split, full FP32 FMA
 // products and FP32 accumulation of the exact BF16 token values. Warp w owns
 // the K64 slice [64w, 64w+64) of the split (warps 0-3 page 0, 4-7 page 1);
 // lane (e8 = lane/4, kq = lane%4) owns experts e8 and e8+8 at K positions
@@ -17,7 +17,7 @@ namespace mega_moe::token_parallel {
 // as the preamble (ready + 1) itself, and the FP32 compute starts as soon as
 // the pages land.
 __device__ inline void op_router_prejoin(uint8_t *smem, Args const &a, int job, int tid) {
-  uint32_t const epoch = tid < 128 ? load_relaxed_gpu(a.ready[a.rank]) + 1u : 0u;
+  uint32_t const epoch = tid < 16 * T ? load_relaxed_gpu(a.ready[a.rank]) + 1u : 0u;
   // Producer warp 0 has initialized both page barriers and the retire barrier.
   asm volatile("bar.sync 10, 288;" ::: "memory");
   int const warp = tid / 32, lane = tid & 31, e8 = lane / 4, kq = lane & 3;
@@ -29,8 +29,13 @@ __device__ inline void op_router_prejoin(uint8_t *smem, Args const &a, int job, 
   float const *const w1p = w0p + 8 * kFusedRouterStride;
   uint8_t const *const xlo = page + kFusedRouterXLo + (kbase + kq) * 16;
   uint8_t const *const xhi = page + kFusedRouterXHi + (kbase + kq) * 16;
-  // acc[s * 4 + p]: expert e8 + 8s, token pair (2p, 2p+1).
-  uint64_t acc[8] = {};
+  // Sixteen rows: tokens 8..15's vectors of this stage.
+  uint8_t const *const x2 =
+      smem + kRingOffset + kFusedRouterX2 + stage * 2 * kRouterK * 16 + (kbase + kq) * 16;
+  constexpr int P = T / 2;
+  // acc[s * P + p]: expert e8 + 8s, token pair (2p, 2p+1). Each token's FP32
+  // chain is independent of T, so sixteen rows reproduce two eight-row jobs.
+  uint64_t acc[2 * P] = {};
 #pragma unroll 4
   for (int j = 0; j < 16; ++j) {
     uint32_t const b0 = __float_as_uint(w0p[4 * j]), b1 = __float_as_uint(w1p[4 * j]);
@@ -38,17 +43,27 @@ __device__ inline void op_router_prejoin(uint8_t *smem, Args const &a, int job, 
     uint64_t const wb = uint64_t(b1) | (uint64_t(b1) << 32);
     uint4 const lo = *reinterpret_cast<uint4 const *>(xlo + j * 64);
     uint4 const hi = *reinterpret_cast<uint4 const *>(xhi + j * 64);
-    uint64_t const x[4] = {
-        uint64_t(lo.x) | (uint64_t(lo.y) << 32), uint64_t(lo.z) | (uint64_t(lo.w) << 32),
-        uint64_t(hi.x) | (uint64_t(hi.y) << 32), uint64_t(hi.z) | (uint64_t(hi.w) << 32)};
+    uint64_t x[P];
+    x[0] = uint64_t(lo.x) | (uint64_t(lo.y) << 32);
+    x[1] = uint64_t(lo.z) | (uint64_t(lo.w) << 32);
+    x[2] = uint64_t(hi.x) | (uint64_t(hi.y) << 32);
+    x[3] = uint64_t(hi.z) | (uint64_t(hi.w) << 32);
+    if constexpr (T == 16) {
+      uint4 const lo2 = *reinterpret_cast<uint4 const *>(x2 + j * 64);
+      uint4 const hi2 = *reinterpret_cast<uint4 const *>(x2 + kRouterK * 16 + j * 64);
+      x[4 % P] = uint64_t(lo2.x) | (uint64_t(lo2.y) << 32);
+      x[5 % P] = uint64_t(lo2.z) | (uint64_t(lo2.w) << 32);
+      x[6 % P] = uint64_t(hi2.x) | (uint64_t(hi2.y) << 32);
+      x[7 % P] = uint64_t(hi2.z) | (uint64_t(hi2.w) << 32);
+    }
 #pragma unroll
-    for (int p = 0; p < 4; ++p) {
+    for (int p = 0; p < P; ++p) {
       asm("fma.rn.f32x2 %0,%1,%2,%0;" : "+l"(acc[p]) : "l"(wa), "l"(x[p]));
-      asm("fma.rn.f32x2 %0,%1,%2,%0;" : "+l"(acc[4 + p]) : "l"(wb), "l"(x[p]));
+      asm("fma.rn.f32x2 %0,%1,%2,%0;" : "+l"(acc[P + p]) : "l"(wb), "l"(x[p]));
     }
   }
 #pragma unroll
-  for (int i = 0; i < 8; ++i) {
+  for (int i = 0; i < 2 * P; ++i) {
 #pragma unroll
     for (int d = 1; d <= 2; d <<= 1) {
       uint32_t const lo = __shfl_xor_sync(0xffffffffu, uint32_t(acc[i]), d);
@@ -62,20 +77,21 @@ __device__ inline void op_router_prejoin(uint8_t *smem, Args const &a, int job, 
   if (kq == 0) {
 #pragma unroll
     for (int s = 0; s < 2; ++s) {
-      uint4 *dst = reinterpret_cast<uint4 *>(partials + warp * 128 + (e8 + 8 * s) * 8);
-      dst[0] = make_uint4(uint32_t(acc[4 * s]), uint32_t(acc[4 * s] >> 32),
-                          uint32_t(acc[4 * s + 1]), uint32_t(acc[4 * s + 1] >> 32));
-      dst[1] = make_uint4(uint32_t(acc[4 * s + 2]), uint32_t(acc[4 * s + 2] >> 32),
-                          uint32_t(acc[4 * s + 3]), uint32_t(acc[4 * s + 3] >> 32));
+      uint4 *dst = reinterpret_cast<uint4 *>(partials + warp * 16 * T + (e8 + 8 * s) * T);
+#pragma unroll
+      for (int v = 0; v < P / 2; ++v)
+        dst[v] = make_uint4(uint32_t(acc[P * s + 2 * v]), uint32_t(acc[P * s + 2 * v] >> 32),
+                            uint32_t(acc[P * s + 2 * v + 1]),
+                            uint32_t(acc[P * s + 2 * v + 1] >> 32));
     }
   }
   consumer_sync();
-  if (tid < 128) {
-    int const e = tid / 8, t = tid & 7;
-    float logit = partials[e * 8 + t];
+  if (tid < 16 * T) {
+    int const e = tid / T, t = tid % T;
+    float logit = partials[e * T + t];
 #pragma unroll
     for (int w = 1; w < 8; ++w)
-      logit += partials[w * 128 + e * 8 + t];
+      logit += partials[w * 16 * T + e * T + t];
     // Epoch-tagged records: each one carries its own readiness.
     router_record_store(router_records(a) + size_t(job % kRouterSplits) * T * E + t * E +
                             (job / kRouterSplits) * 16 + e,
@@ -85,8 +101,9 @@ __device__ inline void op_router_prejoin(uint8_t *smem, Args const &a, int job, 
   // them to this CTA's FC1 producer, which overlays them. Route selection
   // polls the epoch-tagged records themselves, so no arrival hint follows.
   consumer_sync();
-  if (tid == 0)
+  if (tid == 0) {
     arrive_bar(smem_address(smem + kRouterRetired));
+  }
 }
 
 } // namespace mega_moe::token_parallel

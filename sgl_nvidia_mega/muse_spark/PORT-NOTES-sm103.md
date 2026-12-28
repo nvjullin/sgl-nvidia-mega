@@ -33,10 +33,10 @@ Engaged on a GB300 TP4 server (`--tp-size 4 --ep-size 4 --quantization modelopt_
 
 ## One request at TP8: verify_mk
 
-`verify_mk` (opt-in, `MUSE_VR_VERIFY_MK=1`) runs TensorRT-LLM's Muse Spark decode megakernel, ported to sm_103a, on
+`verify_mk` (opt-in, `MUSE_VR_VERIFY_MK=1` plus `--enable-megakernel`) runs TensorRT-LLM's Muse Spark decode megakernel, ported to sm_103a, on
 target layers 1-60 of the one-request verify step at TP8 = EP8 with FP8 KV pages of 128 and 8 draft tokens; any other
-setup is refused at install, and any other step runs SGLang's layers. The loader registers it on sm_103 only
-(`components.SM103`). [sm103/README.md](sm103/README.md) describes the port.
+setup is refused at launch or model load. Only the one-request verify graph on sm_103 and its warm-ups use this
+provider. The default TP4 spec and independent component switches are unchanged. [sm103/README.md](sm103/README.md) describes the port.
 
 ## Checked on a GB300
 
@@ -57,9 +57,8 @@ the verify sampling and the draft KV append eager between them; prefill runs SGL
 
 ## Open
 
-- `--enable-nvidia-megakernel` cannot be used with SGLang `306ccf6`: `muse_spark.spec` declares
-  `NumericsKind.TOLERANCE` with `tolerances={}`, which SGLang's `Numerics` rejects at import. The components register
-  through the plugin entry point either way.
+- TP8 verify still needs an end-to-end GB300 run with the shared provider lifecycle. The TP4 numbers above
+  measure the independent components. The TP4 spec currently builds no widths.
 - SGLang's all-reduce logs `multicast = False` at TP4 on a GB300: its sm_100-family table has no multicast block count
   for 4 ranks. Multicast itself works on these nodes.
 - `gemm_pick` / `gemm_lt` rules were measured on another architecture and are not tuned for GB300.

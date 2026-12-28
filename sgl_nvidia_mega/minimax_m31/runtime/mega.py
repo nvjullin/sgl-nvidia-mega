@@ -4,7 +4,10 @@
 # python/sglang/srt/models/minimax_m3_vl.py (MiniMaxM3SparseForConditionalGeneration.forward) and
 # python/sglang/srt/models/minimax_m3.py (MiniMaxM3Model.forward).
 """Slot ``mega``: the covered verify step of one request (eight DSpark verify rows) on
-MegaAttention and the token-parallel MoE.
+MegaAttention and the token-parallel MoE; with slot ``mega16`` also the step of two
+requests (sixteen rows) on MegaAttention's sixteen-row build and the expert-grouped MoE
+at sixteen rows (every row's result exactly that of the request's own eight-row
+kernels), sharing the eight-row step's weights.
 
 The embedding and the dense layers run SGLang's modules; their residual stream is
 handed to the first MoE layer. Every MoE layer is two launches: MegaAttention (the
@@ -37,12 +40,12 @@ logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "view",
         "widths",
         "deadline_s",
     ),
-    "srt/kernel_plugins/nvidia/binding.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py": (
         "metadata",
         "kv_pool",
         "pool",
@@ -132,19 +135,82 @@ def model_disable_reasons(model, hf_config) -> list[str]:
     return reasons
 
 
-class MegaStep:
-    """One rank's slot mega: the operands (the routed experts copied into the kernels'
-    layout, about 1 GiB a layer), the kernels and their workspaces, built at load; the
-    attention's cache and step bindings, made at the first covered forward (SGLang
-    sizes the KV cache after the build)."""
+def attention_args(rows: int) -> dict:
+    """MegaAttention's build arguments for ``rows`` rows: none at one request's rows, the
+    calls every kernel directory takes (sm103/ has no sixteen-row build)."""
+    return {} if rows == ROWS else {"rows": rows}
 
-    def __init__(self, model, hf_config, ctx):
+
+def moe_args(rows: int) -> dict:
+    """The MoE's build arguments for ``rows`` rows: none at one request's rows (the
+    token-parallel build every kernel directory has), else the expert-grouped build."""
+    return {} if rows == ROWS else {"grouped": True, "rows": rows}
+
+
+class _Width:
+    """One served width's kernels, workspaces and row buffers: the residual stream rows
+    entering each MoE layer (the MoE writes the next one), the attention's outputs the
+    MoE reads, the attention's TP4 workspace, arenas and scratch, the MoE layers and
+    the attention's step bindings (made at the first covered forward)."""
+
+    def __init__(self, rows: int, device, group, deadline_ns: int, layers: int):
+        self.rows = rows
+        self.layer_input, self.attention_residual, self.attention_norm = (
+            torch.zeros((rows, tp_moe.H), dtype=torch.bfloat16, device=device)
+            for _ in range(3)
+        )
+        build = attention_args(rows)
+        self.workspace = mega_attention.create_workspace(
+            group, device, deadline_ns, **build
+        )
+        self.arenas = [
+            mega_attention.new_arena(device, deadline_ns, **build)
+            for _ in range(layers)
+        ]
+        self.scratch = mega_attention.AttentionScratch(device, **build)
+        self.moe_arena = tp_moe.create_arena(group, device)
+        self.moe: list = []
+        self.attention: list = []
+        self.bound = None  # the identity of the step data the attention reads
+
+
+def sixteen_row_reason(device=None) -> str | None:
+    """Why slot mega16 cannot serve two requests' sixteen rows on ``device`` (default:
+    the current one; None: it can). Every kernel directory declares the rows it builds
+    (MegaAttention's ``BUILD_ROWS``, the MoE's ``ROWS``); only sm107/'s include sixteen,
+    and their persistent grids need that many SMs resident."""
+    from sgl_nvidia_mega.minimax_m31 import kernels
+
+    rows = 2 * ROWS
+    if rows not in mega_attention.BUILD_ROWS or rows not in tp_moe.ROWS:
+        return f"kernel directory {kernels.directory()} has no {rows}-row build"
+    if device is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    sms = torch.cuda.get_device_properties(device).multi_processor_count
+    need = max(mega_attention.SIXTEEN_ROW_BASE_GRID, tp_moe.Layout(rows).grid)
+    if sms < need:
+        return f"the {rows}-row grids take {need} SMs, the GPU has {sms}"
+    return None
+
+
+class MegaStep:
+    """One rank's slot mega (and mega16): the operands (the routed experts copied into
+    the kernels' layout, about 1 GiB a layer), the kernels and their workspaces per
+    width, built at load; the attention's cache and step bindings, made at the first
+    covered forward of each width (SGLang sizes the KV cache after the build)."""
+
+    def __init__(self, model, hf_config, ctx, sixteen: bool = False):
         from sglang.srt.runtime_context import get_parallel
 
         if ROWS not in ctx.widths:
             raise RuntimeError(
                 f"MiniMax-M3.1 megakernel: the widths {list(ctx.widths)} miss one "
                 f"request's {ROWS} verify rows"
+            )
+        if sixteen and 2 * ROWS not in ctx.widths:
+            raise RuntimeError(
+                f"MiniMax-M3.1 megakernel: the widths {list(ctx.widths)} miss two "
+                f"requests' {2 * ROWS} verify rows"
             )
         self.model, self.lm = model, model.model
         self.layer_ids = _moe_layers(self.lm)
@@ -169,35 +235,30 @@ class MegaStep:
         rope = layers[0].self_attn.rotary_emb
         self.cos_sin = rope.cos_sin_cache.to(torch.bfloat16).contiguous()
         group = tp_group.device_group
-        self.workspace = mega_attention.create_workspace(
-            group, device, self.deadline_ns
-        )
-        self.arenas = [
-            mega_attention.new_arena(device, self.deadline_ns) for _ in layers
-        ]
-        self.scratch = mega_attention.AttentionScratch(device)
-        # the residual stream rows entering each MoE layer (the MoE writes the next
-        # one), and the attention's outputs the MoE reads
-        self.layer_input, self.attention_residual, self.attention_norm = (
-            torch.zeros((ROWS, tp_moe.H), dtype=torch.bfloat16, device=device)
-            for _ in range(3)
-        )
-        moe_arena = tp_moe.create_arena(group, device)
-        self.moe = [
-            tp_moe.TokenParallelMoe(
-                moe_arena,
-                wait_timeout_ns=self.deadline_ns,
-                hidden=self.attention_norm,
-                residual=self.attention_residual,
-                output=self.layer_input,
-                **weights.moe_operands(layer, scaling),
+        # the MoE operands of every layer, shared by the widths' kernels
+        operands = [weights.moe_operands(layer, scaling) for layer in layers]
+        self.widths: dict[int, _Width] = {}
+        for rows in (ROWS, 2 * ROWS) if sixteen else (ROWS,):
+            w = self.widths[rows] = _Width(
+                rows, device, group, self.deadline_ns, len(layers)
             )
-            for layer in layers
-        ]
-        self.attention: list[mega_attention.MegaAttention] = []
-        self._bound = None  # the identity of the step data the attention reads
+            # eight rows: the token-parallel routed path; sixteen: the expert-grouped one
+            w.moe = [
+                tp_moe.TokenParallelMoe(
+                    w.moe_arena,
+                    wait_timeout_ns=self.deadline_ns,
+                    **moe_args(rows),
+                    hidden=w.attention_norm,
+                    residual=w.attention_residual,
+                    output=w.layer_input,
+                    **operands[n],
+                )
+                for n in range(len(layers))
+            ]
+        self.moe = self.widths[ROWS].moe
         logger.info(
-            "MiniMax-M3.1 megakernel: MoE layers %d-%d, routed experts %.1f GiB a rank",
+            "MiniMax-M3.1 megakernel: MoE layers %d-%d, routed experts %.1f GiB a rank, "
+            "widths %s",
             self.layer_ids[0],
             self.layer_ids[-1],
             sum(
@@ -211,17 +272,27 @@ class MegaStep:
                 )
             )
             / 2**30,
+            sorted(self.widths),
         )
 
+    def serves(self, rows: int) -> bool:
+        return rows in self.widths
+
     def summary(self) -> str:
-        return (
+        text = (
             f"one request's {ROWS}-row DSpark verify: MegaAttention + token-parallel "
             f"MoE on layers {self.layer_ids[0]}-{self.layer_ids[-1]}"
         )
+        if 2 * ROWS in self.widths:
+            text += (
+                f"; two requests' {2 * ROWS} rows: sixteen-row MegaAttention + "
+                "expert-grouped MoE"
+            )
+        return text
 
-    def _bind(self, view, forward_batch) -> None:
-        """Bind the attention to the KV pool and the step data this forward reads;
-        host only, and again only when SGLang hands other tensors."""
+    def _bind(self, w: _Width, view, forward_batch) -> None:
+        """Bind width ``w``'s attention to the KV pool and the step data this forward
+        reads; host only, and again only when SGLang hands other tensors."""
         from sglang.srt.mem_cache.minimax_m3_nvfp4_pool import MiniMaxM3Nvfp4KVPool
 
         pool = view.kv_pool.pool
@@ -233,7 +304,7 @@ class MegaStep:
             None if plan is None else plan.final_seq_lens,
         )
         key = (id(pool), *(None if t is None else t.data_ptr() for t in tensors))
-        if key == self._bound:
+        if key == w.bound:
             return
 
         def bind():
@@ -266,31 +337,32 @@ class MegaStep:
                 )
                 attention.append(
                     mega_attention.MegaAttention(
-                        self.workspace,
+                        w.workspace,
                         self.attention_weights[n],
                         cache,
                         step,
-                        self.scratch,
-                        self.layer_input,
-                        self.attention_residual,
-                        self.attention_norm,
+                        w.scratch,
+                        w.layer_input,
+                        w.attention_residual,
+                        w.attention_norm,
                         **self.eps,
                         wait_timeout_ns=self.deadline_ns,
-                        arena=self.arenas[n],
+                        arena=w.arenas[n],
                     )
                 )
             return attention
 
-        self.attention = host.agree(self.cpu_group, bind, "binding MegaAttention")
-        self._bound = key
+        w.attention = host.agree(self.cpu_group, bind, "binding MegaAttention")
+        w.bound = key
 
     def run(self, step, input_ids, positions, forward_batch):
-        """``MiniMaxM3SparseForConditionalGeneration.forward`` for a step slot mega
-        serves (one request's eight rows)."""
+        """``MiniMaxM3SparseForConditionalGeneration.forward`` for a step slot mega (one
+        request's eight rows) or mega16 (two requests' sixteen rows) serves."""
         from sglang.srt.layers.aux_hidden_states import AuxHiddenStateList
         from sglang.srt.layers.layer_boundary.residual import batch as residual_batch
 
-        self._bind(step.view, forward_batch)
+        w = self.widths[int(input_ids.shape[0])]
+        self._bind(w, step.view, forward_batch)
         model, lm = self.model, self.lm
         hidden = lm.embed_tokens(input_ids)
         aux = AuxHiddenStateList()
@@ -318,18 +390,18 @@ class MegaStep:
         finally:
             residual_batch.clear(forward_batch)
         if residual is None:
-            self.layer_input.copy_(output)
+            w.layer_input.copy_(output)
         else:
-            torch.add(output, residual, out=self.layer_input)
+            torch.add(output, residual, out=w.layer_input)
         for n, i in enumerate(self.layer_ids):
             if getattr(lm.layers[i], "_is_layer_to_capture", False):
                 # the residual stream entering layer i, as its attention boundary has it
-                aux.capture(self.layer_input)
-            self.attention[n].run()
-            self.moe[n].run()
+                aux.capture(w.layer_input)
+            w.attention[n].run()
+            w.moe[n].run()
         if lm.end_layer in lm.layers_to_capture:
-            aux.capture(self.layer_input)
-        hidden = lm.norm(self.layer_input)
+            aux.capture(w.layer_input)
+        hidden = lm.norm(w.layer_input)
         aux = aux if model.capture_aux_hidden_states and len(aux) else None
         return model.logits_processor(
             input_ids, hidden, model.lm_head, forward_batch, aux

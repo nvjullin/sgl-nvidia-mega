@@ -44,7 +44,7 @@ if TYPE_CHECKING:
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": ("Step",),
+    "kernels/plugin_kernels/megakernel/spec.py": ("Step",),
     "srt/distributed/communication_op.py": ("tensor_model_parallel_all_gather",),
     "srt/distributed/parallel_state.py": (
         "get_tp_group",
@@ -749,7 +749,7 @@ class ComposedBuiltDraft:
         """A draft step for the captured draft graphs the composed draft serves (draft decode at one row per
         request is off the width grid: SGLang's dispatch does not check widths); None elsewhere (SGLang's
         draft forward)."""
-        from sgl_nvidia_mega._sglang_spec import Step
+        from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
         if pp_proxy_tensors is not None or not self.fused.engaged():
             return None

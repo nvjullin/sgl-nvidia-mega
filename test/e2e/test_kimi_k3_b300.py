@@ -92,7 +92,7 @@ def _check_admission(args, output):
                 "--model-path",
                 MODEL,
                 *args,
-                "--enable-nvidia-megakernel",
+                "--enable-megakernel",
             ],
             env={**os.environ, SLOTS: "sm148"},
             stdout=log,
@@ -296,13 +296,12 @@ def matched(tmp_path_factory):
                     MODEL,
                     URL,
                     timeout=3600,
-                    other_args=args
-                    + (["--enable-nvidia-megakernel"] if enabled else []),
+                    other_args=args + (["--enable-megakernel"] if enabled else []),
                     env={SLOTS: "sm148"},
                     return_stdout_stderr=(log, log),
                 )
                 info = _request("/server_info")
-                assert info["enable_nvidia_megakernel"] == enabled
+                assert info["enable_megakernel"] == enabled
                 assert info["speculative_dspark_block_size"] == 5
                 assert info["prefill_attention_backend"] == "trtllm_mla"
                 assert info["decode_attention_backend"] == "trtllm_mla"

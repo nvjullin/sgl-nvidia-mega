@@ -23,7 +23,7 @@ IDLE = "slot moe_balanced is idle"
 
 def _server(**over):
     fields = dict(
-        enable_nvidia_megakernel=True,
+        enable_megakernel=True,
         tp_size=8,
         ep_size=2,
         max_running_requests=1,
@@ -40,6 +40,12 @@ def _server(**over):
 def resolve(monkeypatch, caplog):
     """choose() over a stand-in resolved view of a DeepSeek-V4.1 server, the layout unset;
     returns (what was set, the layout after, whether the idle note was logged)."""
+    from sglang.srt import platforms
+
+    monkeypatch.setattr(
+        platforms, "_current_platform", SimpleNamespace(is_cuda=lambda: True)
+    )
+
     hf_config = SimpleNamespace(
         architectures=["DeepseekV4ForCausalLM"],
         model_type="deepseek_v41",
@@ -82,7 +88,7 @@ def test_with_the_redundant_experts_no_idle_note(resolve):
         dict(max_running_requests=None),
         dict(tp_size=4, ep_size=1),
         dict(disaggregation_mode="decode"),
-        dict(enable_nvidia_megakernel=False),
+        dict(enable_megakernel=False),
     ],
     ids=["two_requests", "request_limit_unset", "tp4", "pd_decode", "megakernel_off"],
 )
@@ -109,3 +115,12 @@ def test_the_step_runs_ahead_of_megakernel_admission(monkeypatch):
     serving.register()
     serving.register()
     assert resolution_hooks._HOOKS == {serving.STEP: [serving._step]}
+
+
+def test_shared_flag_leaves_other_platforms_unchanged(resolve, monkeypatch):
+    from sglang.srt import platforms
+
+    monkeypatch.setattr(
+        platforms, "_current_platform", SimpleNamespace(is_cuda=lambda: False)
+    )
+    assert resolve(_server()) == ([], None, False)

@@ -54,6 +54,8 @@ def _epilogue_for_accept(*, fused, bs, stride, history):
     epi.commit_ctx = SimpleNamespace(
         resolve_engram_hasher=lambda: SimpleNamespace(history=history),
         resolve_pool=lambda: object(),
+        # SGLang keeps only Mistral Large 4's DSpark draft KV in a ring, never V4.1's
+        kv_injector=SimpleNamespace(draft_kv_ring=None),
     )
     return epi
 

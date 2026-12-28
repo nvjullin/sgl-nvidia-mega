@@ -142,7 +142,7 @@ class DraftLoop:
         return layer.layer(
             self.parts,
             x,
-            io.positions,
+            layer.draft_positions(self.parts, io.positions, io.mrope_positions),
             cache_loc,
             io.steps[i],
             io.kv,

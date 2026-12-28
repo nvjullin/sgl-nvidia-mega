@@ -7,7 +7,7 @@
 
 `static_table.py` measures tokens per second per user at each batch size: ISL 8K, OSL 1K,
 batch 1–64, one fresh server launch per arm. The two arms differ only by
-`--enable-nvidia-megakernel` (every shipped slot; no `SGLANG_NVIDIA_MEGAKERNEL_SLOTS`).
+`--enable-megakernel` (every shipped slot; no `SGLANG_NVIDIA_MEGAKERNEL_SLOTS`).
 
 Server (GB300, TP4, DSpark). Both arms run with the measured launch's environment:
 the Engram prefetch needs SGLang's per-rank Engram host table (without the two host-table
@@ -27,7 +27,7 @@ python3 -m sglang.launch_server --model-path deepseek-ai/DeepSeek-V4.1-Flash --t
   --speculative-algorithm DSPARK --speculative-dspark-block-size 5 \
   --cuda-graph-max-bs-decode 64 --max-running-requests 256 --chunked-prefill-size 8192 \
   --enable-decoder-swa-bounded-replay \
-  [--enable-nvidia-megakernel]
+  [--enable-megakernel]
 ```
 
 The three `SGLANG_SIMULATE_ACC_*` variables fix the acceptance length at 3.51, so both arms
@@ -68,7 +68,7 @@ The GLM rows run at the InferenceX AgentX point configurations (`tp4-416`:
 aggregated TP4, EAGLE 4/1/5, HiCache; `tp8-516`: aggregated TP8 on two trays,
 EAGLE 5/1/6, HiCache; `tp4-516`: the disaggregated decode role, TP4, EAGLE 5/1/6,
 run standalone). Both arms set
-`SGLANG_ENABLE_EMBED_REPLICATION=1` and differ only by `--enable-nvidia-megakernel`.
+`SGLANG_ENABLE_EMBED_REPLICATION=1` and differ only by `--enable-megakernel`.
 Acceptance is pinned at the golden length (3.33 at EAGLE 4/1/5, 3.61 at 5/1/6), so both
 arms run the same verify steps:
 
@@ -81,7 +81,7 @@ python3 -m sglang.launch_server --model-path nvidia/GLM-5.2-NVFP4 --trust-remote
   --speculative-algorithm EAGLE --speculative-eagle-topk 1 \
   --speculative-num-steps 5 --speculative-num-draft-tokens 6 \
   --max-running-requests 24 --cuda-graph-max-bs-decode 24 --mem-fraction-static 0.9 \
-  [--enable-nvidia-megakernel]
+  [--enable-megakernel]
 ```
 
 Client: `python3 -m sglang.benchmark.serving --dataset-name random --random-input-len 8192

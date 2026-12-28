@@ -103,7 +103,9 @@ SGLANG_READS = {
 
 # shared_expert runs this body (its NVFP4 branch is refused at build)
 SGLANG_MIRRORS = {
-    "srt/models/qwen2_moe.py:Qwen2MoeMLP.forward": "60b6d1e897d94ed9",
+    # The split gate/up branch requires ModelSlim mixed precision; the served
+    # CUDA models retain the merged gate_up_proj.
+    "srt/models/qwen2_moe.py:Qwen2MoeMLP.forward": "e12cb50e47a673a9",
 }
 
 # Reads and mirrors that need an SGLang change newer than the unit job's pin: the

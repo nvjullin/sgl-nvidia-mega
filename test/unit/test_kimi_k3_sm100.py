@@ -16,14 +16,14 @@ SPEC_PY = Path(shape_policy.__file__).with_name("spec.py")
 
 
 def _spec_requirements() -> dict[str, ast.expr]:
-    """The keyword arguments of the make_requirements(...) call in kimi_k3/spec.py, read without importing SGLang."""
+    """The keyword arguments of the NvidiaRequirements(...) call in kimi_k3/spec.py, read without importing SGLang."""
     for node in ast.walk(ast.parse(SPEC_PY.read_text())):
         if (
             isinstance(node, ast.Call)
-            and getattr(node.func, "id", None) == "make_requirements"
+            and getattr(node.func, "id", None) == "NvidiaRequirements"
         ):
             return {kw.arg: kw.value for kw in node.keywords}
-    raise AssertionError("no make_requirements(...) call in kimi_k3/spec.py")
+    raise AssertionError("no NvidiaRequirements(...) call in kimi_k3/spec.py")
 
 
 class Sm100Admission(unittest.TestCase):

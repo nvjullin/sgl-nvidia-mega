@@ -608,25 +608,13 @@ class TestReasons(unittest.TestCase):
         from unittest import mock
 
         with mock.patch.object(runtime, "gdn_graph_tables", return_value=False):
-            with mock.patch.object(
-                runtime, "prefill_graph_supported", return_value=True
-            ):
-                for backend in ("breakable", "Backend.BREAKABLE", "disabled"):
-                    self.assertEqual(
-                        runtime.config_reasons(_prefill_cfg(backend), None), []
-                    )
-                self.assertEqual(runtime.config_reasons(SimpleNamespace(), None), [])
-                for backend in ("full", "tc_piecewise"):  # capture the whole step
-                    self.assertTrue(runtime.config_reasons(_prefill_cfg(backend), None))
-            # an SGLang without MegakernelSpec.prefill_graph
-            with mock.patch.object(
-                runtime, "prefill_graph_supported", return_value=False
-            ):
-                (reason,) = runtime.config_reasons(_prefill_cfg("breakable"), None)
-                self.assertIn("prefill_graph", reason)
+            for backend in ("breakable", "Backend.BREAKABLE", "disabled"):
                 self.assertEqual(
-                    runtime.config_reasons(_prefill_cfg("disabled"), None), []
+                    runtime.config_reasons(_prefill_cfg(backend), None), []
                 )
+            self.assertEqual(runtime.config_reasons(SimpleNamespace(), None), [])
+            for backend in ("full", "tc_piecewise"):  # capture the whole step
+                self.assertTrue(runtime.config_reasons(_prefill_cfg(backend), None))
 
     def test_flashinfer_gdn_tables_need_slot_gdn_prefill(self):
         from unittest import mock
@@ -634,7 +622,6 @@ class TestReasons(unittest.TestCase):
         cfg = _prefill_cfg("breakable")
         with (
             mock.patch.object(runtime, "gdn_graph_tables", return_value=True),
-            mock.patch.object(runtime, "prefill_graph_supported", return_value=True),
         ):
             with mock.patch.dict(runtime.os.environ, {runtime.SLOTS_ENV: "ple"}):
                 (reason,) = runtime.config_reasons(cfg, None)
@@ -1133,9 +1120,10 @@ class TestQsaPoolFp8(unittest.TestCase):
     def test_build_agrees_and_checks_the_layers(self):
         from unittest import mock
 
+        from sgl_nvidia_mega.common.host import BINDING_MODULE
         from sgl_nvidia_mega.qwen3_8.runtime import attention
 
-        binding = types.ModuleType("sglang.srt.kernel_plugins.nvidia.binding")
+        binding = types.ModuleType(BINDING_MODULE)
         agreed = []
         binding.megakernel_agree = lambda reason, what: agreed.append((reason, what))
         self.assertIn("qsa_pool_fp8", runtime.KNOWN_SLOTS)
@@ -1210,7 +1198,7 @@ class TestQsaPoolFp8(unittest.TestCase):
             self.assertEqual(ex.qsa_union, None if reason else "kernels")
 
     def test_pools_are_checked_at_the_first_verify_or_draft_extend(self):
-        from sgl_nvidia_mega._sglang_spec import Step
+        from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
         for draft, modes, first in (
             (False, ("decode", "target_verify", "target_verify"), 1),
@@ -1586,9 +1574,10 @@ class TestQsaCore(unittest.TestCase):
         self.assertEqual(kw, dict(width=4, store_new_kv=True, wait_primary=True))
 
     def test_build(self):
+        from sgl_nvidia_mega.common.host import BINDING_MODULE
         from sgl_nvidia_mega.qwen3_8.runtime import attention
 
-        binding = types.ModuleType("sglang.srt.kernel_plugins.nvidia.binding")
+        binding = types.ModuleType(BINDING_MODULE)
         agreed = []
         binding.megakernel_agree = lambda reason, what: agreed.append((reason, what))
         with mock.patch.dict(sys.modules, {binding.__name__: binding}):
@@ -1679,7 +1668,7 @@ class TestOwnUcache(unittest.TestCase):
 
     def test_binding_protocols(self):
         try:
-            from sgl_nvidia_mega._sglang_spec import (
+            from sglang.kernels.plugin_kernels.megakernel.spec import (
                 SupportsRecurrentCommit,
                 SupportsStateSlotReset,
             )
@@ -1746,13 +1735,11 @@ class TestSpecs(unittest.TestCase):
 
         self.assertIn("forward", spec.SPEC.name)
         self.assertIn("draft", spec.DRAFT_SPEC.name)
-        self.assertIsNone(getattr(spec.DRAFT_SPEC, "prepare", None))
-        if "prepare" in spec.MegakernelSpec.__struct_fields__:
-            self.assertIs(spec.SPEC.prepare, runtime.prepare)
-        if "prefill_graph" in spec.MegakernelSpec.__struct_fields__:
-            # breakable prefill graphs may capture both prefill bodies
-            self.assertTrue(spec.SPEC.prefill_graph)
-            self.assertTrue(spec.DRAFT_SPEC.prefill_graph)
+        self.assertIsNone(spec.DRAFT_SPEC.prepare)
+        self.assertIs(spec.SPEC.prepare, runtime.prepare)
+        self.assertEqual(spec.SPEC.binding, "eagle_hybrid")
+        self.assertTrue(spec.SPEC.prefill_graph)
+        self.assertTrue(spec.DRAFT_SPEC.prefill_graph)
 
 
 class _LogitsOutput:  # the fake LogitsProcessorOutput
@@ -1890,7 +1877,7 @@ class TestPrefillBody(unittest.TestCase):
         self.assertIsNone(self.body(target, _Mode.EXTEND, 8, inputs_embeds="slot"))
 
     def test_draft_forward_body_returns_the_streams(self):
-        from sgl_nvidia_mega._sglang_spec import Step
+        from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
         ex = _executor(draft=True)
         ex.prefill_graph = True
@@ -1924,7 +1911,7 @@ class TestPrefillBody(unittest.TestCase):
     def test_draft_capture_logs_its_engagement(self):
         from unittest import mock
 
-        from sgl_nvidia_mega._sglang_spec import Step
+        from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
         ex = _executor(draft=True)
         ex.prefill_graph = True
@@ -1957,7 +1944,7 @@ class TestPrefillBody(unittest.TestCase):
     def run_draft(self, ex, mode=_Mode.EXTEND, breakable=False):
         from unittest import mock
 
-        from sgl_nvidia_mega._sglang_spec import Step
+        from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
         logits = types.ModuleType("sglang.srt.layers.logits_processor")
         logits.LogitsProcessorOutput = _LogitsOutput
@@ -2113,7 +2100,9 @@ class TestPrefillBody(unittest.TestCase):
         context.get_server_args = lambda: SimpleNamespace()
         views = types.ModuleType("sglang.srt.arg_groups.model_override_base")
         views.resolved_view = lambda args: args
-        binding = types.ModuleType("sglang.srt.kernel_plugins.nvidia.binding")
+        from sgl_nvidia_mega.common.host import BINDING_MODULE
+
+        binding = types.ModuleType(BINDING_MODULE)
         agreed = []
         binding.megakernel_agree = lambda reason, what: agreed.append((reason, what))
         ctx = SimpleNamespace(widths=(4, 8), binding=None, tokens_per_request=4)
@@ -2154,7 +2143,7 @@ class TestPrefillBody(unittest.TestCase):
     def run_prefill(self, ex, breakable=False):
         from unittest import mock
 
-        from sgl_nvidia_mega._sglang_spec import Step
+        from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
         logits = types.ModuleType("sglang.srt.layers.logits_processor")
         logits.LogitsProcessorOutput = _LogitsOutput
@@ -2190,7 +2179,7 @@ class TestPrefillBody(unittest.TestCase):
         )
 
     def test_forward_body_sets_the_streams(self):
-        from sgl_nvidia_mega._sglang_spec import Step
+        from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
         ex = _executor()
         ex.prefill_graph = True
@@ -2277,7 +2266,8 @@ class TestLayerLoopInGraph(unittest.TestCase):
         return call
 
     def run_loop(self, graph):
-        from sgl_nvidia_mega._sglang_spec import Step
+        from sglang.kernels.plugin_kernels.megakernel.spec import Step
+
         from sgl_nvidia_mega.qwen3_8.runtime.state import StepState
 
         layers = (_PleLayer("ple0"), _PleLayer("ple1"), _PleLayer(None))
@@ -2975,7 +2965,9 @@ class TestQsaDraft(unittest.TestCase):
         context.get_spec = lambda: SimpleNamespace(
             speculative_num_steps=cfg["steps"], speculative_eagle_topk=cfg["topk"]
         )
-        binding = types.ModuleType("sglang.srt.kernel_plugins.nvidia.binding")
+        from sgl_nvidia_mega.common.host import BINDING_MODULE
+
+        binding = types.ModuleType(BINDING_MODULE)
         agreed = []
         binding.megakernel_agree = lambda reason, what: agreed.append((reason, what))
         model = _model((_Linear, _Attention))

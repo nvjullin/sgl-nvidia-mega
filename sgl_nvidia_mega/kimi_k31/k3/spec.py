@@ -9,16 +9,14 @@ from typing import TYPE_CHECKING, Any, cast
 
 from sglang.srt.runtime_context import get_model
 
-from sgl_nvidia_mega import _sglang_spec as _host_spec
-from sgl_nvidia_mega._sglang_spec import (
-    launch_options,
-    make_requirements,
-    provider_api_version,
+from sgl_nvidia_mega.common.spec import (
+    API_VERSION,
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
 )
 from sgl_nvidia_mega.kimi_k31.k3._host import (  # noqa: E402
     BuildContext,
     BuiltMegakernel,
-    MegakernelSpec,
     Numerics,
     NumericsKind,
     Step,
@@ -29,34 +27,16 @@ if TYPE_CHECKING:
     from sgl_nvidia_mega.kimi_k31.k3._host import PreparationView
 
 WIDTHS = (1, 2, 3, 4, 5, 6, 7, 8, 16, 32, 64)
-# Keep this independent of the host constant so find_spec rejects incompatibility: the
-# built objects offer API 2's optional EAGLE entries and graph_variants (all None) and
-# read no verify sampling penalties (API 3 changed only those), so a host with API 3
-# (it defines VerifyPenaltiesView) gets 3, one with API 2 (it defines ENTRIES) gets 2,
-# an older one 1.
-REQUIRED_MEGAKERNEL_API_VERSION = (
-    provider_api_version()
-    if hasattr(_host_spec, "VerifyLogitBiasView")
-    or (
-        hasattr(_host_spec, "SpeculativeRuntimeHooks")
-        and not hasattr(_host_spec, "PostVerifyStrategy")
-    )
-    else 3
-    if hasattr(_host_spec, "VerifyPenaltiesView")
-    else 2
-    if hasattr(_host_spec, "ENTRIES")
-    else 1
-)
 
 # Names read from SGLang internals. A contract test checks these before GPU use.
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "server_args",
+        "device_targets",
         "BuildContext",
         "BuiltMegakernel",
-        "MegakernelSpec",
         "Numerics",
         "NumericsKind",
-        "Requirements",
         "Step",
         "TOLERANCE",
         "binding",
@@ -68,7 +48,7 @@ SGLANG_READS = {
         "view",
         "widths",
     ),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
         "PreparationView",
     ),
     "srt/runtime_context.py": ("get_model",),
@@ -263,30 +243,28 @@ def _build(model: Any, hf_config: Any, context: BuildContext) -> _Built:
     return _Built(model, resources, widths)
 
 
-SPEC = MegakernelSpec(
+SPEC = NvidiaMegakernelSpec(
     name="Kimi K3 packed-MXFP4",
-    **launch_options(
-        make_requirements(
-            # sm_100: GB200/B200; the kernels JIT for the live arch (sm_100a), no kernel change
-            device_targets=frozenset({"sm_100", "sm_103"}),
-            tp_sizes=frozenset({8, 16}),
-            resident_blocks=resident_blocks(),  # 152, or 148 with "sm148" in SGLANG_NVIDIA_MEGAKERNEL_SLOTS
-            dtypes=frozenset({"bfloat16"}),
-            decode_graph_backends=frozenset({"full"}),
-            server_args={
-                "kv_cache_dtype": frozenset({"fp8_e4m3"}),
-                "moe_runner_backend": frozenset({"flashinfer_mxfp4"}),
-                "flashinfer_mxfp4_moe_precision": frozenset({"default"}),
-                "prefill_attention_backend": frozenset({"trtllm_mla"}),
-                "decode_attention_backend": frozenset({"trtllm_mla"}),
-                "page_size": frozenset({64}),
-                "dp_size": frozenset({1}),
-                "enable_unified_memory": frozenset({False}),
-                "enable_page_major_kv_layout": frozenset({False}),
-            },
-            hf_config={"language_only": True, "encoder_only": False},
-        ),
-        "nnodes",
+    requires=NvidiaRequirements(
+        # sm_100: GB200/B200; the kernels JIT for the live arch (sm_100a), no kernel change
+        device_targets=frozenset({"sm_100", "sm_103"}),
+        tp_sizes=frozenset({8, 16}),
+        resident_blocks=resident_blocks(),  # 152, or 148 with "sm148" in SGLANG_NVIDIA_MEGAKERNEL_SLOTS
+        dtypes=frozenset({"bfloat16"}),
+        decode_graph_backends=frozenset({"full"}),
+        server_args={
+            "nnodes": frozenset(),
+            "kv_cache_dtype": frozenset({"fp8_e4m3"}),
+            "moe_runner_backend": frozenset({"flashinfer_mxfp4"}),
+            "flashinfer_mxfp4_moe_precision": frozenset({"default"}),
+            "prefill_attention_backend": frozenset({"trtllm_mla"}),
+            "decode_attention_backend": frozenset({"trtllm_mla"}),
+            "page_size": frozenset({64}),
+            "dp_size": frozenset({1}),
+            "enable_unified_memory": frozenset({False}),
+            "enable_page_major_kv_layout": frozenset({False}),
+        },
+        hf_config={"language_only": True, "encoder_only": False},
     ),
     numerics=Numerics(
         kind=NumericsKind.TOLERANCE,
@@ -295,7 +273,7 @@ SPEC = MegakernelSpec(
     max_rows=max(WIDTHS),
     build=_build,
     prepare=_prepare,
-    api_version=REQUIRED_MEGAKERNEL_API_VERSION,
+    api_version=API_VERSION,
     model_disable_reasons=_model_disable_reasons,
     config_disable_reasons=_config_disable_reasons,
 )

@@ -115,18 +115,12 @@ SGLANG_MIRRORS = {
     ),
     # the attention as served (qkv_proj, gated attention, o_proj), with the output projection's all-reduce skipped
     # sgl-project/sglang#52182 adds SM90-only fused attention (glue returns None elsewhere).
-    "srt/models/muse_spark.py:MuseSpark1xAttention.forward": (
-        "68d6e28fc80defe8",
-        "b0c79fc5de18b7f3",
-    ),
+    "srt/models/muse_spark.py:MuseSpark1xAttention.forward": "93decb74e77ceb62",
     # the two boundaries, on the owned rows with the launch configuration SGLang picks for M rows
     "kernels/ops/layernorm/muse_spark_norm_residual.py:FusedPostNormResidualPreNorm.forward_jit": "3878afc5a00035cb",
     # pooler, router on the side stream, routed top-8 and the expert call with the prepared input
     # sgl-project/sglang#52182 adds SM90-only SP expert paths and projection slicing.
-    "srt/models/muse_spark.py:MuseSpark1xMoE._forward_experts": (
-        "04c56c86a0d682b6",
-        "2db2074831f3a957",
-    ),
+    "srt/models/muse_spark.py:MuseSpark1xMoE._forward_experts": "a9cc153fab814237",
     "srt/models/muse_spark.py:MuseSpark1xMoE._routing_op": "e7ed728a5c049f72",
     # unpooler
     # sgl-project/sglang#52182 adds SM90-only sliced projections (glue returns None elsewhere).

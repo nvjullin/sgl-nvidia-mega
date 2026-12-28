@@ -42,7 +42,7 @@ from sgl_nvidia_mega.glm5_3.runtime.compile import compile_cached, cu_stream
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
         "kv_pool",
         "get_key_buffer",
         "get_index_k_with_scale_buffer",

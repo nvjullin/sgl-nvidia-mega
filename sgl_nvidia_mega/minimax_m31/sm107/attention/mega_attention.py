@@ -6,7 +6,11 @@ norms and RoPE, the new K/V/KI cache rows, the indexer's page scores and top-16 
 sparse attention and its combine, the output projection, its TP4 all-reduce, the residual
 add and the post-attention RMSNorm.
 
-One request of eight physical rows (Q=1-8 as the last Q valid rows). Every CTA streams its
+The verify rows of one request (eight physical rows, Q=1-8 as the last Q valid rows) or, in
+the sixteen-row build, of two requests (rows 0-7 and 8-15, each with its own KV length and
+page-table row): every weight tile streams once for all rows, while the indexer scores, the
+top-16 pages and the attention stay per request and every row's result is exactly that of a
+one-request call. Every CTA streams its
 static item sequence through a shared-memory page ring and hands work to the others through
 epoch-tagged records in the layer's arena, zeroed once. The TP4 reduction is a Lamport
 mailbox in a multicast workspace every layer shares; calls sharing it run in stream order.
@@ -30,6 +34,19 @@ KERNEL_ROOT = Path(__file__).resolve().parent / "kernel"
 ROOTS = (KERNEL_ROOT / "mega_attention", KERNEL_ROOT)
 
 ROWS, HIDDEN, HEAD_DIM, HEADS, PAGE, TOPK = 8, 6144, 128, 16, 128, 16
+# the builds: one request's verify rows, or two requests'
+BUILD_ROWS = (8, 16)
+# two requests' grid before its extra CTAs (ring_config.cuh: 128 + two sets of 12 head
+# finishers + 16 TOPK CTAs)
+SIXTEEN_ROW_BASE_GRID = 168
+
+
+def sixteen_row_extra_ctas(sms: int) -> int:
+    """The sixteen-row build's CTAs past its base grid (MEGA_ATTN_EXTRA_CTAS), which only
+    take NORM, PROJ and SCORE work: every other SM of a GPU with ``sms`` SMs."""
+    return max(0, sms - SIXTEEN_ROW_BASE_GRID)
+
+
 PROJECTION_ROWS = 2560  # 16 Q heads | K | V | indexer Q | indexer K per rank
 O_PROJ_K = HEADS * HEAD_DIM
 TILE_ROWS, TILE_K = 16, 2048
@@ -85,6 +102,7 @@ FIELDS = (
     ("ki_scale_stride", "i64"),
     ("kv_indices", "ptr"),
     ("indexer_table", "ptr"),
+    ("table_stride", "i64"),
     ("q_out", "ptr"),
     ("qi_out", "ptr"),
     ("kv_block_indexes", "ptr"),
@@ -118,19 +136,20 @@ CONSTANTS = (
     ("threads", "kBlock"),
     ("smem_bytes", "kDynamicSmemAlloc"),
     ("arena_bytes", "arena::kBytes"),
-    ("workspace_bytes", f"{MAILBOX}::kWorkspaceBytes"),
-    ("payload_offset", f"{MAILBOX}::kPayloadOffset"),
-    ("payload_bytes", f"{MAILBOX}::kPayloadBytes"),
-    ("publish_offset", f"{MAILBOX}::kPublishEpochOffset"),
-    ("consume_offset", f"{MAILBOX}::kConsumeEpochOffset"),
-    ("mailbox_empty", f"{MAILBOX}::kEmpty"),
+    ("workspace_bytes", "mailbox::kWorkspaceBytes"),
+    ("payload_offset", "mailbox::kPayloadOffset"),
+    ("payload_bytes", "mailbox::kPayloadBytes"),
+    ("publish_offset", "mailbox::kPublishOffset"),
+    ("consume_offset", "mailbox::kConsumeOffset"),
+    ("mailbox_empty", "mailbox::kEmpty"),
 )
 _LAYOUT = "\n".join(
     [f"    (long long)({expression})," for _, expression in CONSTANTS]
     + [f"    (long long)offsetof(Params, {name})," for name, _ in FIELDS]
 )
 # The kernel's production instantiation (the one with every wait bounded is not built), then
-# the layout and constants the host reads, with the TP4 mailbox of tp4_mailbox_layout.hpp
+# the layout and constants the host reads; the one-request build's TP4 mailbox is exactly
+# tp4_mailbox_layout.hpp's
 SOURCE = f"""#include "include/sm100/kernel/attn_ring_kernel.cuh"
 #include <cstddef>
 #include "common/kernel/include/tp4_mailbox_layout.hpp"
@@ -138,6 +157,11 @@ namespace attn_ring {{
 template __global__ void attn_ring_kernel<false>(const __grid_constant__ Params);
 static_assert({MAILBOX}::kGenerationCount == mailbox::kGenerations);
 static_assert({MAILBOX}::kClusterCtas == mailbox::kOwnersPerToken);
+static_assert(mailbox::kPayloadOffset == {MAILBOX}::kPayloadOffset);
+static_assert(kRequests > 1 || (mailbox::kPayloadBytes == {MAILBOX}::kPayloadBytes &&
+                                mailbox::kPublishOffset == {MAILBOX}::kPublishEpochOffset &&
+                                mailbox::kConsumeOffset == {MAILBOX}::kConsumeEpochOffset &&
+                                mailbox::kWorkspaceBytes == {MAILBOX}::kWorkspaceBytes));
 extern "C" __device__ long long minimax_m31_mega_attention_layout[] = {{
 {_LAYOUT}
 }};
@@ -164,12 +188,27 @@ class Layout:
 
 
 class Kernel:
-    """The compiled kernel and its layout."""
+    """The compiled kernel of one build (``rows``: 8 or 16) and its layout."""
 
-    def __init__(self, device: torch.device, wait_timeout_ns: int):
+    def __init__(
+        self,
+        device: torch.device,
+        wait_timeout_ns: int,
+        rows: int = ROWS,
+    ):
+        if rows not in BUILD_ROWS:
+            raise ValueError(f"rows must be one of {BUILD_ROWS}")
+        self.rows = rows
+        sms = torch.cuda.get_device_properties(device).multi_processor_count
         options = (
             *OPTIONS,
             f"-DMEGA_ATTENTION_WAIT_TIMEOUT_NS={int(wait_timeout_ns)}ull",
+            *((f"-DMEGA_ATTN_REQUESTS={rows // ROWS}",) if rows != ROWS else ()),
+            *(
+                (f"-DMEGA_ATTN_EXTRA_CTAS={sixteen_row_extra_ctas(sms)}",)
+                if rows != ROWS
+                else ()
+            ),
         )
         cubin = nvcc.compile_cubin(
             "minimax_m31_mega_attention",
@@ -201,23 +240,29 @@ class Kernel:
 
 
 @cache
-def load_kernel(device_index: int, wait_timeout_ns: int = 0) -> Kernel:
-    """Compile (or read from the cache) and load the kernel for this device; a wait on
-    another rank traps after ``wait_timeout_ns`` (0: never)."""
+def load_kernel(
+    device_index: int,
+    wait_timeout_ns: int = 0,
+    rows: int = ROWS,
+) -> Kernel:
+    """Compile (or read from the cache) and load the ``rows``-row build for this device; a
+    wait on another rank traps after ``wait_timeout_ns`` (0: never)."""
     device = torch.device("cuda", device_index)
     with torch.cuda.device(device):
         torch.zeros(1, device=device)  # make the primary context current
-        return Kernel(device, wait_timeout_ns)
+        return Kernel(device, wait_timeout_ns, rows)
 
 
-def create_workspace(group, device, wait_timeout_ns: int = 0) -> host.Arena:
-    """The TP4 multicast workspace every layer shares; collective. Zeroed, with the mailbox
-    slots set to the Lamport sentinel (BF16 negative zero). ``wait_timeout_ns`` is the
-    layers' (the layout is read from their kernel)."""
+def create_workspace(
+    group, device, wait_timeout_ns: int = 0, rows: int = ROWS
+) -> host.Arena:
+    """The TP4 multicast workspace every layer of the ``rows``-row build shares;
+    collective. Zeroed, with the mailbox slots set to the Lamport sentinel (BF16 negative
+    zero). ``wait_timeout_ns`` is the layers' (the layout is read from their kernel)."""
     device = host.cuda_device(device)
     layout = host.agree(
         group,
-        lambda: load_kernel(device.index, wait_timeout_ns).layout,
+        lambda: load_kernel(device.index, wait_timeout_ns, rows).layout,
         "building MegaAttention",
     )
 
@@ -234,11 +279,12 @@ def create_workspace(group, device, wait_timeout_ns: int = 0) -> host.Arena:
     return arena
 
 
-def new_arena(device, wait_timeout_ns: int = 0) -> torch.Tensor:
-    """One layer's zeroed hand-off records, kept by every MegaAttention of the layer;
-    ``wait_timeout_ns`` is the layer's (the size is read from its kernel)."""
+def new_arena(device, wait_timeout_ns: int = 0, rows: int = ROWS) -> torch.Tensor:
+    """One layer's zeroed hand-off records, kept by every MegaAttention of the layer's
+    ``rows``-row build; ``wait_timeout_ns`` is the layer's (the size is read from its
+    kernel)."""
     device = host.cuda_device(device)
-    layout = load_kernel(device.index, wait_timeout_ns).layout
+    layout = load_kernel(device.index, wait_timeout_ns, rows).layout
     return torch.zeros(layout.arena_bytes, dtype=torch.uint8, device=device)
 
 
@@ -276,35 +322,41 @@ class AttentionCache:
 
 @dataclass
 class AttentionStep:
-    """Graph-stable step inputs shared by every layer, rewritten before each replay."""
+    """Graph-stable step inputs shared by every layer, rewritten before each replay; R
+    requests of eight rows (R = rows / 8)."""
 
-    positions: torch.Tensor  # int64 [8]
-    # int64 [8]: cache slot (page * 128 + row), -1 for padding
+    positions: torch.Tensor  # int64 [rows]
+    # int64 [rows]: cache slot (page * 128 + row), -1 for padding
     slot_mapping: torch.Tensor
-    # int32 [1]: cached tokens including the step's rows, in [8, 128 * S]; the kernel
-    # reads it on device (graph replays), so the caller keeps it inside the page tables
+    # int32 [R]: each request's cached tokens including its step rows, in [8, 128 * S];
+    # the kernel reads them on device (graph replays), so the caller keeps them inside
+    # the page tables
     kv_len: torch.Tensor
-    kv_indices: torch.Tensor  # int32 [1, S]: logical -> physical page (attention)
-    page_table: torch.Tensor  # int32 [>= S]: logical -> physical page (indexer)
+    # int32 [R, S]: logical -> physical page (attention), one row a request
+    kv_indices: torch.Tensor
+    # int32 [>= (R - 1) S + S]: logical -> physical page (indexer), request r's row at
+    # r * S (kv_indices' row stride)
+    page_table: torch.Tensor
     cos_sin: (
         torch.Tensor
     )  # bf16 [positions, 64]: cos (32) | sin (32) of the rotary dims
 
 
 class AttentionScratch:
-    """The attention's quantized Q / QI / output rows and selected pages; written by every
-    call, so the layers, which run in stream order, may share one."""
+    """The attention's quantized Q / QI / output rows and selected pages of a ``rows``-row
+    build; written by every call, so the layers, which run in stream order, may share
+    one."""
 
-    def __init__(self, device):
+    def __init__(self, device, rows: int = ROWS):
         device = host.cuda_device(device)
         fp8 = torch.float8_e4m3fn
-        self.q = torch.empty((ROWS, HEADS, HEAD_DIM), dtype=fp8, device=device)
-        self.qi = torch.empty((ROWS, HEAD_DIM), dtype=fp8, device=device)
-        self.o = torch.empty((ROWS, HEADS, HEAD_DIM), dtype=fp8, device=device)
+        self.q = torch.empty((rows, HEADS, HEAD_DIM), dtype=fp8, device=device)
+        self.qi = torch.empty((rows, HEAD_DIM), dtype=fp8, device=device)
+        self.o = torch.empty((rows, HEADS, HEAD_DIM), dtype=fp8, device=device)
         # UE8M0 scale of (head, row, 32-element group) at head * 512 + row * 16 + group
         self.o_sf = torch.empty(HEADS * 512, dtype=torch.uint8, device=device)
         self.kv_block_indexes = torch.full(
-            (ROWS, 1, TOPK), -1, dtype=torch.int32, device=device
+            (rows, 1, TOPK), -1, dtype=torch.int32, device=device
         )
 
     def tensors(self) -> list[torch.Tensor]:
@@ -343,7 +395,7 @@ def _check_cache(
 class MegaAttention:
     """One layer's attention bound to its weights, cache, the shared step inputs and scratch,
     its input rows and its outputs (the attention residual and the post-attention norm, BF16
-    [8, 6144]); ``run`` enqueues it."""
+    [rows, 6144]; rows 8 or 16 picks the build); ``run`` enqueues it."""
 
     def __init__(
         self,
@@ -369,7 +421,12 @@ class MegaAttention:
         """``wait_timeout_ns``: a wait on another rank traps after this long (0: never).
         ``arena``: the layer's zeroed hand-off records (``new_arena``), else allocated."""
         device = workspace.device
-        self.kernel = kernel = load_kernel(device.index, wait_timeout_ns)
+        rows = int(layer_input.shape[0]) if layer_input.dim() == 2 else -1
+        if rows not in BUILD_ROWS:
+            raise ValueError(
+                f"layer_input must hold {' or '.join(map(str, BUILD_ROWS))} rows"
+            )
+        self.kernel = kernel = load_kernel(device.index, wait_timeout_ns, rows)
         layout = kernel.layout
         _check(
             weights,
@@ -380,6 +437,7 @@ class MegaAttention:
             attention_residual,
             post_attention_norm,
             device,
+            rows,
         )
         for value in (
             sm_scale,
@@ -397,7 +455,7 @@ class MegaAttention:
         self.workspace = workspace
         # rank-private hand-off records; every call advances their epochs
         if arena is None:
-            arena = new_arena(device, wait_timeout_ns)
+            arena = new_arena(device, wait_timeout_ns, rows)
         host.check_tensor(arena, "arena", torch.uint8, (layout.arena_bytes,), device)
         self.arena = arena
         # the descriptors and pointers hold these addresses
@@ -435,6 +493,7 @@ class MegaAttention:
             },
             "kv_indices": step.kv_indices.data_ptr(),
             "indexer_table": step.page_table.data_ptr(),
+            "table_stride": step.kv_indices.stride(0),
             "q_out": scratch.q.data_ptr(),
             "qi_out": scratch.qi.data_ptr(),
             "kv_block_indexes": scratch.kv_block_indexes.data_ptr(),
@@ -532,8 +591,10 @@ def _check(
     attention_residual,
     post_attention_norm,
     device,
+    rows: int = ROWS,
 ) -> None:
-    """The operand contract the kernel relies on."""
+    """The operand contract the ``rows``-row build relies on."""
+    requests = rows // ROWS
     fp8, u8, bf16 = torch.float8_e4m3fn, torch.uint8, torch.bfloat16
     host.check_tensor(
         weights.projection, "projection", fp8, (PROJECTION_ROWS, HIDDEN), device
@@ -572,24 +633,26 @@ def _check(
         if tensor.device != device:
             raise ValueError(f"{name} must be on {device}")
         _check_cache(name, tensor, row_bytes, page_bytes, pages)
-    host.check_tensor(step.positions, "positions", torch.int64, (ROWS,), device)
-    host.check_tensor(step.slot_mapping, "slot_mapping", torch.int64, (ROWS,), device)
-    host.check_tensor(step.kv_len, "kv_len", torch.int32, (1,), device)
-    host.check_tensor(step.kv_indices, "kv_indices", torch.int32, (1, -1), device)
+    host.check_tensor(step.positions, "positions", torch.int64, (rows,), device)
+    host.check_tensor(step.slot_mapping, "slot_mapping", torch.int64, (rows,), device)
+    host.check_tensor(step.kv_len, "kv_len", torch.int32, (requests,), device)
+    host.check_tensor(
+        step.kv_indices, "kv_indices", torch.int32, (requests, -1), device
+    )
     host.check_tensor(step.page_table, "page_table", torch.int32, (-1,), device)
     host.check_tensor(step.cos_sin, "cos_sin", bf16, (-1, 64), device)
     if not 0 < step.kv_indices.shape[1] <= MAX_PAGES:
         raise ValueError(f"kv_indices must cover 1 to {MAX_PAGES} pages")
-    if step.page_table.numel() < step.kv_indices.shape[1]:
-        raise ValueError("page_table must cover every logical KV page")
-    host.check_tensor(scratch.q, "q", fp8, (ROWS, HEADS, HEAD_DIM), device)
-    host.check_tensor(scratch.qi, "qi", fp8, (ROWS, HEAD_DIM), device)
-    host.check_tensor(scratch.o, "output", fp8, (ROWS, HEADS, HEAD_DIM), device)
+    if step.page_table.numel() < step.kv_indices.numel():
+        raise ValueError("page_table must cover every request's logical KV pages")
+    host.check_tensor(scratch.q, "q", fp8, (rows, HEADS, HEAD_DIM), device)
+    host.check_tensor(scratch.qi, "qi", fp8, (rows, HEAD_DIM), device)
+    host.check_tensor(scratch.o, "output", fp8, (rows, HEADS, HEAD_DIM), device)
     host.check_tensor(
         scratch.kv_block_indexes,
         "kv_block_indexes",
         torch.int32,
-        (ROWS, 1, TOPK),
+        (rows, 1, TOPK),
         device,
     )
     if (
@@ -605,7 +668,7 @@ def _check(
         ("attention_residual", attention_residual),
         ("post_attention_norm", post_attention_norm),
     ):
-        host.check_tensor(tensor, name, bf16, (ROWS, HIDDEN), device)
+        host.check_tensor(tensor, name, bf16, (rows, HIDDEN), device)
     outputs = [*scratch.tensors(), attention_residual, post_attention_norm]
     inputs = [layer_input, step.positions, step.slot_mapping, step.cos_sin]
     if any(

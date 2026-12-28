@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 
 #include "include/sm100/collective/op_combine_allreduce.cuh"
+#include "include/sm100/collective/op_grouped.cuh"
 #include "include/sm100/collective/op_routed_down.cuh"
 #include "include/sm100/collective/op_routed_upgate.cuh"
 #include "include/sm100/collective/op_router_pack.cuh"
@@ -13,9 +14,10 @@
 #include "src/moe_token_parallel.hpp"
 
 namespace mega_moe::token_parallel {
-// One persistent cooperative launch: 128 routed CTAs (token x top-k x slab)
-// and 16 shared CTAs. Router jobs run on routed CTAs 8..103 before their own
-// expert work; the first eight routed CTAs also pack one token's input.
+// One persistent cooperative launch: kRouted routed CTAs (token x top-k x
+// slab; grouped: expert group x slab) and 16 shared CTAs. Router jobs run on
+// routed CTAs T..T+95 before their own expert work; the first T routed CTAs
+// also pack one token's input.
 __global__ __launch_bounds__(kThreads, 1) void moe_kernel(const __grid_constant__ KernelArgs k) {
   extern __shared__ __align__(1024) uint8_t smem[];
   auto const &a = k.a;
@@ -48,8 +50,8 @@ __global__ __launch_bounds__(kThreads, 1) void moe_kernel(const __grid_constant_
   }
   // Router pages depend on nothing: router jobs stage weights and BF16 token
   // vectors at entry, overlapping the startup join and TMEM allocation.
-  if (role >= 8 && role < 8 + kRouterJobs && tid >= kConsumers)
-    produce_router_early(smem, k, role - 8, tid - kConsumers);
+  if (role >= kRouterFirst && role < kRouterFirst + kRouterJobs && tid >= kConsumers)
+    produce_router_early(smem, k, role - kRouterFirst, tid - kConsumers);
   Ring const ring = make_ring(smem);
   if (role < kRouted) {
     if (tid < kUpgateMegaSlots) {
@@ -65,12 +67,18 @@ __global__ __launch_bounds__(kThreads, 1) void moe_kernel(const __grid_constant_
       if (tid == 0)
         init_bar(smem_address(smem + kUpgateScalesBar), 1);
     }
-    if (tid < 3)
+    if (tid < kMaxFc1Tiles)
       init_bar(smem_address(smem + kUpgateTileReady + tid * 8), 1);
+    if (kGrouped && tid >= 32 && tid < 32 + 2 * kAccRing)
+      init_bar(smem_address(smem + kAccFull + (tid - 32) * 8), tid < 32 + kAccRing ? 1 : 4);
+    if (kGrouped && tid >= 32 + 2 * kAccRing && tid < 33 + 2 * kAccRing + kFc2Buffers)
+      init_bar(smem_address(smem + kBReady + (tid - 32 - 2 * kAccRing) * 8), 1);
     if (tid == 4)
       init_bar(smem_address(smem + kRouteBar), 1);
     if (tid == 7)
       init_bar(smem_address(smem + kSharedSeenBar), 1);
+    if (kGrouped && tid == 5)
+      init_bar(smem_address(smem + kGroupBar), 1);
     if (tid >= 8 && tid < 8 + kDownSlots) {
       int const s = tid - 8;
       init_bar(smem_address(smem + kOvFull + s * 8), 1);
@@ -80,14 +88,14 @@ __global__ __launch_bounds__(kThreads, 1) void moe_kernel(const __grid_constant_
       if (s < 3)
         init_bar(smem_address(smem + kOvRetired + s * 8), 1);
     }
-    if (tid < kUpgateMegaSlots || tid < 3 || tid == 4 || tid == 7 ||
-        (tid >= 8 && tid < 8 + kDownSlots))
+    if (tid < kUpgateMegaSlots || tid < kMaxFc1Tiles || tid == 4 || tid == 5 || tid == 7 ||
+        (tid >= 8 && tid < 8 + kDownSlots) || (kGrouped && tid >= 32 && tid < 64))
       asm volatile("fence.mbarrier_init.release.cluster;" ::: "memory");
   }
   // A router job's consumer warps run it before the startup join: its pages
   // were requested at entry and it needs only its own generation snapshot.
-  if (role >= 8 && role < 8 + kRouterJobs && tid < kConsumers)
-    op_router_prejoin(smem, a, role - 8, tid);
+  if (role >= kRouterFirst && role < kRouterFirst + kRouterJobs && tid < kConsumers)
+    op_router_prejoin(smem, a, role - kRouterFirst, tid);
   // One launch per call advances the completion generation exactly once:
   // the final combine arrival publishes ready = this call's generation, and
   // the next call is ordered after it by the stream's kernel boundary. Every
@@ -97,7 +105,7 @@ __global__ __launch_bounds__(kThreads, 1) void moe_kernel(const __grid_constant_
     uint32_t const generation = load_relaxed_gpu(a.ready[a.rank]) + 1u;
     *reinterpret_cast<uint32_t *>(smem + 8) = generation;
     *reinterpret_cast<uint32_t *>(smem + 12) =
-        role < kRouted && selected(role) == 0 ? generation : 0u;
+        role < kRouted && combine_owner(role) ? generation : 0u;
   }
   // Shared up/gate advances a private sixteen-ticket generation. The counter
   // persists across calls; no caller-side clearing is required.
@@ -134,24 +142,47 @@ __global__ __launch_bounds__(kThreads, 1) void moe_kernel(const __grid_constant_
   if (c.produces()) {
     if (role < kRouted) {
       select_routes(c, a, role, route_bias);
-      produce_routed_upgate(c, k, role);
-      // FC2 streams into retiring FC1 slots without a CTA-wide reset.
-      if (c.producer.ptid == 0)
-        produce_down_overlap(c, k, role);
+      if constexpr (kGrouped) {
+        if (c.producer.ptid < 32)
+          build_plan(c, a, role);
+        wait_group();
+        if (c.producer.ptid == 0) {
+          produce_grouped_fc1(c, k, role);
+          // FC2 streams into retiring FC1 slots without a CTA-wide reset.
+          produce_grouped_fc2(c, k);
+        } else if (c.producer.ptid >= 32 && c.producer.ptid < 64)
+          issue_grouped(c, a);
+      } else {
+        produce_routed_upgate(c, k, role);
+        // FC2 streams into retiring FC1 slots without a CTA-wide reset.
+        if (c.producer.ptid == 0)
+          produce_down_overlap(c, k, role);
+      }
     } else {
       produce_shared_upgate(c, k, role);
       produce_shared_down(c, k, role);
     }
   } else {
-    if (role < 8)
+    if (role < T)
       op_input_pack(c, a, role, input_load);
     if (role < kRouted) {
-      op_routed_upgate(c, a, role);
-      op_routed_down_overlap(c, a, role);
-      if (selected(role) == 0) {
-        c.comm_epoch = *reinterpret_cast<uint32_t *>(smem + 12);
-        c.shared_down = shared_partials(a);
-        op_combine_allreduce(c, a, token(role), slab(role));
+      if constexpr (kGrouped) {
+        wait_group();
+        consume_grouped_fc1(c, a, role);
+        consume_grouped_fc2(c, a, role);
+        if (combine_owner(role)) {
+          c.comm_epoch = *reinterpret_cast<uint32_t *>(smem + 12);
+          c.shared_down = shared_partials(a);
+          op_combine_grouped(c, a, select_token(role), owner_part(role));
+        }
+      } else {
+        op_routed_upgate(c, a, role);
+        op_routed_down_overlap(c, a, role);
+        if (selected(role) == 0) {
+          c.comm_epoch = *reinterpret_cast<uint32_t *>(smem + 12);
+          c.shared_down = shared_partials(a);
+          op_combine_allreduce(c, a, token(role), slab(role));
+        }
       }
     } else {
       op_shared_upgate(c, a, role);
@@ -219,13 +250,13 @@ cudaError_t encode_maps(Args const &a, Maps *maps) {
     // sixteen unused native rows with zero instead of fetching the next CTA's.
     uint64_t dims[5] = {128, 48, 2, kShared, H / 128};
     uint64_t strides[4] = {H, uint64_t(H) * I, 48u * H, 128};
-    uint32_t box[5] = {128, 64, 2, 1, kSharedGuPagesPerSlot};
+    uint32_t box[5] = {128, 64, 2, 1, uint32_t(kSharedGuPagesPerSlot)};
     check(encode(&maps->map[SharedFc1Value], 5, a.shared_fc1, dims, strides, box,
                  CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B));
   }
   {
     uint64_t dims[3] = {128, T, H / 128}, strides[2] = {H, 128};
-    uint32_t box[3] = {128, T, kSharedGuPagesPerSlot};
+    uint32_t box[3] = {128, T, uint32_t(kSharedGuPagesPerSlot)};
     check(encode(&maps->map[SharedInputValue], 3, a.shared_input, dims, strides, box,
                  CU_TENSOR_MAP_SWIZZLE_128B, CU_TENSOR_MAP_L2_PROMOTION_L2_256B));
   }
@@ -236,7 +267,7 @@ cudaError_t encode_maps(Args const &a, Maps *maps) {
                  CU_TENSOR_MAP_L2_PROMOTION_L2_256B));
   };
   encode_down(SharedFc2Value, a.shared_fc2, H, 128);
-  encode_down(SharedMidValue, a.shared_mid, T, 8);
+  encode_down(SharedMidValue, a.shared_mid, T, T);
   return status == CUDA_SUCCESS ? cudaSuccess : cudaErrorInvalidValue;
 }
 

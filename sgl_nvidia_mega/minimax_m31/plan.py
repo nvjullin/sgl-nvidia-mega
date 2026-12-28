@@ -6,9 +6,11 @@ every slot off the step functions run SGLang's own modules in SGLang's order.
 
 The covered steps are DSpark verify steps of 1-16 requests, 8 rows a request (8-128
 rows). Slot ``mega`` is one request's step only: MegaAttention and the token-parallel
-MoE take every MoE layer, fixed at 8 rows by their kernels. ``moe_nofill`` and
-``moe_swap`` serve every width their build serves; at a width ``mega`` serves they
-have no MoE layer left to run, so the plan leaves them off there.
+MoE take every MoE layer, fixed at 8 rows by their kernels. Slot ``mega16`` is two
+requests' step where the GPU's kernel directory has the sixteen-row builds (SM107):
+they take every MoE layer of that width. ``moe_nofill`` and ``moe_swap`` serve every
+width their build serves; at a width ``mega`` or ``mega16`` serves they have no MoE
+layer left to run, so the plan leaves them off there.
 """
 
 from __future__ import annotations
@@ -19,6 +21,8 @@ from sgl_nvidia_mega.minimax_m31 import MAX_REQUESTS, MAX_ROWS, ROWS
 
 # slot mega: MegaAttention's and the token-parallel MoE's rows, one request's verify step
 MEGA_ROWS = ROWS
+# slot mega16: their sixteen-row builds, two requests' verify step
+MEGA16_ROWS = 2 * ROWS
 
 
 class Slots(msgspec.Struct, frozen=True):
@@ -27,6 +31,9 @@ class Slots(msgspec.Struct, frozen=True):
 
     # every MoE layer on MegaAttention + the token-parallel MoE (not bitwise)
     mega: bool = False
+    # two requests' step: every MoE layer on the sixteen-row MegaAttention + the
+    # expert-grouped MoE (not bitwise; each row bitwise with mega's kernels)
+    mega16: bool = False
     # the routed experts' NVFP4 input quantized into buffers built once (bitwise)
     moe_nofill: bool = False
     # moe_nofill's MoE with the routed chain on the main stream (bitwise)
@@ -36,10 +43,11 @@ class Slots(msgspec.Struct, frozen=True):
 class Facts(msgspec.Struct, frozen=True):
     """What build found, which every rank agrees on (``runtime.build`` checks it); all
     empty: stock. Each field is the widths its slot's build serves: mega at its one
-    width or none, moe_nofill at every width or none, moe_swap at moe_nofill's widths
-    or none."""
+    width or none, mega16 at its one width or none, moe_nofill at every width or none,
+    moe_swap at moe_nofill's widths or none."""
 
     mega: frozenset = frozenset()
+    mega16: frozenset = frozenset()
     moe_nofill: frozenset = frozenset()
     moe_swap: frozenset = frozenset()
 
@@ -57,10 +65,12 @@ def slots(rows: int, facts: Facts) -> Slots:
             f"({ROWS} rows a request)"
         )
     mega = rows == MEGA_ROWS and rows in facts.mega
-    # mega takes every MoE layer of its steps
-    moe_nofill = not mega and rows in facts.moe_nofill
+    mega16 = rows == MEGA16_ROWS and rows in facts.mega16
+    # mega and mega16 take every MoE layer of their steps
+    moe_nofill = not (mega or mega16) and rows in facts.moe_nofill
     return Slots(
         mega=mega,
+        mega16=mega16,
         moe_nofill=moe_nofill,
         # it swaps the streams of moe_nofill's MoE
         moe_swap=moe_nofill and rows in facts.moe_swap,

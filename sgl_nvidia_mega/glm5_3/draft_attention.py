@@ -57,7 +57,7 @@ from sgl_nvidia_mega.glm5_3.runtime import DerivedWeights
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
         "dsa",
         "dcp_size",
         "use_fused_topk",
@@ -119,8 +119,10 @@ SGLANG_MIRRORS = {
         # #40328 (the KV store through KVWriteLoc.for_layer: the batch loc for self-
         # attention, as the step stores) and #48414 (FlashMLA Q padding, DCP partials)
         "57de1662b8b623f2",
-        # sgl-project/sglang#47309 (an asm_q8 flag for the ROCm aiter sparse MLA)
-        "43117a356fe7395e",
+        # sgl-project/sglang#47309 (an asm_q8 flag for the ROCm aiter sparse MLA) and
+        # #51672 (attention sinks on trtllm and a Triton sink decode on
+        # flashmla_sparse); the draft serves trtllm without sinks
+        "2614dd8b891b70e8",
     ),
 }
 

@@ -10,7 +10,6 @@ from pathlib import Path
 import pytest
 import torch
 
-from sgl_nvidia_mega._sglang_spec import get_device_targets
 from sgl_nvidia_mega.minimax_m31 import draft, kernels, spec
 
 PACKAGE = Path(kernels.__file__).parent
@@ -27,7 +26,7 @@ def chosen(monkeypatch):
 
 @pytest.mark.parametrize("which", [spec, draft])
 def test_the_specs_admit_sm103_and_sm107(which):
-    assert get_device_targets(which.SPEC.requires) == frozenset({"sm_103", "sm_107"})
+    assert which.SPEC.requires.device_targets == frozenset({"sm_103", "sm_107"})
 
 
 @pytest.mark.parametrize(

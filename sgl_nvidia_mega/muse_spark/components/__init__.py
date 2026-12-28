@@ -18,9 +18,7 @@ a run whose numbers cannot be trusted.
 
 The components come in sets, by the GPU architecture they are built for
 (``spec.COMPONENT_ISAS``): this package holds the GB300 set, ``muse_spark/sm107``
-holds the Rubin set (``SM107``) and ``muse_spark/sm103`` the components built for
-GB300 only (``SM103``); the loader imports each architecture set's code from its
-folder. The loader reads the device's architecture once, through NVML, and
+holds the Rubin set (``SM107``). The loader reads the device's architecture once, through NVML, and
 registers an architecture set only on an architecture that set is built for.
 """
 
@@ -71,7 +69,6 @@ COMPONENTS = (
     "final_norm",
     "draft_kv_append",
     "input_norm",
-    "verify_mk",  # own hook target (install_megakernel); wraps layer instances, outside every class-level hook
     "verify_attn",
     "kv4_dec",  # after verify_attn: its hook wraps verify_attn's
     "moe_ld",  # before moe_tail: wraps the experts' forward and the routed-MoE call
@@ -152,15 +149,9 @@ SM107 = frozenset(
 )
 SM107_PACKAGE = "sgl_nvidia_mega.muse_spark.sm107"
 
-# The GB300-only set: components whose code lives in muse_spark/sm103, built for the architectures spec.COMPONENT_ISAS
-# lists for it. verify_mk runs TensorRT-LLM's decode megakernel built for sm_103a there.
-SM103 = frozenset({"verify_mk"})
-SM103_PACKAGE = "sgl_nvidia_mega.muse_spark.sm103"
-
 # spec.COMPONENT_ISAS key -> (members, package, name in the loader's reports)
 ARCH_SETS = {
     "sm107": (SM107, SM107_PACKAGE, "Rubin"),
-    "sm103": (SM103, SM103_PACKAGE, "sm103"),
 }
 
 _registered: dict[str, bool] | None = None
@@ -252,7 +243,12 @@ def _engage_warp_redux_volatile() -> bool:
 
 def _settings_present() -> bool:
     """Whether some component setting (a MUSE_VR_* variable other than the loader's own) is present."""
-    _infra = {"MUSE_VR_PLUGIN_SITE", "MUSE_VR_ENGAGE_DIR", "MUSE_VR_PLUGIN_DISABLE"}
+    _infra = {
+        "MUSE_VR_PLUGIN_SITE",
+        "MUSE_VR_ENGAGE_DIR",
+        "MUSE_VR_PLUGIN_DISABLE",
+        "MUSE_VR_VERIFY_MK",
+    }
     return any(k.startswith("MUSE_VR_") and k not in _infra for k in os.environ)
 
 
@@ -320,7 +316,7 @@ def register_all() -> dict[str, bool]:
                 bed.report(key, False, reason=off[key])
     _registered = {}
     for name in COMPONENTS:
-        # a name with one copy per architecture (verify_mk) comes from the set this node admits
+        # a name with one copy per architecture comes from the set this node admits
         keys = [k for k, (members, _, _) in ARCH_SETS.items() if name in members]
         key = next((k for k in keys if off[k] is None), keys[0] if keys else None)
         if key is not None and off[key] is not None:

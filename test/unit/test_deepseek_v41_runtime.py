@@ -17,8 +17,8 @@ from scheduler_init import (  # noqa: E402
     Scenario,
     SchedulerInit,
 )
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
-from sgl_nvidia_mega._sglang_spec import Step
 from sgl_nvidia_mega.deepseek_v41 import runtime, spec  # noqa: E402
 from sgl_nvidia_mega.deepseek_v41.engram import prefetch  # noqa: E402
 from sgl_nvidia_mega.deepseek_v41.runtime import executor  # noqa: E402
@@ -163,10 +163,9 @@ def test_runtime_build_hands_every_package_the_binding(monkeypatch):
         "sglang.srt.runtime_context.get_parallel",
         lambda: SimpleNamespace(tp_group=None),
     )
-    try:
-        from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.megakernels.binding import MegakernelBinding
+    from sgl_nvidia_mega.common.host import host_module
+
+    MegakernelBinding = host_module().MegakernelBinding
 
     model = SimpleNamespace()
     binding = MegakernelBinding(model=model)  # SGLang's own, as install builds it
@@ -328,10 +327,9 @@ def _ctx(binding=None):
 def test_the_host_table_comes_from_the_binding(monkeypatch):
     """SGLang's own MegakernelBinding hands the layer's host table (a shared one here,
     which the prefetch refuses)."""
-    try:
-        from sglang.srt.kernel_plugins.nvidia.binding import MegakernelBinding
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.megakernels.binding import MegakernelBinding
+    from sgl_nvidia_mega.common.host import host_module
+
+    MegakernelBinding = host_module().MegakernelBinding
 
     model = _model()
     engram = model.model.layers[1].engram

@@ -5,9 +5,13 @@
 #include <cstdint>
 
 namespace mega_moe {
-// MiniMax-M3 decode MoE on TP4: eight tokens, hidden 6144, local intermediate
-// 768, 128 routed experts with top-4 routing.
-constexpr int T = 8, H = 6144, I = 768, E = 128, K = 4, R = T * K, WORLD = 4;
+// MiniMax-M3 decode MoE on TP4: T tokens (MEGA_MOE_T: 8, or 16 with the
+// expert-grouped routed path), hidden 6144, local intermediate 768, 128 routed
+// experts with top-4 routing.
+#ifndef MEGA_MOE_T
+#define MEGA_MOE_T 8
+#endif
+constexpr int T = MEGA_MOE_T, H = 6144, I = 768, E = 128, K = 4, R = T * K, WORLD = 4;
 // FC1 rows: [gate I rows, up I rows]. Scales are logical row-major arrays.
 struct Args {
   // The caller supplies the normalized BF16 hidden state. Never renormalize.

@@ -62,7 +62,7 @@ __device__ inline void prepare_routed_down_records(Context const &c, Args const 
 // Each formatter owns a disjoint K256 slice and a private native-copy source.
 // Raw TMA panels remain intact, so the formatters need no cross-warp join.
 __device__ inline void copy_down_scale_panel(Context const &c, uint8_t const *raw, int bank,
-                                             uint32_t ready, int turn) {
+                                             uint32_t ready, int turn, bool last) {
   int const lane = c.tid & 31, piece = (c.tid - 128) / 32;
   if (piece >= 3)
     return;
@@ -89,25 +89,24 @@ __device__ inline void copy_down_scale_panel(Context const &c, uint8_t const *ra
     asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
 #pragma unroll
     for (int g = 0; g < 4; ++g)
-      shared_tc::copy_scales(c.tmem + 96 + bank * 48 + piece * 16 + g * 4,
+      shared_tc::copy_scales(c.tmem + kFc2SfaBase + bank * 48 + piece * 16 + g * 4,
                              shared_tc::scale_desc(native + g * 512));
     // The common readiness carries all three formatter groups; this warp's
     // private completion separately controls its shared scratch lifetime.
     shared_tc::commit(ready);
     shared_tc::commit(retired);
   }
-  if (turn == H / (4 * 128) - 1)
+  if (last)
     wait_bar(retired, turn & 1);
 }
 
-// Fused mapped FC2 against produce_down_overlap's buffers. The formatter
-// warps enter only after this CTA's FC1 publication join, so FC1's TMEM
-// accumulators, scale banks and its shared input/bridge are all retired.
+// Token-parallel fused mapped FC2 against produce_down_overlap's buffers. The
+// formatter warps enter only after this CTA's FC1 publication join, so FC1's
+// TMEM accumulators, scale banks and its shared input/bridge are all retired.
 __device__ inline void op_routed_down_overlap(Context &c, Args const &a, int role) {
-  uint32_t const sfb_base = 96u + uint32_t(kDownSlots) * 48u;
+  uint32_t const sfb_base = uint32_t(kFc2SfaBase) + uint32_t(kDownSlots) * 48u;
   if (c.tid < 128)
     prepare_routed_down_records(c, a, role, sfb_base);
-  int const first_row = slab(role) * 1536;
   uint8_t *const payload = c.smem + kRingOffset;
   uint32_t const full = smem_address(c.smem + kOvFull), empty = smem_address(c.smem + kOvEmpty);
   uint32_t const done = smem_address(c.smem + kOvDone);
@@ -128,7 +127,7 @@ __device__ inline void op_routed_down_overlap(Context &c, Args const &a, int rol
       int const slot = tile % kDownSlots, use = tile / kDownSlots;
       wait_bar(done + slot * 8, use & 1);
       copy_down_scale_panel(c, payload + slot * kDownFullStride + kDownScales, slot,
-                            loaded + slot * 8, tile);
+                            loaded + slot * 8, tile, tile == 11);
     }
   } else if (c.tid >= 224 && selected(role) == 0)
     acquire_shared_down(c, a, role);

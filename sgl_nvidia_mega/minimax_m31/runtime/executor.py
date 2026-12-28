@@ -42,8 +42,8 @@ from contextlib import nullcontext
 from typing import Any, Callable, Optional
 
 import torch
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
-from sgl_nvidia_mega._sglang_spec import Step
 from sgl_nvidia_mega.minimax_m31 import ROWS, attention, boundary, logits, moe
 from sgl_nvidia_mega.minimax_m31.runtime import parity
 from sgl_nvidia_mega.minimax_m31.runtime.state import StepState
@@ -52,7 +52,7 @@ from sgl_nvidia_mega.minimax_m31.spec import serves_this_step
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     # the BuiltMegakernel members SGLang reads and the Step it hands forward
-    "kernels/plugin_kernels/nvidia/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "Step",
         "mode",
         "rows",
@@ -214,7 +214,7 @@ class MegakernelDecode:
     def _forward(self, step: Step, input_ids, positions, forward_batch):
         """``MiniMaxM3SparseForConditionalGeneration.forward`` for a covered step."""
         slots = self.slot_plan[step.rows]
-        if slots.mega:
+        if slots.mega or slots.mega16:
             return self.mega.run(step, input_ids, positions, forward_batch)
         return self._stock(step, slots, input_ids, positions, forward_batch)
 
@@ -287,10 +287,22 @@ class MegakernelDecode:
             got = original(input_ids, positions, forward_batch)
             parity.log_bitwise(step, want, got, control=True)
             return got
-        if self.slot_plan[step.rows].mega:
-            want = want.next_token_logits.clone()
+        if self.slot_plan[step.rows].mega or self.slot_plan[step.rows].mega16:
+            # SGLang's output holds no logits on an occasional step (a warm-up's dummy
+            # run): nothing to compare there
+            want = parity.clone(want.next_token_logits)
             got = self._forward(step, input_ids, positions, forward_batch)
-            parity.log_parity("target logits", want, got.next_token_logits)
+            if want is not None and got.next_token_logits is not None:
+                # one line a request: the per-step maxima compare with one-request steps'
+                requests = step.rows // ROWS
+                for r in range(requests):
+                    rows = slice(r * ROWS, (r + 1) * ROWS)
+                    parity.log_parity(
+                        "target logits",
+                        want[rows],
+                        got.next_token_logits[rows],
+                        of=step.rows if requests > 1 else 0,
+                    )
             return got
         want = (parity.clone(want.next_token_logits), parity.clone(want.hidden_states))
         got = self._forward(step, input_ids, positions, forward_batch)

@@ -35,7 +35,7 @@ def mk():
 
 
 def test_the_flag_is_the_only_switch():
-    """--enable-nvidia-megakernel at TP16 is the only way in: glm5_3's specs dispatch
+    """--enable-megakernel at TP16 is the only way in: glm5_3's specs dispatch
     to sm107; the plugin has no switch of its own and installs no import hooks."""
     sources = [PKG.parents[1] / "plugin.py", *PKG.glob("*.py")]
     for path in sources:

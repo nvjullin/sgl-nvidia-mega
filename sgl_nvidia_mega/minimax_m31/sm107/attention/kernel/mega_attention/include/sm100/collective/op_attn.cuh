@@ -226,51 +226,16 @@ __device__ __forceinline__ void split_empty(const Params &p, int row, int split,
     st_rec(rec_stat(p, row, split, tid), __float_as_uint(-3.402823466e+38f), 0u, 0u, tag);
 }
 
-// Head `head` of `row`: merge the 16 splits in slot order (FP32), then the MXFP8 output of the
-// head. All 256 consumer threads call: thread (split s = tid / 16, dims 8q .. 8q + 7, q = tid % 16)
-// polls its two 16-byte record pairs (and threads 0..15 the (m, l) record of split tid) until every
-// one carries this call's tag, then stages them in shared memory for the merge.
-template <bool kDeadline>
-__device__ __forceinline__ void combine_head(const Params &p, const Deadline<kDeadline> &dl,
-                                             uint8_t *scratch, int row, int head, uint32_t tag,
-                                             int tid) {
+// The merge of head `head` of `row` by the four warps of thread d = 0..127 (named barrier kBar):
+// stats = m [16] | l [16], staged = the 16 splits' O partials, block = this head's O image block.
+template <int kBar>
+__device__ __forceinline__ void merge_head(const Params &p, const float *stats,
+                                           const uint4 *staged, uint32_t *block, int row, int head,
+                                           uint32_t tag, int d) {
   const float c = p.softmax_log2_scale;
-  float *stats = reinterpret_cast<float *>(scratch + kCombineW); // m [16], l [16]
-  uint4 *staged = reinterpret_cast<uint4 *>(scratch + kCombineO);
-  {
-    const int s = tid >> 4, q = tid & 15;
-    const uint8_t *src = rec_o(p, row, s, head, 4 * q);
-    const uint8_t *st = rec_stat(p, row, tid & 15, head);
-    uint4 a = make_uint4(0u, 0u, 0u, 0u), b = a, m = a;
-    uint32_t pending = tid < kTopK ? 7u : 3u;
-    while (pending) {
-      if (pending & 1u)
-        a = ld_rec(src);
-      if (pending & 2u)
-        b = ld_rec(src + 16);
-      if (pending & 4u)
-        m = ld_rec(st);
-      if ((pending & 1u) && a.y == tag && a.w == tag)
-        pending &= ~1u;
-      if ((pending & 2u) && b.y == tag && b.w == tag)
-        pending &= ~2u;
-      if ((pending & 4u) && m.w == tag)
-        pending &= ~4u;
-      if (pending)
-        dl.check(p, 0x48u + uint32_t(row), pending, tag);
-    }
-    staged[s * 16 + q] = make_uint4(a.x, a.z, b.x, b.z);
-    if (tid < kTopK) {
-      stats[tid] = __uint_as_float(m.x);
-      stats[kTopK + tid] = __uint_as_float(m.y);
-    }
-  }
-  consumer_sync();
   // The merge: thread d < 128 owns head dim d (one MXFP8 group of 32 dims per warp); per dim the
   // arithmetic and the slot order are those of the 8-dims-per-thread merge.
-  if (tid >= kHeadDim)
-    return;
-  const int d = tid, lane = tid & 31;
+  const int lane = d & 31;
   const float *m = stats, *l = stats + kTopK;
   // M over the live splits (max is exact in any order); lane s < 16 evaluates split s's weight once
   // and the others receive it by shuffle; L accumulates in split order as before.
@@ -308,7 +273,6 @@ __device__ __forceinline__ void combine_head(const Params &p, const Deadline<kDe
   const uint32_t q1 = __shfl_down_sync(0xffffffffu, q, 1), q2 = __shfl_down_sync(0xffffffffu, q, 2),
                  q3 = __shfl_down_sync(0xffffffffu, q, 3);
   const uint32_t word = q | (q1 << 8) | (q2 << 16) | (q3 << 24);
-  uint32_t *block = reinterpret_cast<uint32_t *>(scratch + kOBlock);
   if ((d & 3) == 0) {
     *reinterpret_cast<uint32_t *>(p.o_out + (size_t(row) * kHeads + head) * kHeadDim + d) = word;
     // Fragment order inside the head's block (groups 4 head .. 4 head + 3): K 32 g + 16 half + 4
@@ -321,11 +285,56 @@ __device__ __forceinline__ void combine_head(const Params &p, const Deadline<kDe
     p.o_sf_out[head * 512 + row * 16 + (d >> 5)] = uint8_t(code);
     reinterpret_cast<uint8_t *>(block + 32)[d >> 5] = uint8_t(code);
   }
-  asm volatile("bar.sync 6, %0;" ::"n"(kHeadDim) : "memory"); // the four merge warps
+  asm volatile("bar.sync %0, %1;" ::"n"(kBar), "n"(kHeadDim) : "memory"); // the four merge warps
   if (d < arena::kORecsPerBlock)
     st_rec(p.arena + arena::kORec +
                ((size_t(row) * kHeads + head) * arena::kORecsPerBlock + d) * 16,
            block[3 * d], block[3 * d + 1], block[3 * d + 2], tag);
+}
+
+// Head `head` of `row`: merge the 16 splits in slot order (FP32), then the MXFP8 output of the
+// head. All 256 consumer threads call: thread (split s = tid / 16, dims 8q .. 8q + 7, q = tid % 16)
+// polls its two 16-byte record pairs (and threads 0..15 the (m, l) record of split tid) until every
+// one carries this call's tag, then stages them in shared memory for the merge.
+template <bool kDeadline>
+__device__ __forceinline__ void combine_head(const Params &p, const Deadline<kDeadline> &dl,
+                                             uint8_t *scratch, int row, int head, uint32_t tag,
+                                             int tid) {
+  float *stats = reinterpret_cast<float *>(scratch + kCombineW); // m [16], l [16]
+  uint4 *staged = reinterpret_cast<uint4 *>(scratch + kCombineO);
+  {
+    const int s = tid >> 4, q = tid & 15;
+    const uint8_t *src = rec_o(p, row, s, head, 4 * q);
+    const uint8_t *st = rec_stat(p, row, tid & 15, head);
+    uint4 a = make_uint4(0u, 0u, 0u, 0u), b = a, m = a;
+    uint32_t pending = tid < kTopK ? 7u : 3u;
+    while (pending) {
+      if (pending & 1u)
+        a = ld_rec(src);
+      if (pending & 2u)
+        b = ld_rec(src + 16);
+      if (pending & 4u)
+        m = ld_rec(st);
+      if ((pending & 1u) && a.y == tag && a.w == tag)
+        pending &= ~1u;
+      if ((pending & 2u) && b.y == tag && b.w == tag)
+        pending &= ~2u;
+      if ((pending & 4u) && m.w == tag)
+        pending &= ~4u;
+      if (pending)
+        dl.check(p, 0x48u + uint32_t(row), pending, tag);
+    }
+    staged[s * 16 + q] = make_uint4(a.x, a.z, b.x, b.z);
+    if (tid < kTopK) {
+      stats[tid] = __uint_as_float(m.x);
+      stats[kTopK + tid] = __uint_as_float(m.y);
+    }
+  }
+  consumer_sync();
+  if (tid >= kHeadDim)
+    return;
+  merge_head<6>(p, stats, staged, reinterpret_cast<uint32_t *>(scratch + kOBlock), row, head, tag,
+                tid);
 }
 
 } // namespace attn_ring::attn

@@ -1,11 +1,13 @@
 # Muse Spark on SM103 (GB300): verify_mk
 
-`verify_mk` runs TensorRT-LLM's Muse Spark decode megakernel on SGLang's one-request DFlash verify step: target layers 1-60 at TP8 = EP8, with FP8 KV pages of 128 slots and 8 draft tokens. It is opt-in (`MUSE_VR_VERIFY_MK=1`, default off). The component loader registers it on compute capability 10.3 only (`components.SM103`; the GPU is read through NVML) and reports it as not engaged on any other device. On GB300, an opted-in server that the kernel cannot serve fails its boot with every reason (`verify_mk.refusals`: GPU, parallelism, KV cache, draft width, conflicting components, the model); any other step (prefill, other batch shapes) runs SGLang's own layers.
+`verify_mk` runs TensorRT-LLM's Muse Spark decode megakernel on SGLang's one-request DFlash verify step: target layers 1-60 at TP8 = EP8, with FP8 KV pages of 128 slots and 8 draft tokens. Select the TP8 provider with `MUSE_VR_VERIFY_MK=1` and launch SGLang with `--enable-megakernel`. The environment variable alone no longer installs the kernel. The shared registry checks the device target (`sm_103`) and launch settings. The worker checks the GPU, parallelism, KV cache, draft width, conflicting components and loaded model.
+
+The provider builds its weight packs and tap buffer before KV sizing, then binds the layer instances in `prepare` once the ranks agree. Only the one-request verify graph and its warm-ups run the kernel. A planned forward that fails to finish layers 1–60 aborts capture. Eager execution, prefill and other batch shapes keep SGLang's own layers.
 
 | Directory | What |
 |---|---|
 | `trtllm_ab93b78/` | TensorRT-LLM's megakernel and replicated-experts host code, built for sm_103a. Copied from NVIDIA/TensorRT-LLM ab93b785a476f01d2f1e1907c930780fc6d7832e, `tensorrt_llm/_torch/_experimental/modeling_v2/models/musespark_open/muse_spark_open_816b_a42b_nvfp4__sm_107__tep/kernels/{megakernel,replicated_experts}/` (Apache License 2.0, `trtllm_ab93b78/LICENSE.tensorrt_llm`) |
-| `verify_mk/` | the host runner: the install hook, TensorRT-LLM-shaped views of SGLang's decoder layers, the cross-GPU workspaces on SGLang's TP group, SGLang's KV buffers as the kernel's TMA maps (its module docstring describes the steps) |
+| `verify_mk/` | the host runner: the provider lifecycle, TensorRT-LLM-shaped views of SGLang's decoder layers, the cross-GPU workspaces on SGLang's TP group, SGLang's KV buffers as the kernel's TMA maps (its module docstring describes the steps) |
 
 ## The TensorRT-LLM copy
 

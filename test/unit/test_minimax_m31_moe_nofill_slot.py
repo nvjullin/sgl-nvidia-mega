@@ -6,7 +6,7 @@ SGLang's own MoE code runs on small fake pieces: MiniMaxM3MoE.forward_normal, th
 experts' deferred-finalize path, the compressed-tensors method, MiniMaxM3Nvfp4MoE's
 apply_weights, the runner and fused_experts_none_to_flashinfer_trtllm_fp4 are SGLang's;
 the shared expert, router, top-k and dispatcher record their calls; FlashInfer is a CPU
-fake whose per-token quantize host code mirrors FlashInfer 0.7.4 and whose kernels
+fake whose per-token quantize host code mirrors FlashInfer 0.7.8 and whose kernels
 compute deterministic bytes from all their inputs. Checked: the slot's step makes
 SGLang's launches on SGLang's streams with SGLang's arguments, minus the fill and the
 quantize's allocations, and returns the same handoff; its build (with the check that
@@ -22,6 +22,7 @@ import os
 import sys
 import types
 import unittest
+from collections import namedtuple
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -66,6 +67,9 @@ ENVS = (
     "FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH",
     "FLASHINFER_NVFP4_4OVER6",
     "FLASHINFER_NVFP4_4OVER6_E4M3_USE_256",
+    "FLASHINFER_NVFP4_4OVER6_ERR_MODE",
+    "FLASHINFER_NVFP4_4OVER6_ERR_USE_FAST_MATH",
+    "FLASHINFER_NVFP4_PER_TOKEN_THREADS",
 )
 
 
@@ -148,11 +152,14 @@ def _unexpected(*args, **kwargs):
 
 # FlashInfer's "argument not given" marker for nvfp4_4over6 (read the environment)
 _UNSET = object()
+# NVFP44Over6Config's fields the host code reads (err_use_fast_math picks the strict
+# CTA shapes), led by a tag the fake kernels key on
+Fake4over6 = namedtuple("Fake4over6", "tag e4m3_max err_mode err_use_fast_math")
 
 
 class FakeFlashInfer:
     """FlashInfer's entry points the routed chain reaches. The host code of
-    nvfp4_quantize's per-token CuTe-DSL path is FlashInfer 0.7.4's; the kernels write
+    nvfp4_quantize's per-token CuTe-DSL path is FlashInfer 0.7.8's; the kernels write
     deterministic bytes from every input and the key's numerics flags (PDL, the CTA
     width and the grid, as in FlashInfer's kernel, change no byte)."""
 
@@ -166,11 +173,11 @@ class FakeFlashInfer:
             SF_LAYOUT_LINEAR=2,
             _env_flag_enabled=lambda name: os.environ.get(name) == "1",
             resolve_nvfp4_4over6=self._resolve_4over6,
-            _per_token_cta_threads=self._cta_threads,
+            _per_token_cta_config=self._cta_config,
+            _per_token_target_threads_per_sm=self._target_threads_per_sm,
             _get_compiled_kernel_nvfp4_per_token=self._compile,
             nvfp4_quantize_per_token_cute_dsl=self._per_token_cute_dsl,
             get_device_sm_count=lambda device: self.SMS,
-            _MAX_THREADS_PER_BLOCK=1024,
         )
         kernels = _module(
             "flashinfer.quantization.kernels", package=True, nvfp4_quantize=self.nq
@@ -208,16 +215,58 @@ class FakeFlashInfer:
         if os.environ.get("FLASHINFER_NVFP4_4OVER6") != "1":
             return None
         use_256 = os.environ.get("FLASHINFER_NVFP4_4OVER6_E4M3_USE_256") == "1"
-        return ("4over6", 256 if use_256 else 448, "MAE", False)
+        fast = os.environ.get("FLASHINFER_NVFP4_4OVER6_ERR_USE_FAST_MATH") == "1"
+        mode = os.environ.get("FLASHINFER_NVFP4_4OVER6_ERR_MODE", "MAE").upper()
+        return Fake4over6("4over6", 256 if use_256 else 448, mode, fast)
 
     @staticmethod
-    def _cta_threads(k, m):
-        """_per_token_cta_threads: the CTA width for a row of k elements (few rows)."""
+    def _cta_config(k, m, strict_4over6=False):
+        """_per_token_cta_config: (threads, threads_per_row) for m rows of k elements."""
+        if "FLASHINFER_NVFP4_PER_TOKEN_THREADS" in os.environ:
+            threads = int(os.environ["FLASHINFER_NVFP4_PER_TOKEN_THREADS"])
+            return threads, threads
         blocks = k // 16
-        threads = min(128, max(1, (blocks + 31) // 32) * 32)
-        while threads < 512 and threads < blocks:
-            threads *= 2
-        return threads
+        row_warp_threads = max(1, (blocks + 31) // 32) * 32
+        if m <= 256:
+            threads = min(128, row_warp_threads)
+            while threads < 512 and threads < blocks:
+                threads *= 2
+            return threads, threads
+        if m <= 1024:
+            max_mid = 128 if (m > 512 and blocks <= 320) else 256
+            threads = min(128, row_warp_threads)
+            while threads < max_mid and threads < blocks:
+                threads *= 2
+            return threads, threads
+        if strict_4over6:
+            max_blocks = 1 if m <= 4096 or blocks <= 128 else 2
+        else:
+            max_blocks = 5
+        tpr = 8
+        while tpr < 512 and (blocks + tpr - 1) // tpr > max_blocks:
+            tpr *= 2
+        if m < 4096 and tpr == 8 and blocks > 16:
+            tpr = 16
+        if tpr <= 32:
+            return (128 if m >= 4096 else 64), tpr
+        return tpr, tpr
+
+    @staticmethod
+    def _target_threads_per_sm(num_sf_blocks_per_row, threads_per_row, config):
+        """_per_token_target_threads_per_sm: 768 threads an SM for 4over6 rows that
+        keep 3 to 8 blocks a thread in registers, else 1024."""
+        per_thread = (num_sf_blocks_per_row + threads_per_row - 1) // threads_per_row
+        if (
+            config is not None
+            and 3 <= per_thread <= 8
+            and not (
+                threads_per_row > 32
+                and per_thread <= 4
+                and num_sf_blocks_per_row % threads_per_row != 0
+            )
+        ):
+            return 768
+        return 1024
 
     def _compile(
         self,
@@ -232,6 +281,8 @@ class FakeFlashInfer:
         has_valid_rows=False,
         rows_per_group=0,
         sf_rows_per_group=0,
+        threads_per_row=None,
+        sf_zero_alignment=0,
     ):
         key = tuple(v for name, v in locals().items() if name != "self")
         self.compiled.append(key)
@@ -263,7 +314,7 @@ class FakeFlashInfer:
     def _per_token_cute_dsl(
         self, input, global_scale_inv, sf_layout=0, enable_pdl=None, nvfp4_4over6=_UNSET
     ):
-        """nvfp4_quantize_per_token_cute_dsl of FlashInfer 0.7.4 as SGLang's call
+        """nvfp4_quantize_per_token_cute_dsl of FlashInfer 0.7.8 as SGLang's call
         reaches it (the linear layout, every row, no folded output scale), on CPU."""
         nq = self.nq
         assert sf_layout == nq.SF_LAYOUT_LINEAR
@@ -272,7 +323,11 @@ class FakeFlashInfer:
         input = input.contiguous()
         m, k = input.shape
         gsi = global_scale_inv.float().reshape(1).contiguous()
-        threads = nq._per_token_cta_threads(k, m)
+        config = nq.resolve_nvfp4_4over6(nvfp4_4over6)
+        strict = config is not None and not config.err_use_fast_math
+        threads, threads_per_row = nq._per_token_cta_config(k, m, strict_4over6=strict)
+        rows_per_cta = threads // threads_per_row
+        target = nq._per_token_target_threads_per_sm(k // 16, threads_per_row, config)
         sms = nq.get_device_sm_count(input.device)
         kernel_fn = nq._get_compiled_kernel_nvfp4_per_token(
             {torch.float16: "float16", torch.bfloat16: "bfloat16"}[input.dtype],
@@ -280,17 +335,21 @@ class FakeFlashInfer:
             sf_layout,
             enable_pdl,
             nq._env_flag_enabled("FLASHINFER_DISABLE_FP4_QUANT_FAST_MATH"),
-            nq.resolve_nvfp4_4over6(nvfp4_4over6),
+            config,
             False,
-            threads,
-            False,
-            0,
-            0,
+            threads=threads,
+            has_valid_rows=False,
+            rows_per_group=0,
+            sf_rows_per_group=0,
+            threads_per_row=threads_per_row,
+            sf_zero_alignment=0,
         )
         fp4_output = torch.empty(m, k // 2, dtype=torch.uint8)
         scale_output = torch.empty(m * (k // 16), dtype=torch.uint8)
         per_token_scale = torch.empty(m, dtype=torch.float32)
-        num_blocks = min(m, sms * (nq._MAX_THREADS_PER_BLOCK // threads))
+        num_blocks = min(
+            (m + rows_per_cta - 1) // rows_per_cta, sms * max(1, target // threads)
+        )
         kernel_fn(
             input,
             fp4_output,
@@ -758,6 +817,66 @@ class TestMoeStep(CustomTestCase):
             gsi = slot.fi.launches[0]["gsi"]
             self.assertEqual(gsi.item(), torch.tensor(1 / (e4m3 * 6)).item(), env)
 
+    def test_wide_cta_shapes_follow_the_stock_call(self):
+        # Rows past 1024 take FlashInfer's throughput CTAs: several rows a CTA for
+        # narrow K; strict 4over6 (exact error) narrows the register budget, fast-math
+        # 4over6 does not; the environment's CTA width overrides both; 4over6 rows of
+        # 3 to 8 register blocks a thread cap the grid at 768 threads an SM.
+        # (K, environment, (threads, threads per row, grid) at 1300 and at 5000 rows),
+        # on FakeFlashInfer's 148 SMs
+        strict = {"FLASHINFER_NVFP4_4OVER6": "1"}
+        fast = {**strict, "FLASHINFER_NVFP4_4OVER6_ERR_USE_FAST_MATH": "1"}
+        cases = (
+            (4096, {}, ((64, 64, 1300), (64, 64, 2368))),
+            (4096, strict, ((256, 256, 592), (128, 128, 1184))),
+            (4096, fast, ((64, 64, 1300), (64, 64, 1776))),
+            (
+                4096,
+                {"FLASHINFER_NVFP4_PER_TOKEN_THREADS": "256"},
+                ((256, 256, 592), (256, 256, 592)),
+            ),
+            (
+                4096,
+                {**strict, "FLASHINFER_NVFP4_PER_TOKEN_THREADS": "32"},
+                ((32, 32, 1300), (32, 32, 3552)),
+            ),
+            (1024, {}, ((64, 16, 325), (128, 16, 625))),
+        )
+        for k, env, shapes in cases:
+            for m, shape in zip((1300, 5000), shapes):
+                trace = Trace()
+                streams = Streams(trace)
+                fi = FakeFlashInfer(trace, streams)
+                quant = mn.PerTokenQuant(max_rows=m, hidden=k, device="cpu")
+                g = torch.Generator().manual_seed(m)
+                x = (torch.randn(m, k, generator=g) * 3).bfloat16()
+                with fi.installed(), runtime(streams, env=env):
+                    quant(x)
+                    scale = torch.full((1,), 1.0 / (mn.e4m3_max() * 6.0))
+                    fi.modules["flashinfer"].nvfp4_quantize(
+                        x,
+                        scale,
+                        sfLayout=SfLayout.layout_linear,
+                        backend="cute-dsl",
+                        per_token_activation=True,
+                    )
+                got, want = fi.launches
+                case = (k, env, m)
+                key = got["key"]
+                self.assertEqual(
+                    (
+                        key[mn.KEY_THREADS],
+                        key[mn.KEY_THREADS_PER_ROW],
+                        got["num_blocks"],
+                    ),
+                    shape,
+                    case,
+                )
+                for name in ("key", "m", "padded_m", "num_blocks", "rows"):
+                    self.assertEqual(got[name], want[name], (name, case))
+                for name in ("fp4", "sf", "pts"):
+                    self.assertTrue(_same(got[name], want[name]), (name, case))
+
     def test_every_width_reuses_one_set_of_buffers(self):
         trace = Trace()
         streams = Streams(trace)
@@ -959,7 +1078,7 @@ class TestBuild(CustomTestCase):
             real = fi.nq._get_compiled_kernel_nvfp4_per_token
             stock = fi.nq.nvfp4_quantize_per_token_cute_dsl
 
-            def other(*key):
+            def other(*key, **named):
                 return real(*key[:4], not key[4], key[5])
 
             def drifted(*a, **k):
@@ -977,7 +1096,8 @@ class TestBuild(CustomTestCase):
             )
 
         variant = (
-            f"under [('bfloat16', {H}, 2, False, False, None, False, 32, False, 0, 0)]"
+            f"under [('bfloat16', {H}, 2, False, False, None, False, 32, False, 0, 0, "
+            "32, 0)]"
         )
         for mutate, needle in (
             (without_cute_dsl_quantize, "does not import"),

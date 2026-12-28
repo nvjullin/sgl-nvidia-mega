@@ -4,12 +4,12 @@
 native SGLang, scored on servers launched by hand (kimi_k31_server.py).
 
 Run each test once per arm, the baseline (native SGLang, megakernel off) and the candidate
-(the same SGLang commit and arguments with --enable-nvidia-megakernel), one after the other:
+(the same SGLang commit and arguments with --enable-megakernel), one after the other:
 
     SGLANG_NVIDIA_MEGAKERNEL_E2E_URL=http://<host 0>:30000 \\
     SGLANG_NVIDIA_MEGAKERNEL_E2E_RESULTS=<dir> python -m pytest test/e2e/test_kimi_k31_server.py
 
-The arm is read from the server (``enable_nvidia_megakernel`` in /get_server_info). Each run
+The arm is read from the server (``enable_megakernel`` in /get_server_info). Each run
 records its arm's numbers in <dir>; once both arms of a test are recorded, the run prints the
 comparison and its verdict, and fails on a regression. Accuracy needs real speculative
 acceptance; performance may use a forced one, declared with
@@ -57,7 +57,7 @@ def _server():
 
 
 def _arm(info):
-    return "candidate" if info.get("enable_nvidia_megakernel") else "baseline"
+    return "candidate" if info.get("enable_megakernel") else "baseline"
 
 
 def _record(test, info, result):

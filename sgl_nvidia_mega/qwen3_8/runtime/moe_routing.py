@@ -143,7 +143,8 @@ SGLANG_MIRRORS = {
     # sglang#51596 changes only per-token quantization, refused by layer_reasons.
     # Only DeepseekV2MoE constructs Nvfp4RoutedInputPreQuant; Qwen3.8's router
     # cannot supply that payload.
-    "srt/layers/moe/moe_runner/flashinfer_trtllm.py:fused_experts_none_to_flashinfer_trtllm_fp4": "014b6007acbdd223",
+    # The top-k > 8 workaround is gated on non-deferred finalize; this path defers it.
+    "srt/layers/moe/moe_runner/flashinfer_trtllm.py:fused_experts_none_to_flashinfer_trtllm_fp4": "5eb0753356eabf33",
     "srt/layers/quantization/modelopt_quant.py:ModelOptNvFp4FusedMoEMethod.apply": (
         "1dc4978c61c40ba6",
         "42c4bf5a25d06447",

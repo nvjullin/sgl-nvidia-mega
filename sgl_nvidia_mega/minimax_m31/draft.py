@@ -15,13 +15,14 @@ light."""
 
 from __future__ import annotations
 
-from sgl_nvidia_mega._sglang_spec import (
-    MegakernelSpec,
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     Numerics,
     NumericsKind,
-    get_device_targets,
-    launch_options,
-    make_requirements,
+)
+
+from sgl_nvidia_mega.common.spec import (
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
 )
 from sgl_nvidia_mega.minimax_m31 import DRAFT_ROWS
 from sgl_nvidia_mega.minimax_m31 import spec as target
@@ -29,11 +30,11 @@ from sgl_nvidia_mega.minimax_m31.runtime import SLOTS, draft_tolerances
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": (
-        "MegakernelSpec",
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "server_args",
+        "device_targets",
         "Numerics",
         "NumericsKind",
-        "Requirements",
     ),
     # EngagementCheck: SGLang's graph-capture flag
     "srt/model_executor/runner/__init__.py": ("get_is_capture_mode",),
@@ -142,17 +143,17 @@ def _build(model, hf_config, ctx):
     return draft_step.DraftStep(model, hf_config, ctx)
 
 
-SPEC = MegakernelSpec(
+SPEC = NvidiaMegakernelSpec(
     name="MiniMax-M3.1 DSpark draft",
     # the target's device, TP size, dtype and decode graphs: the draft shares its GPUs
-    **launch_options(
-        make_requirements(
-            device_targets=get_device_targets(target.SPEC.requires),
-            tp_sizes=target.SPEC.requires.tp_sizes,
-            dtypes=target.SPEC.requires.dtypes,
-            decode_graph_backends=target.SPEC.requires.decode_graph_backends,
-        ),
-        "speculative_algorithm",
+    requires=NvidiaRequirements(
+        device_targets=target.SPEC.requires.device_targets,
+        tp_sizes=target.SPEC.requires.tp_sizes,
+        dtypes=target.SPEC.requires.dtypes,
+        decode_graph_backends=target.SPEC.requires.decode_graph_backends,
+        server_args={
+            "speculative_algorithm": frozenset(),
+        },
     ),
     numerics=NUMERICS,
     max_rows=DRAFT_ROWS,

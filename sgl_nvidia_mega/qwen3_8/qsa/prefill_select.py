@@ -7,7 +7,9 @@ from .._jit import is_arch_support_pdl, load_jit, make_cpp_args
 from .mqa import HAS_TILELANG
 
 SGLANG_READS = {
-    "kernels/ops/attention/fast_topk.py": ("_jit_fast_topk_module",),
+    "kernels/ops/attention/dsv4/topk.py": (
+        "_jit_topk_v2_module(deterministic, bf16_scores, trigger_at_entry)",
+    ),
     "srt/layers/attention/qsa/kernel.py": ("_expand_qsa_block_indices_kernel",),
 }
 
@@ -169,8 +171,7 @@ def score_chunk(
 
 
 def _topk_impl_for(width: int, impl: str) -> str:
-    # No row is longer than the width; rows of 4096 or fewer keys take fast_topk's own
-    # select inside qsa_prefill_topk anyway, under its 32-register cap (about 5% slower).
+    # The sampled and one-pass kernels only specialize rows longer than 4096 keys.
     if impl in ("sampled", "onepass") and width <= _SAMPLED_MIN_KEYS:
         return "stock"
     return impl
@@ -178,11 +179,18 @@ def _topk_impl_for(width: int, impl: str) -> str:
 
 @functools.lru_cache(maxsize=None)
 def _topk_launcher(impl: str):
-    """(score, row_starts, indices, lengths) -> None for top-k 512, writing indices."""
+    """(score, zero_offsets, indices, lengths) -> None for top-k 512, writing indices."""
     if impl == "stock":
-        from sglang.kernels.ops.attention.fast_topk import _jit_fast_topk_module
+        from sglang.kernels.ops.attention.dsv4.topk import _jit_topk_v2_module
 
-        return _jit_fast_topk_module(512).fast_topk
+        select = _jit_topk_v2_module().topk_transform_ragged
+
+        def stock(scores, offsets, indices, lengths):
+            # The scorer already writes each request at column zero. The ragged
+            # transform takes optional input starts before the output offsets.
+            select(scores, lengths, None, offsets, indices)
+
+        return stock
 
     args = make_cpp_args(is_arch_support_pdl())
     if impl == "half":

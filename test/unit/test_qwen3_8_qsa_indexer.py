@@ -57,7 +57,7 @@ def _install(test):
         return torch.zeros(q.shape[0], width)
 
     def stock_select(scores, lengths, topk, row_starts=None):
-        calls.append(("fast_topk", scores.shape[0], topk, row_starts))
+        calls.append(("topk_unfused_v2", scores.shape[0], topk, row_starts))
         return torch.zeros(scores.shape[0], topk, dtype=torch.int32)
 
     def expand(blocks, positions, lengths, compress_ratio, token_topk):
@@ -89,7 +89,9 @@ def _install(test):
             Qwen4ExpLinearDecoderLayer=_Linear,
         ),
         "sglang.srt.layers.attention.qsa.mqa": dict(qsa_mqa_decode=stock_score),
-        "sglang.kernels.ops.attention.fast_topk": dict(fast_topk=stock_select),
+        "sglang.srt.layers.attention.dsa.dsa_topk_backend": dict(
+            topk_unfused_v2=stock_select
+        ),
         "sglang.srt.layers.attention.qsa.kernel": dict(expand_qsa_block_indices=expand),
         "sglang.srt.runtime_context": dict(
             get_parallel=lambda: SimpleNamespace(tp_size=_STATE["tp"])
@@ -610,7 +612,7 @@ class TestSelect(_Case):
         self.assertEqual([x[0] for x in r.k.launches], ["fold"])
         self.assertEqual(
             _STATE["calls"],
-            [("qsa_mqa_decode", 128, WIDTH, 512), ("fast_topk", 128, 512, None)],
+            [("qsa_mqa_decode", 128, WIDTH, 512), ("topk_unfused_v2", 128, 512, None)],
         )
 
     def test_padded_rows_return_the_mapped_rows(self):

@@ -44,7 +44,7 @@ SGLANG_READS = {
         "get_global_expert_distribution_recorder",
         "disable_this_region",
     ),
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": ("Step",),
+    "kernels/plugin_kernels/megakernel/spec.py": ("Step",),
     "srt/runtime_context.py": ("get_spec", "get_parallel", '"tp_group"'),
     "srt/arg_groups/fields/*.py": ("speculative_num_draft_tokens",),
     "srt/speculative/dspark_components/dspark_config.py": (
@@ -231,7 +231,8 @@ class DraftDecode(DraftProposal):
         )
 
     def plan(self, input_ids, forward_batch, *args, **kwargs):
-        from sgl_nvidia_mega._sglang_spec import Step
+        from sglang.kernels.plugin_kernels.megakernel.spec import Step
+
         from sgl_nvidia_mega.deepseek_v41.spec import serves_this_step
 
         if not forward_batch.forward_mode.is_target_verify() or not serves_this_step():

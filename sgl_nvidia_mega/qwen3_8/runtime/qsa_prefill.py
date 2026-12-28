@@ -54,9 +54,9 @@ seed rows when the backend captures them.
 Numerics against SGLang's stock path: ``qk_rows`` is bitwise as the source's Triton
 compiles the stock kernel (its claim, not shown here); ``pack_rows``, ``scale_fold``,
 ``host_path`` and ``tma_prefill`` are bitwise (the source's claims; ``tma_prefill`` only
-on the passes stock runs with the same tile); ``fast_select`` selects the blocks the
-stock relative selection selects (its scorer stores the stock logits bitwise; with
-``scorer_tc`` the scorer is on tensor cores, the hardware's bits, so ties may move);
+on the passes stock runs with the same tile). With identical logits, custom
+``fast_select`` kernels match the stock block set except at cutoff ties. The order
+can differ. With ``scorer_tc``, tensor-core rounding can also change the scores.
 ``union`` is the stock attention up to rounding (128-token union tiles and another MMA
 order), a tolerance slot."""
 
@@ -161,7 +161,7 @@ SGLANG_READS = {
         "get_seqlens_expanded",
     ),
     "srt/layers/attention/qsa/kernel.py": ("expand_qsa_block_indices", "qsa_fast_topk"),
-    "srt/layers/attention/qsa/mqa.py": ("HAS_TILELANG",),
+    "srt/layers/attention/qsa/mqa.py": ("HAS_TILELANG", "qsa_logits_width(width)"),
     "srt/layers/attention/qsa/sparse_attn.py": (
         "_get_best_config",
         "pack_qsa_prefill_kv",
@@ -216,14 +216,16 @@ SGLANG_MIRRORS = {
     # sgl-project/sglang#55684 rounds a Qwen4 checkpoint's K/V through FP4 (kv_fp4_quant),
     # which build refuses for slot qsa_prefill (runtime._kv_fp4_reason), and gives the
     # output gate to forward_extend, which applies it as finish does
-    "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer.self_attention": "5affa87b7aae2d28",
+    "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer.self_attention": "b4b5c34d8dea4566",
     "srt/models/qwen4_exp.py:Qwen4ExpAttentionDecoderLayer._compute_qsa_topk_indices_eager": "3f66ae17fc666417",
-    "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer.forward_prepare_cuda_fused": "d10e23f5651990d0",
+    # AITER now unwraps fused-AR tuples. CUDA still receives a tensor whose
+    # row count equals q_out.shape[0].
+    "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer.forward_prepare_cuda_fused": "83a650ab04886f81",
     "kernels/ops/attention/fused_qk_rmsnorm_rope_gate.py:fused_qk_gemma_rmsnorm_rope_gate": (
         "191b6d63a9473398",
         "7d985b797c7ae63c",
     ),
-    "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer._forward_impl": "7e0f72c269f0b3bc",
+    "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer._forward_impl": "e2246ff9c7d949d3",
     "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer.select_prefill_tokens": "feab8e32a1d869b2",
     # sglang#55863 applies RoPE / fuses the KV store only with positions. Qwen3.8
     # prepares rotated Q/K first and calls attention without positions, as before.
@@ -237,7 +239,8 @@ SGLANG_MIRRORS = {
     # sgl-project/sglang#56491's in-place paged prefill for a saved KV has the same output;
     # this prefill keeps its own packed path. sglang#55684's branches read an FP4 KV pool,
     # which config_reasons refuses.
-    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend._forward_extend": "bf4fdff6cece57fb",
+    # The fresh-prefill additions require SM120; this slot serves SM10x.
+    "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend._forward_extend": "6e655405d0f20783",
     "srt/layers/attention/qwen_sparse_attn_backend.py:QwenSparseAttnBackend.capture_mtp_sparse_indices": (
         "bc39db1cc9b58976",
         "1fce533c92103213",
@@ -688,7 +691,7 @@ def select_prefill(
     call runs the fast select where it serves, else the chunked selection on the
     scale-folded scorer; any other call is SGLang's. ``capacity``: the compressed keys
     the fast select is declared for (``compressed_capacity``)."""
-    from sglang.srt.layers.attention.qsa.mqa import HAS_TILELANG
+    from sglang.srt.layers.attention.qsa.mqa import HAS_TILELANG, qsa_logits_width
 
     rows = q.shape[0]
     relative = (
@@ -712,6 +715,9 @@ def select_prefill(
         dtype=torch.int32,
         device=q.device,
     )
+    # Ragged top-k v2 reads four FP32 scores at a time. Only the score
+    # buffer is padded. Row starts and ends still delimit the valid keys.
+    score_width = qsa_logits_width(max_row_keys)
     if (
         options.fast_select
         and fast_select_reason(ix, q, compressed_keys, output, max_row_keys, capacity)
@@ -726,7 +732,7 @@ def select_prefill(
             query_positions,
             sequence_lengths_for_rows,
             output,
-            max_row_keys,
+            score_width,
         )
         return output, "fast_select"
     _select_scale_fold(
@@ -738,7 +744,7 @@ def select_prefill(
         query_positions,
         sequence_lengths_for_rows,
         output,
-        max_row_keys,
+        score_width,
     )
     return output, "scale_fold"
 

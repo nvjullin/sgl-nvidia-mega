@@ -49,7 +49,7 @@ SGLANG_READS = {
     "srt/distributed/communication_op.py": ("tensor_model_parallel_all_reduce",),
     "srt/distributed/parallel_state.py": ("device_group",),
     "srt/arg_groups/fields/parallel.py": ("tp_group", "tp_rank", "tp_size"),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
         "HybridPoolView",
         "cache",
         "capacity",

@@ -27,7 +27,7 @@ from sgl_nvidia_mega.glm5_3.runtime.executor import GlmMegakernelVerify
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     "srt/runtime_context.py": ("get_parallel", '"tp_rank"'),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/runtime.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/runtime.py": (
         "megakernel_agree",
         "megakernel_agree(what)",
     ),
@@ -116,11 +116,7 @@ def build(model, ctx, profile: Profile) -> ComposedVerify:
     stop every rank."""
     from sglang.srt.runtime_context import get_parallel
 
-    try:
-        from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.megakernels.runtime import megakernel_agree
-
+    from sgl_nvidia_mega.common.host import megakernel_agree
     from sgl_nvidia_mega.glm5_3 import runtime
     from sgl_nvidia_mega.glm5_3.runtime.compile import compile_stats
 

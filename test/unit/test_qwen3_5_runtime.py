@@ -7,9 +7,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from sglang.kernels.plugin_kernels.megakernel import spec as registry
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
 from sgl_nvidia_mega import plugin
-from sgl_nvidia_mega._sglang_spec import Step, load_spec
 from sgl_nvidia_mega.qwen3_5 import (
     runtime,
     topology,
@@ -17,12 +18,12 @@ from sgl_nvidia_mega.qwen3_5 import (
 from sgl_nvidia_mega.qwen3_5.runtime import executor, hooks, parity
 from sgl_nvidia_mega.qwen3_5.runtime.state import StepState
 
-registry = load_spec()
-
 
 @pytest.fixture(autouse=True)
 def registered(monkeypatch):
-    from sglang.srt.kernel_plugins.nvidia import binding as plugin_binding
+    from sgl_nvidia_mega.common.host import host_module
+
+    plugin_binding = host_module()
 
     monkeypatch.setattr(registry, "_REGISTRY", {})
     monkeypatch.delenv(plugin.PARITY_SORT_ENV, raising=False)
@@ -82,7 +83,9 @@ def test_an_explicit_empty_policy_keeps_every_slot_off(monkeypatch):
 
 
 def test_cp_slots_build_the_plugin_state_before_validation(monkeypatch):
-    from sglang.srt.kernel_plugins.nvidia import binding as plugin_binding
+    from sgl_nvidia_mega.common.host import host_module
+
+    plugin_binding = host_module()
 
     from sgl_nvidia_mega.qwen3_5.sm103.attention.q35_cp_lite import CpLite
 
@@ -116,7 +119,9 @@ def test_cp_slots_refuse_an_incompatible_page_and_skip_an_unbuilt_topology(
     monkeypatch, caplog
 ):
     monkeypatch.setenv(runtime.SLOTS_ENV, "skv2_cp")
-    from sglang.srt.kernel_plugins.nvidia import binding as plugin_binding
+    from sgl_nvidia_mega.common.host import host_module
+
+    plugin_binding = host_module()
 
     from sgl_nvidia_mega.qwen3_5.sm103.attention.q35_cp_lite import CpLite
 
@@ -635,7 +640,8 @@ def test_the_build_covers_more_requests_only_where_a_slot_runs(
 
 
 def test_the_build_hands_over_the_binding_and_ships_the_bitwise_draft_entries():
-    from sgl_nvidia_mega._sglang_spec import ENTRIES
+    from sglang.kernels.plugin_kernels.megakernel.spec import ENTRIES
+
     from sgl_nvidia_mega.qwen3_5 import draft
 
     built = _verify()
@@ -737,7 +743,8 @@ def _draft_ctx():
 
 
 def test_the_mtp_draft_covers_no_step():
-    from sgl_nvidia_mega._sglang_spec import ENTRIES
+    from sglang.kernels.plugin_kernels.megakernel.spec import ENTRIES
+
     from sgl_nvidia_mega.qwen3_5 import draft
 
     built = draft.SPEC.build("lm", SimpleNamespace(context_len=4096), _draft_ctx())
@@ -755,7 +762,8 @@ def test_the_mtp_draft_covers_no_step():
 
 
 def test_an_explicit_policy_controls_the_draft_entries(monkeypatch):
-    from sgl_nvidia_mega._sglang_spec import ENTRIES
+    from sglang.kernels.plugin_kernels.megakernel.spec import ENTRIES
+
     from sgl_nvidia_mega.qwen3_5 import draft
 
     monkeypatch.setattr(runtime, "SLOTS", frozenset({"draft_loop", "draft_extend"}))
@@ -1240,6 +1248,7 @@ class _DraftParts:
     """Parts with no slot built: the stock model step."""
 
     def __init__(self, slots=frozenset(), tp_size=8):
+        self.lm = SimpleNamespace(is_mrope_enabled=False)
         self.slots, self.mkd, self.top1x, self.engaged = slots, None, None, []
         self.binding = SimpleNamespace(tp_size=tp_size)
 
@@ -1271,8 +1280,10 @@ def _stub_model_step(monkeypatch, calls):
     monkeypatch.setattr(layer, "top1", top1)
 
 
+@pytest.mark.parametrize("mrope", [False, True])
 def test_the_draft_loop_writes_each_steps_token_and_restores_the_positions(
     monkeypatch,
+    mrope,
 ):
     from sgl_nvidia_mega.qwen3_5.draft import SERVED_BS
     from sgl_nvidia_mega.qwen3_5.draft.loop import DraftLoop
@@ -1280,6 +1291,7 @@ def test_the_draft_loop_writes_each_steps_token_and_restores_the_positions(
     calls = []
     _stub_model_step(monkeypatch, calls)
     parts = _DraftParts()
+    parts.lm.is_mrope_enabled = mrope
     loop = DraftLoop(parts, num_steps=4)
     assert loop.step_for(SERVED_BS) == loop.step
     io = SimpleNamespace(
@@ -1288,7 +1300,7 @@ def test_the_draft_loop_writes_each_steps_token_and_restores_the_positions(
         topk_index=torch.tensor([[7]]),
         hidden_states=torch.tensor([[1.0, 2.0]]),
         positions=torch.tensor([100]),
-        mrope_positions=torch.tensor([[100], [100], [100]]),
+        mrope_positions=torch.tensor([[100], [101], [102]]),
         # request-major: step i writes slot 40 + i
         out_cache_loc=torch.tensor([40, 41, 42, 43]),
         steps=("m0", "m1", "m2"),
@@ -1300,9 +1312,13 @@ def test_the_draft_loop_writes_each_steps_token_and_restores_the_positions(
     # three draft steps at positions 100..102 on slots 40..42 with step i's metadata
     layers = [c for c in calls if c[0] == "layer"]
     assert [c[1:] for c in layers] == [
-        ([100], [40], "m0", "kv"),
-        ([101], [41], "m1", "kv"),
-        ([102], [42], "m2", "kv"),
+        (
+            [[100 + i], [101 + i], [102 + i]] if mrope else [100 + i],
+            [40 + i],
+            f"m{i}",
+            "kv",
+        )
+        for i in range(3)
     ]
     # step i + 1 embeds step i's token after its final-norm hidden state
     fcs = [c for c in calls if c[0] == "fc"]
@@ -1310,8 +1326,8 @@ def test_the_draft_loop_writes_each_steps_token_and_restores_the_positions(
     assert io.draft_tokens_out.tolist() == [[7, 20, 210, 110]]
     assert io.positions.tolist() == [100] and io.mrope_positions.tolist() == [
         [100],
-        [100],
-        [100],
+        [101],
+        [102],
     ]
 
 
@@ -1492,6 +1508,7 @@ def test_the_draft_extend_writes_the_selected_rows_outputs(monkeypatch):
     calls = []
     _stub_model_step(monkeypatch, calls)
     parts = _DraftParts()
+    parts.lm.is_mrope_enabled = True
     extend = DraftExtend(parts, tokens_per_request=3)
     assert extend.step_for(1) == extend.step and extend.step_for(4) is None
     io = SimpleNamespace(
@@ -1499,6 +1516,7 @@ def test_the_draft_extend_writes_the_selected_rows_outputs(monkeypatch):
         tokens_per_request=3,
         input_ids=torch.tensor([5, 6, 7]),
         positions=torch.tensor([10, 11, 12]),
+        mrope_positions=None,
         hidden_states=torch.tensor([[1.0], [2.0], [3.0]]),
         out_cache_loc=torch.tensor([20, 21, 22]),
         select_index=torch.tensor([1]),
@@ -1540,6 +1558,7 @@ def test_multi_draft_extend_uses_split_fc_only_within_its_bound(monkeypatch, req
         input_ids=torch.arange(rows),
         hidden_states=torch.ones(rows, 1),
         positions=None,
+        mrope_positions=None,
         out_cache_loc=None,
         attn=None,
         kv=None,
@@ -1861,7 +1880,8 @@ def test_prefill_plan_keeps_real_multimodal_batches_on_stock():
 
 
 def test_prefill_unsupported_view_returns_the_original_before_state_writes():
-    from sgl_nvidia_mega._sglang_spec import Step
+    from sglang.kernels.plugin_kernels.megakernel.spec import Step
+
     from sgl_nvidia_mega.qwen3_5.runtime.prefill import Qwen35Prefill
 
     model = SimpleNamespace(
@@ -1875,7 +1895,9 @@ def test_prefill_unsupported_view_returns_the_original_before_state_writes():
 
 
 def test_prefill_keeps_stock_speculative_hooks_under_the_runtime_switch(monkeypatch):
-    from sglang.srt.kernel_plugins.nvidia import binding as plugin_binding
+    from sgl_nvidia_mega.common.host import host_module
+
+    plugin_binding = host_module()
 
     from sgl_nvidia_mega.qwen3_5.runtime.prefill import Qwen35Prefill
 
@@ -1887,7 +1909,11 @@ def test_prefill_keeps_stock_speculative_hooks_under_the_runtime_switch(monkeypa
     monkeypatch.setenv("SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION", "1")
     monkeypatch.setattr(plugin_binding, "built_megakernel", lambda lm: built)
     defaults = object()
-    assert plugin_binding.bind_speculative_runtime_hooks(model, defaults) is defaults
+    options = {"enabled": True} if hasattr(plugin_binding, "ForwardBinding") else {}
+    assert (
+        plugin_binding.bind_speculative_runtime_hooks(model, defaults, **options)
+        is defaults
+    )
 
 
 def _gdn_prefill_state_case(monkeypatch, strided):
@@ -1968,38 +1994,30 @@ def _gdn_prefill_state_case(monkeypatch, strided):
         state_checkpoint_every_n_tokens=None,
         prefill_state_staging=None,
     )
-    backend = SimpleNamespace(
-        prefill_graph_metadata=None,
-        forward_metadata=meta,
-        mis_metadata=None,
-        kernel_prefill_metadata=None,
-        requires_contiguous_prefill_state=True,
-        state_layer_cache=lambda _: SimpleNamespace(
-            conv=(conv[0],), temporal=temporal[0]
+    # Exercise the native prefill helpers without constructing the GPU pools.
+    backend = object.__new__(gdn_backend.GDNAttnBackend)
+    backend.prefill_graph_metadata = None
+    backend.forward_metadata = meta
+    backend.mis_metadata = None
+    backend.kernel_prefill_metadata = None
+    backend.requires_contiguous_prefill_state = True
+    backend._use_strided_target_verify_qkv = False
+    backend.state_layer_cache = lambda _: SimpleNamespace(
+        conv=(conv[0],), temporal=temporal[0]
+    )
+    backend.kernel_dispatcher = SimpleNamespace(
+        extend=recurrence,
+        extend_kernel=SimpleNamespace(
+            defers_prefill_gates=False,
+            supports_track_state_snapshot=False,
+            extend_honors_slot_pitch=False,
         ),
-        kernel_dispatcher=SimpleNamespace(
-            extend=recurrence,
-            extend_kernel=SimpleNamespace(
-                defers_prefill_gates=False,
-                supports_track_state_snapshot=False,
-                extend_honors_slot_pitch=False,
-            ),
-        ),
-        _prefill_gates=lambda *args: (torch.zeros(1, 4, 1), torch.zeros(1, 4, 1)),
     )
-    backend._convolve_prefill = lambda *args: (
-        gdn_backend.GDNAttnBackend._convolve_prefill(backend, *args)
-    )
-    backend._prefill_kernels_follow_slot_pitch = lambda *args: (
-        gdn_backend.GDNAttnBackend._prefill_kernels_follow_slot_pitch(backend, *args)
-    )
-    backend._prefill_state_staging = lambda: (
-        gdn_backend.GDNAttnBackend._prefill_state_staging(backend)
-    )
+    backend._prefill_gates = lambda *args: (torch.zeros(1, 4, 1), torch.zeros(1, 4, 1))
 
     def native():
-        return gdn_backend.GDNAttnBackend.forward_extend(
-            backend, layer, fb, torch.zeros(4, 6), torch.zeros(4, 1), torch.zeros(4, 1)
+        return backend.forward_extend(
+            layer, fb, torch.zeros(4, 6), torch.zeros(4, 1), torch.zeros(4, 1)
         )
 
     return view, fb, layer, calls, native, convolve, recurrence
@@ -2042,8 +2060,10 @@ def test_strided_prefill_falls_back_before_writes_and_preserves_the_sink(
         torch.testing.assert_close(state, expected)
 
 
+@pytest.mark.parametrize("final_only", [False, True])
 def test_contiguous_prefill_keeps_main_request_indices_without_zero_based_staging(
     monkeypatch,
+    final_only,
 ):
     from sglang.srt.layers.attention.linear.kernels import state_pool_io
 
@@ -2098,6 +2118,14 @@ def test_contiguous_prefill_keeps_main_request_indices_without_zero_based_stagin
         norm=lambda core, z: core,
         out_proj=lambda core: (core, None),
     )
+    if final_only:
+        view.has_track = True
+        view.track_conv_dst = torch.empty(0, dtype=torch.long)
+        view.track_conv_indices = torch.empty((0, 3), dtype=torch.long)
+        view.track_ssm_h_src = None
+        view.track_ssm_final_src = torch.tensor([5])
+        view.track_ssm_final_dst = torch.tensor([6])
+        expected[1][:, 6] = expected[1][:, 5]
     assert prefill.unsupported(view) == ""
     got = prefill.step(gdn, torch.zeros(4, 2), view, fb)
     torch.testing.assert_close(got, native_out.reshape(4, 2))

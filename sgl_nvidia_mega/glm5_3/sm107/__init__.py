@@ -4,7 +4,7 @@
 tokens: the 75-layer decoder chain, dense layers 0-2, the fused MTP draft and the
 fused verify tail, launched from prebuilt cubins.
 
-glm5_3's specs serve it. With ``--enable-nvidia-megakernel`` at TP16,
+glm5_3's specs serve it. With ``--enable-megakernel`` at TP16,
 ``glm5_3/spec.py`` and ``glm5_3/draft.py`` dispatch here: ``config_reasons`` at
 argument resolution, ``model_reasons`` and ``build_target`` / ``build_draft`` at
 load. There is no other switch. The cubin directory is configuration, not a switch:
@@ -72,8 +72,7 @@ SGLANG_READS = {
     ),
     "srt/runtime_context.py": ("get_server_args",),
     "srt/arg_groups/fields/*.py": ("model_path", "speculative_draft_model_path"),
-    "srt/kernel_plugins/nvidia/binding.py": ("get_device_target|device_isa",),
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": ("Step",),
+    "kernels/plugin_kernels/megakernel/spec.py": ("Step",),
 }
 
 
@@ -96,15 +95,17 @@ def artifact_reasons() -> list[str]:
 
 def config_reasons(cfg, hf_config) -> list[str]:
     """Every reason the TP16 setup cannot be served, at argument resolution."""
-    import sglang.srt.kernel_plugins.nvidia.binding as binding
-
+    from sgl_nvidia_mega.common.host import host_module
     from sgl_nvidia_mega.glm5_3.spec import pinned_reasons
 
     reasons = []
-    get_device_target = getattr(binding, "get_device_target", None)
-    if get_device_target is None:
-        get_device_target = binding.device_isa
-    target = get_device_target()
+    binding = host_module()
+    if hasattr(binding, "ForwardBinding"):
+        from sgl_nvidia_mega.binding import BINDING
+
+        target = BINDING.get_device_target(None)
+    else:
+        target = binding.get_device_target()
     if target != ISA:
         reasons.append(f"TP{TP_SIZE} runs on {ISA} (Rubin) only, not {target}")
     reasons += pinned_reasons(cfg, SERVER_ARGS, ENV)
@@ -135,7 +136,7 @@ def model_reasons(model) -> list[str]:
 
 @functools.lru_cache(maxsize=None)
 def _step_class():
-    from sgl_nvidia_mega._sglang_spec import Step
+    from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
     return Step
 

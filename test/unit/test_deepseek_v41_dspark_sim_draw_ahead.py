@@ -25,6 +25,17 @@ from sgl_nvidia_mega.deepseek_v41.dspark.verify import (
 GAMMA, BS = 5, 3
 
 
+def _target_worker():
+    return SimpleNamespace(
+        random_seed=1234,
+        model_runner=SimpleNamespace(
+            model_config=SimpleNamespace(
+                hf_text_config=SimpleNamespace(model_type="deepseek_v41")
+            )
+        ),
+    )
+
+
 def _worker():
     correct_len = torch.zeros((1,), dtype=torch.int64)
     epilogue = DsparkVerifyEpilogue(
@@ -35,13 +46,19 @@ def _worker():
         simulated_num_correct_drafts=correct_len,
         simulate_fold=True,
     )
-    executor = TargetVerifyExecutor.__new__(TargetVerifyExecutor)
-    executor.gamma = GAMMA
-    executor._simulate_acc_len = 3.51
-    executor._simulated_num_correct_drafts = correct_len
-    executor._simulated_acc_len_rng = simulated_acc_len_generator(1234)
-    executor._simulated_bonus_seed = None
-    executor.verify_epilogue = epilogue
+    # SGLang's own constructor, so the executor holds every member its draw reads
+    # (sgl-project/sglang#56519 added the lean draw and the host seed buffer); its
+    # generator is simulated_acc_len_generator(random_seed), as the plugin's below.
+    executor = TargetVerifyExecutor(
+        target_worker=_target_worker(),
+        gamma=GAMMA,
+        verify_num_draft_tokens=GAMMA + 1,
+        model_runner=object(),
+        tp_sync=SimpleNamespace(sync=lambda site, t: None, enabled=lambda s: False),
+        verify_epilogue=epilogue,
+        simulate_acc_len=3.51,
+        simulated_num_correct_drafts=correct_len,
+    )
     w = worker_mod.DSparkRuntime.__new__(worker_mod.DSparkRuntime)
     w._verify_executor = executor
     w.num_sim_draws_ahead = 0
@@ -92,14 +109,7 @@ def test_ahead_matches_after_draft():
 
 def _plugin_executor(**kwargs):
     return VerifyExecutor(
-        target_worker=SimpleNamespace(
-            random_seed=1234,
-            model_runner=SimpleNamespace(
-                model_config=SimpleNamespace(
-                    hf_text_config=SimpleNamespace(model_type="deepseek_v41")
-                )
-            ),
-        ),
+        target_worker=_target_worker(),
         gamma=GAMMA,
         verify_num_draft_tokens=GAMMA + 1,
         model_runner=object(),

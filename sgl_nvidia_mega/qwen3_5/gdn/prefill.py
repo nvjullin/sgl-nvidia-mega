@@ -83,15 +83,8 @@ SGLANG_MIRRORS = {
     # mode, which refuses the trtllm_mha attention this spec requires.
     # sgl-project/sglang#42388 adds lossless tuple verify in the target-verify arm only.
     # sgl-project/sglang#52974 casts tracked activations to the conv-state dtype (a no-op when they match).
-    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": (
-        "3ea1a8e0a1b5c8c2",
-        "3934190b77b77393",
-        # sgl-project/sglang#56614: replayssm_ring_indices renamed request_units (same ids)
-        "a82384cecc5a41da",
-        # Request-local arena scratch is used only by the recurrent verify arm.
-        "7ee4c9674d131e0b",
-    ),
-    "srt/layers/attention/hybrid_linear_attn_backend.py:MambaAttnBackendBase._track_mamba_state_extend": "84c447ca707eba64",
+    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": "a9bef5cff9dae701",
+    "srt/layers/attention/hybrid_linear_attn_backend.py:MambaAttnBackendBase._track_mamba_state_extend": "75f96c875d603974",
 }
 
 FUSED_SPLIT_LIMIT = 8192
@@ -191,7 +184,7 @@ def step(gdn, hidden, view, forward_batch):
         inplace_update=True,
     )
     if view.has_track:
-        if view.track_ssm_h_src.numel():
+        if view.track_ssm_h_src is not None and view.track_ssm_h_src.numel():
             ssm[view.track_ssm_h_dst] = h.squeeze(0)[view.track_ssm_h_src].to(
                 ssm.dtype, copy=False
             )

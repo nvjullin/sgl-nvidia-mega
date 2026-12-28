@@ -7,13 +7,25 @@ and programmatic dependent launch, instead of op by op.
 
 The package is an SGLang
 [general plugin](https://github.com/sgl-project/sglang/blob/main/docs/docs/hardware-platforms/plugin.mdx).
-Start SGLang with `--enable-nvidia-megakernel` and it checks the setup at
+Start SGLang with `--enable-megakernel` and it checks the setup at
 startup, builds the megakernel after the model loads, and runs the covered steps
 with it; every other step runs SGLang's own code, and every rank logs
 `NVIDIA megakernel: active (…)`. Without the flag, SGLang runs untouched.
 
 > **Experimental:** the kernels, the models and setups they cover, and the switch
 > may change.
+
+## SGLang binding
+
+SGLang selects the binding through the active platform. On CUDA,
+`sgl_nvidia_mega.binding.NvidiaBinding` supplies GPU target detection,
+SM residency checks, memory reporting and capture state. SGLang owns the
+model views, host adapters, TP coordination and forward dispatch.
+
+API v6 uses this shared binding. This release also supports API v5 on SGLang main
+before [sglang#53207](https://github.com/sgl-project/sglang/pull/53207).
+The older host provides its own binding. Upgrade this package before
+switching SGLang to the shared binding.
 
 ## Supported models
 
@@ -25,8 +37,9 @@ with it; every other step runs SGLang's own code, and every rank logs
 | Kimi K3 (MXFP4) | GB300; B300, B200, GB200 | 8 | Decode and fixed-width verify | [kimi_k3](docs/models/kimi_k3.md) |
 | Kimi K3.1 (MXFP4) | GB300; B300, B200, GB200 | 8; 16 | DFlash target verify and DFlash2 draft | [kimi_k31](docs/models/kimi_k31.md) |
 | Qwen3.8-Flash-Next (NVFP4) | Rubin | 1; 4 with every op on SGLang's module | Target verify, decode and MTP draft-extend; prefill and extend | [qwen3_8](docs/models/qwen3_8.md) |
-| Muse Spark | GB300 | 4; 8 (one request, `verify_mk`) | DFlash target verify | [muse_spark](sgl_nvidia_mega/muse_spark/PORT-NOTES-sm103.md) |
+| Muse Spark | GB300 | 4; 8 (one request, `MUSE_VR_VERIFY_MK=1` plus `--enable-megakernel`) | DFlash target verify | [muse_spark](sgl_nvidia_mega/muse_spark/PORT-NOTES-sm103.md) |
 | MiniMax-M3.1-Flash (NVFP4) | GB300, Rubin | 4 | DSpark target verify at 1 to 16 requests and the draft's Markov proposal | [minimax_m31](docs/models/minimax_m31.md) |
+| ERNIE 5.5 Flash (MXFP4) | SM103; SM100 | 4 | Captured decode and DSpark/MTP verify up to 16 rows | [ernie55](docs/models/ernie55.md) |
 
 B300, B200 and GB200 (148 SMs) are admitted with `sm148`; the model pages give
 the exact row widths, batch sizes and what was validated on each.
@@ -37,9 +50,10 @@ default, behind its own switches); see [docs/spec_step.md](docs/spec_step.md).
 ## Installation
 
 Use SGLang's CUDA 13 image, which provides SGLang, FlashInfer, CuTe DSL and the
-CUDA Python bindings. The package needs an SGLang with the megakernel plugin
-interface (`sglang.kernels.plugin_kernels.nvidia`); some models need further
-SGLang bindings, listed on their pages. Then:
+CUDA Python bindings. This package supports the API v5 and v6 registries in
+`sglang.kernels.plugin_kernels.megakernel.spec`. The NVIDIA-specific spec
+and requirements live in [common/spec.py](sgl_nvidia_mega/common/spec.py).
+Some models need additional SGLang bindings listed on their pages.
 
 ```bash
 git clone https://github.com/sgl-project/sgl-nvidia-mega.git
@@ -62,7 +76,7 @@ python -m sglang.launch_server \
   --engram-config '{"placement": "cpu"}' \
   --speculative-algorithm DSPARK \
   --speculative-dspark-block-size 5 \
-  --enable-nvidia-megakernel
+  --enable-megakernel
 ```
 
 Each model page has its launch command. An unsupported setup stops the server

@@ -38,27 +38,27 @@ import logging
 from typing import Optional
 
 import torch
-
-from sgl_nvidia_mega._sglang_spec import (
-    MegakernelSpec,
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     Numerics,
     NumericsKind,
     Step,
-    get_device_targets,
-    launch_options,
-    make_requirements,
 )
+
 from sgl_nvidia_mega.common import cute_cache
+from sgl_nvidia_mega.common.spec import (
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
+)
 from sgl_nvidia_mega.kimi_k31 import spec as target
 from sgl_nvidia_mega.kimi_k31.dflash.protocol import DRAFT_CHAINS, RUNTIME
 
 # The SGLang names this module reads, by file under the sglang package; test/unit/test_contract.py pins them.
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
-        "MegakernelSpec",
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "server_args",
+        "device_targets",
         "Numerics",
         "NumericsKind",
-        "Requirements",
         "Step",
     ),
     "srt/distributed/parallel_state.py": (
@@ -850,16 +850,16 @@ def _build(model, hf_config, ctx) -> DraftLayersOnChain:
     return built
 
 
-SPEC = MegakernelSpec(
+SPEC = NvidiaMegakernelSpec(
     name="kimi_k31_dflash2_draft_chain_nvidia",
     # the target's devices: the draft shares its GPUs; stage 1 is built for TP16 full decode graphs
-    **launch_options(
-        make_requirements(
-            device_targets=get_device_targets(target.SPEC.requires),
-            tp_sizes=frozenset({16}),
-            decode_graph_backends=frozenset({"full"}),
-        ),
-        "speculative_algorithm",
+    requires=NvidiaRequirements(
+        device_targets=target.SPEC.requires.device_targets,
+        tp_sizes=frozenset({16}),
+        decode_graph_backends=frozenset({"full"}),
+        server_args={
+            "speculative_algorithm": frozenset(),
+        },
     ),
     numerics=NUMERICS,
     max_rows=ROWS,

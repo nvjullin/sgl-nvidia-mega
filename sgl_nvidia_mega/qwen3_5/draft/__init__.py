@@ -24,13 +24,14 @@ from __future__ import annotations
 import logging
 from typing import Callable, Optional
 
-from sgl_nvidia_mega._sglang_spec import (
-    MegakernelSpec,
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     Numerics,
     NumericsKind,
-    get_device_targets,
-    launch_options,
-    make_requirements,
+)
+
+from sgl_nvidia_mega.common.spec import (
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
 )
 from sgl_nvidia_mega.qwen3_5 import spec as target
 
@@ -38,12 +39,12 @@ logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
-        "MegakernelSpec",
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "server_args",
+        "device_targets",
         "Numerics",
         "NumericsKind",
         "TOLERANCE",
-        "Requirements",
         '"draft_loop"',
         '"draft_extend"',
         '"begin_draft_round"',
@@ -228,18 +229,18 @@ def _build(model, hf_config, ctx) -> MtpDraft:
     )
 
 
-SPEC = MegakernelSpec(
+SPEC = NvidiaMegakernelSpec(
     name="Qwen3.5 MTP draft",
     # the target's devices, TP size, dtype and decode graphs: the draft shares its GPUs
-    **launch_options(
-        make_requirements(
-            device_targets=get_device_targets(target.REQUIREMENTS),
-            tp_sizes=target.REQUIREMENTS.tp_sizes,
-            dtypes=target.REQUIREMENTS.dtypes,
-            decode_graph_backends=target.REQUIREMENTS.decode_graph_backends,
-        ),
-        "speculative_algorithm",
-        "ep_size",
+    requires=NvidiaRequirements(
+        device_targets=target.REQUIREMENTS.device_targets,
+        tp_sizes=target.REQUIREMENTS.tp_sizes,
+        dtypes=target.REQUIREMENTS.dtypes,
+        decode_graph_backends=target.REQUIREMENTS.decode_graph_backends,
+        server_args={
+            "speculative_algorithm": frozenset(),
+            "ep_size": frozenset(),
+        },
     ),
     # under expert parallelism the draft MoE and the slots on it stay SGLang's
     # (runtime.EP_STOCK_SLOTS)

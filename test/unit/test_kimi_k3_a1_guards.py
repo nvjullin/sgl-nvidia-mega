@@ -12,11 +12,11 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 import torch
-
-from sgl_nvidia_mega._sglang_spec import BuildContext
+from sglang.kernels.plugin_kernels.megakernel.spec import BuildContext
 
 try:
-    from sglang.srt.kernel_plugins.nvidia.binding import (
+    from sglang.srt.kernel_plugins.megakernel.views import (
+        _VIEW_DTYPES,
         HybridPoolView,
         HybridStepView,
         KdaPoolView,
@@ -28,11 +28,12 @@ try:
 except ModuleNotFoundError as error:
     if error.name not in (
         "sglang.srt.kernel_plugins",
-        "sglang.srt.kernel_plugins.nvidia",
-        "sglang.srt.kernel_plugins.nvidia.binding",
+        "sglang.srt.kernel_plugins.megakernel",
+        "sglang.srt.kernel_plugins.megakernel.views",
     ):
         raise
-    from sglang.srt.megakernels.binding import (
+    from sglang.srt.kernel_plugins.nvidia.binding import (
+        _VIEW_DTYPES,
         HybridPoolView,
         HybridStepView,
         KdaPoolView,
@@ -43,7 +44,7 @@ except ModuleNotFoundError as error:
     )
 
 # MlaPoolView carries its dtypes as codes into this table
-from sglang.srt.kernel_plugins.nvidia.binding import _VIEW_DTYPES  # noqa: E402
+
 
 DTYPE_CODE = {dtype: code for code, dtype in _VIEW_DTYPES.items()}
 

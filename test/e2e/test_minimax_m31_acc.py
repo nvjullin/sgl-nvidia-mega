@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Accuracy of MiniMax-M3.1-Flash with --enable-nvidia-megakernel against native SGLang:
+"""Accuracy of MiniMax-M3.1-Flash with --enable-megakernel against native SGLang:
 4 x GB300, TP4, NVFP4 checkpoint, DSpark block 7 (8-row verify steps), one server for
 1-16 running requests. The performance half of the pair is test_minimax_m31_perf.py.
 

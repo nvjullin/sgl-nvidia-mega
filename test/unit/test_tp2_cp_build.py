@@ -27,7 +27,9 @@ import torch
 def test_actual_cp_layout_filters_before_target_build(
     monkeypatch, name, tp, dp, ep, batch, expects_cp
 ):
-    from sglang.srt.kernel_plugins.nvidia import binding as plugin_binding
+    from sgl_nvidia_mega.common.host import host_module
+
+    plugin_binding = host_module()
 
     from sgl_nvidia_mega.qwen3_5 import runtime
     from sgl_nvidia_mega.qwen3_5 import spec as target

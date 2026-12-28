@@ -15,7 +15,7 @@
 
 namespace attn_ring::score {
 
-constexpr uint32_t kPartial = 0;     // f32 [local page][8 rows][8 warps] (SCORE), then TopK scratch
+constexpr uint32_t kPartial = 0; // f32 [local page][8 rows][8 warps] (SCORE), then TopK scratch
 constexpr uint32_t kTopkScratch = 0; // topk::Scratch (after the SCORE fold)
 constexpr uint32_t kIds = kTopkScratch + sizeof(topk::Scratch); // int [16]
 
@@ -118,8 +118,8 @@ __device__ __forceinline__ void page_mma_pre(const PageA &h, const HalfB (&qh)[4
 
 // QI B fragments from the finisher's records: lane (row t = lane / 4, s = lane % 4) needs record
 // (t, 4 kc + s) for kc = 0..3. Polls until every record carries this call's tag.
-constexpr uint32_t kQiStage = 16384; // uint2 [32 lanes][4] (after the SCORE partials)
-static_assert(kQiStage >= kMaxScorePagesPerCta * kTokens * kConsumerWarps * 4 &&
+constexpr uint32_t kQiStage = kMaxScorePagesPerCta * kRows * kConsumerWarps * 4; // uint2 [32][4]
+static_assert(kQiStage >= kMaxScorePagesPerCta * kRows * kConsumerWarps * 4 &&
                   kQiStage + 1024 <= kScratchBytes,
               "QI staging fits the scratch after the SCORE partials");
 // recs: records of 8 consecutive query rows (16 per row), e.g. QI or the Q heads 0..7 / 8..15 of
@@ -150,7 +150,7 @@ __device__ __forceinline__ void poll_query_frag(const Params &p, const Deadline<
 // Score the <= 3 pages of one ring item; warp w covers page tokens 16w .. 16w+15 and keeps
 // its per-(page, row) maximum in shared memory: partial[local page][row][warp]. No barrier per
 // item; score_fold reduces the whole range once after the last item.
-constexpr uint32_t kPartialPage = kTokens * kConsumerWarps; // floats per local page
+constexpr uint32_t kPartialPage = kRows * kConsumerWarps; // floats per local page
 static_assert(kMaxScorePagesPerCta * kPartialPage * 4 <= kScratchBytes,
               "SCORE partials fit the scratch");
 __device__ __forceinline__ void score_pages(uint8_t *scratch, uint32_t slot, int first_page,
@@ -170,7 +170,7 @@ __device__ __forceinline__ void score_pages(uint8_t *scratch, uint32_t slot, int
       const int lp = first_page + j;
       if (lp >= mask_page) {
         const int token = lp * kPage + token_begin + (lane >> 2);
-        const int query = kv - kTokens + 2 * (lane & 3);
+        const int query = kv - kRows + 2 * (lane & 3);
         if (token > query)
           acc[0] = -1.0e30f;
         if (token > query + 1)
@@ -210,7 +210,7 @@ __device__ __forceinline__ void score_pages(uint8_t *scratch, uint32_t slot, int
     const int lp = first_page + j;
     if (lp >= mask_page) {
       const int token = lp * kPage + token_begin + (lane >> 2);
-      const int query = kv - kTokens + 2 * (lane & 3);
+      const int query = kv - kRows + 2 * (lane & 3);
       if (token > query)
         acc[j][0] = -1.0e30f;
       if (token > query + 1)
@@ -263,7 +263,7 @@ __device__ __forceinline__ void score_item_pre(uint8_t *scratch, const PageA (&p
     const int lp = first_page + j;
     if (lp >= mask_page) {
       const int token = lp * kPage + token_begin + (lane >> 2);
-      const int query = kv - kTokens + 2 * (lane & 3);
+      const int query = kv - kRows + 2 * (lane & 3);
       if (token > query)
         acc[j][0] = -1.0e30f;
       if (token > query + 1)
@@ -296,16 +296,17 @@ __device__ __forceinline__ void score_item_pre(uint8_t *scratch, const PageA (&p
   }
 }
 
-// Page score = max over the eight warps' token slices, for every page of [begin, begin + count).
+// Page score = max over the eight warps' token slices, for every page of [begin, begin + count) and
+// every row of the request whose first row is row0.
 __device__ __forceinline__ uint8_t *score_rec(const Params &p, int row, int page) {
   return p.arena + arena::kScoreRec + (size_t(row) * kMaxPages + page) * 8;
 }
-__device__ __forceinline__ void score_fold(const Params &p, uint8_t *scratch, int begin, int count,
-                                           int kv, uint32_t tag, int tid) {
+__device__ __forceinline__ void score_fold(const Params &p, uint8_t *scratch, int row0, int begin,
+                                           int count, uint32_t tag, int tid) {
   const float *partial = reinterpret_cast<const float *>(scratch + kPartial);
   consumer_sync();
-  for (int idx = tid; idx < count * kTokens; idx += kConsumerThreads) {
-    const int j = idx / kTokens, row = idx % kTokens;
+  for (int idx = tid; idx < count * kRows; idx += kConsumerThreads) {
+    const int j = idx / kRows, row = idx % kRows;
     const float4 lo =
         *reinterpret_cast<const float4 *>(partial + j * kPartialPage + row * kConsumerWarps);
     const float4 hi =
@@ -313,7 +314,7 @@ __device__ __forceinline__ void score_fold(const Params &p, uint8_t *scratch, in
     const float s = fmaxf(fmaxf(fmaxf(lo.x, lo.y), fmaxf(lo.z, lo.w)),
                           fmaxf(fmaxf(hi.x, hi.y), fmaxf(hi.z, hi.w)));
     // A tagged record (value and epoch in one single-copy-atomic store), polled directly by TOPK.
-    st_rec64(score_rec(p, row, begin + j), __float_as_uint(s), tag);
+    st_rec64(score_rec(p, row0 + row, begin + j), __float_as_uint(s), tag);
   }
 }
 
@@ -322,20 +323,22 @@ __device__ __forceinline__ void score_fold(const Params &p, uint8_t *scratch, in
 __device__ __forceinline__ uint8_t *topk_record(const Params &p, int row, int slot) {
   return p.arena + arena::kTopkRec + (size_t(row) * kTopK + slot) * 16;
 }
+// row: the row inside its request (kv: that request's length).
 __device__ __forceinline__ int valid_tokens(int kv, int row, int logical) {
-  const int last = kv - kTokens + row; // position of this row
+  const int last = kv - kRows + row; // position of this row
   const int local = last / kPage;
   return logical == local ? last + 1 - local * kPage : kPage;
 }
 
 // All 256 consumer threads call (the selection polls the row's score records until every one
-// carries this call's tag); runtime_topk uses named barrier 2 for them.
+// carries this call's tag); runtime_topk uses named barrier 2 for them. row: the call's row
+// (request row / 8), kv: its request's length, kv_table: its request's page table.
 __device__ __forceinline__ void topk_row(const Params &p, uint8_t *scratch, const int *kv_table,
                                          int row, int kv, uint32_t tag, int tid) {
   int *ids = reinterpret_cast<int *>(scratch + kIds);
   auto &rt = *reinterpret_cast<topk::Scratch *>(scratch + kTopkScratch);
   static_assert(kIds + 64 <= kScratchBytes, "TopK scratch fits");
-  const int visible = visible_pages(kv, row);
+  const int visible = visible_pages(kv, row % kRows);
   topk::select(score_rec(p, row, 0), tag, visible, rt, ids);
   // The page table (cp.async copies issued before the selection) is complete and CTA-visible.
   cp_async_wait_all();
@@ -345,7 +348,7 @@ __device__ __forceinline__ void topk_row(const Params &p, uint8_t *scratch, cons
     p.kv_block_indexes[row * kTopK + tid] = logical;
     const int physical = logical >= 0 ? kv_table[logical] : -1;
     st_rec(topk_record(p, row, tid), uint32_t(logical), uint32_t(physical),
-           uint32_t(logical >= 0 ? valid_tokens(kv, row, logical) : 0), tag);
+           uint32_t(logical >= 0 ? valid_tokens(kv, row % kRows, logical) : 0), tag);
   }
 }
 

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""The token-parallel MoE of a MiniMax-M3.1 decode layer on TP4: eight rows, the FP32
+"""The token-parallel MoE of a MiniMax-M3.1 decode layer on TP4: eight (or, with the
+expert-grouped routed path, sixteen) rows, the FP32
 router, the MXFP8 shared expert, the NVFP4 routed experts (top-4 of 128) and the TP4
 all-reduce in one cooperative launch per rank (``kernel/src/moe_token_parallel.cu``).
 
@@ -24,16 +25,41 @@ T, H, I, E, K = 8, 6144, 768, 128, 4
 R = T * K
 GRID, THREADS, SMEM_BYTES = 144, 384, 232448
 ARENA_BYTES = 16 << 20
-# Arena offsets of the activation hand-offs (kernel/include/sm100/common/layout.hpp)
-SHARED_INPUT = 12 << 20
-SHARED_INPUT_SCALE = SHARED_INPUT + T * H
-ROUTED_INPUT = SHARED_INPUT_SCALE + T * (H // 32)
-ROUTED_INPUT_SCALE = ROUTED_INPUT + T * (H // 2)
-SHARED_MID = ROUTED_INPUT_SCALE + T * (H // 16)
-SHARED_MID_SCALE = SHARED_MID + T * I
-ROUTED_MID = SHARED_MID_SCALE + T * (I // 32)
-ROUTED_MID_SCALE = ROUTED_MID + R * (I // 2)
-UPGATE_K, SHARED_GU_PAGES_PER_SLOT, SHARED_CTAS = 512, 3, 16
+UPGATE_K, SHARED_CTAS = 512, 16
+ROWS = (8, 16)
+
+
+class Layout:
+    """The launch geometry and arena offsets of the build for ``rows`` rows
+    (kernel/include/sm100/common/layout.hpp)."""
+
+    def __init__(self, rows: int):
+        if rows not in ROWS:
+            raise ValueError(f"rows must be one of {ROWS}")
+        t = self.rows = rows
+        self.grid = 208 if t == 16 else 144
+        self.shared_gu_pages_per_slot = 2 if t == 16 else 3
+        self.shared_input = 12 << 20
+        self.shared_input_scale = self.shared_input + t * H
+        self.routed_input = self.shared_input_scale + t * (H // 32)
+        self.routed_input_scale = self.routed_input + t * (H // 2)
+        self.shared_mid = self.routed_input_scale + t * (H // 16)
+        self.shared_mid_scale = self.shared_mid + t * I
+        self.routed_mid = self.shared_mid_scale + t * (I // 32)
+        self.routed_mid_scale = self.routed_mid + t * K * (I // 2)
+
+
+# The eight-row build's (kept for callers of the module constants)
+_EIGHT = Layout(8)
+SHARED_INPUT = _EIGHT.shared_input
+SHARED_INPUT_SCALE = _EIGHT.shared_input_scale
+ROUTED_INPUT = _EIGHT.routed_input
+ROUTED_INPUT_SCALE = _EIGHT.routed_input_scale
+SHARED_MID = _EIGHT.shared_mid
+SHARED_MID_SCALE = _EIGHT.shared_mid_scale
+ROUTED_MID = _EIGHT.routed_mid
+ROUTED_MID_SCALE = _EIGHT.routed_mid_scale
+SHARED_GU_PAGES_PER_SLOT = _EIGHT.shared_gu_pages_per_slot
 
 # The kernel's exact-IEEE contract (no fast math, no flush to zero), and the half and
 # bfloat16 operator macros it was validated with.
@@ -64,6 +90,7 @@ extern "C" __device__ long long minimax_m31_moe_constants[] = {
 SYMBOL = "_ZN8mega_moe14token_parallel10moe_kernelENS0_10KernelArgsE"
 
 # (name, dtype, shape) of a layer's tensors, in the order of Args' pointers; then its output
+# (the eight-row build's: ``tensor_shapes`` gives another build's)
 TENSORS = (
     ("hidden", torch.bfloat16, (T, H)),
     ("residual", torch.bfloat16, (T, H)),
@@ -82,6 +109,16 @@ TENSORS = (
     ("routed_fc2_alpha", torch.float32, (E,)),
 )
 OUTPUT = ("output", torch.bfloat16, (T, H))
+# the tensors with a row per token
+ROW_TENSORS = frozenset({"hidden", "residual", "output"})
+
+
+def tensor_shapes(rows: int) -> dict[str, tuple[int, ...]]:
+    """Each of TENSORS' and OUTPUT's shapes for the build of ``rows`` rows."""
+    return {
+        name: (rows, *shape[1:]) if name in ROW_TENSORS else shape
+        for name, _, shape in (*TENSORS, OUTPUT)
+    }
 
 
 class Args(ctypes.Structure):
@@ -129,55 +166,77 @@ class Args(ctypes.Structure):
 ) = range(7)
 MAPS_OFFSET = (ctypes.sizeof(Args) + 63) // 64 * 64
 KERNEL_ARGS_BYTES = MAPS_OFFSET + 128 * 7
-# minimax_m31_moe_constants in SOURCE, as the host uses them
-CONSTANTS = (
-    GRID,
-    THREADS,
-    SMEM_BYTES,
-    ARENA_BYTES,
-    SHARED_INPUT,
-    SHARED_INPUT_SCALE,
-    ROUTED_INPUT,
-    ROUTED_INPUT_SCALE,
-    SHARED_MID,
-    SHARED_MID_SCALE,
-    ROUTED_MID,
-    ROUTED_MID_SCALE,
-    UPGATE_K,
-    SHARED_GU_PAGES_PER_SLOT,
-    SHARED_CTAS,
-    ctypes.sizeof(Args),
-    MAPS_OFFSET,
-    KERNEL_ARGS_BYTES,
-)
+
+
+def constants(layout: Layout) -> tuple:
+    """minimax_m31_moe_constants in SOURCE, as the host uses them."""
+    return (
+        layout.grid,
+        THREADS,
+        SMEM_BYTES,
+        ARENA_BYTES,
+        layout.shared_input,
+        layout.shared_input_scale,
+        layout.routed_input,
+        layout.routed_input_scale,
+        layout.shared_mid,
+        layout.shared_mid_scale,
+        layout.routed_mid,
+        layout.routed_mid_scale,
+        UPGATE_K,
+        layout.shared_gu_pages_per_slot,
+        SHARED_CTAS,
+        ctypes.sizeof(Args),
+        MAPS_OFFSET,
+        KERNEL_ARGS_BYTES,
+    )
+
+
+CONSTANTS = constants(_EIGHT)
 
 
 @cache
-def load_module(device_index: int, wait_timeout_ns: int) -> host.Module:
+def load_module(
+    device_index: int,
+    wait_timeout_ns: int,
+    grouped: bool = False,
+    rows: int = 8,
+) -> host.Module:
     """Compile (or read from the cache) and load the kernel for this device; a poll on
-    another rank's records traps after ``wait_timeout_ns`` (0: never)."""
+    another rank's records traps after ``wait_timeout_ns`` (0: never). ``grouped``: the
+    expert-grouped routed path (bitwise identical results); ``rows``: 8, or 16 (grouped
+    only)."""
+    if rows == 16 and not grouped:
+        raise ValueError("sixteen rows need the expert-grouped routed path")
+    layout = Layout(rows)
     device = torch.device("cuda", device_index)
     with torch.cuda.device(device):
         torch.zeros(1, device=device)  # make the primary context current
         options = (*OPTIONS, f"-DMEGA_MOE_WAIT_TIMEOUT_NS={int(wait_timeout_ns)}ull")
+        if grouped:
+            options = (*options, "-DMEGA_MOE_GROUPED=1")
+        if rows != 8:
+            options = (*options, f"-DMEGA_MOE_T={rows}")
         cubin = nvcc.compile_cubin(
             "minimax_m31_moe", SOURCE, (KERNEL_ROOT,), nvcc.device_arch(device), options
         )
         module = host.Module(cubin, SYMBOL)
-        constants = module.array("minimax_m31_moe_constants", len(CONSTANTS))
-        if constants != CONSTANTS or module.parameter_size(0) != KERNEL_ARGS_BYTES:
+        expected = constants(layout)
+        found = module.array("minimax_m31_moe_constants", len(expected))
+        if found != expected or module.parameter_size(0) != KERNEL_ARGS_BYTES:
             raise RuntimeError(
-                f"the kernel's launch and arena constants {constants} are not the host's "
-                f"{CONSTANTS}"
+                f"the kernel's launch and arena constants {found} are not the host's "
+                f"{expected}"
             )
         module.set_shared_memory(SMEM_BYTES)
-        if module.resident_ctas(device, THREADS, SMEM_BYTES) < GRID:
-            raise RuntimeError(f"the device cannot co-schedule {GRID} MoE CTAs")
+        if module.resident_ctas(device, THREADS, SMEM_BYTES) < layout.grid:
+            raise RuntimeError(f"the device cannot co-schedule {layout.grid} MoE CTAs")
         return module
 
 
-def encode_maps(args: Args) -> list:
+def encode_maps(args: Args, layout: Layout = _EIGHT) -> list:
     """The layer's tensor maps in Maps order (``encode_maps`` in the kernel source)."""
+    t, pages = layout.rows, layout.shared_gu_pages_per_slot
     maps = [None] * 7
     maps[ROUTED_FC1_VALUE] = host.encode(
         "UINT8",
@@ -211,16 +270,16 @@ def encode_maps(args: Args) -> list:
         args.shared_fc1,
         (128, 48, 2, SHARED_CTAS, H // 128),
         (H, H * I, 48 * H, 128),
-        (128, 64, 2, 1, SHARED_GU_PAGES_PER_SLOT),
+        (128, 64, 2, 1, pages),
         "128B",
         "L2_256B",
     )
     maps[SHARED_INPUT_VALUE] = host.encode(
         "UINT8",
         args.shared_input,
-        (128, T, H // 128),
+        (128, t, H // 128),
         (H, 128),
-        (128, T, SHARED_GU_PAGES_PER_SLOT),
+        (128, t, pages),
         "128B",
         "L2_256B",
     )
@@ -234,7 +293,7 @@ def encode_maps(args: Args) -> list:
         "L2_256B",
     )
     maps[SHARED_MID_VALUE] = host.encode(
-        "UINT8", args.shared_mid, (128, T, 6), (I, 128), (128, 8, 6), "128B", "L2_256B"
+        "UINT8", args.shared_mid, (128, t, 6), (I, 128), (128, t, 6), "128B", "L2_256B"
     )
     return maps
 
@@ -249,20 +308,30 @@ class TokenParallelMoe:
     output and its residual) and its output, fixed at construction."""
 
     def __init__(
-        self, arena: host.Arena, *, wait_timeout_ns: int = 0, **tensors: torch.Tensor
+        self,
+        arena: host.Arena,
+        *,
+        wait_timeout_ns: int = 0,
+        grouped: bool = False,
+        rows: int = 8,
+        **tensors: torch.Tensor,
     ):
         """``wait_timeout_ns``: a poll on another rank traps this long after its first slow
-        poll (0: never)."""
+        poll (0: never). ``grouped``: build the expert-grouped routed path; ``rows``: 8,
+        or 16 (grouped only). An arena serves calls of one row count only (its
+        completion counter counts T x 4 arrivals per call)."""
         device = arena.device
-        for name, dtype, shape in (*TENSORS, OUTPUT):
-            host.check_tensor(tensors[name], name, dtype, shape, device)
+        layout = self.layout = Layout(rows)
+        shapes = tensor_shapes(rows)
+        for name, dtype, _ in (*TENSORS, OUTPUT):
+            host.check_tensor(tensors[name], name, dtype, shapes[name], device)
         output = tensors["output"]
         for name, _, _ in TENSORS:
             if host.overlaps(output, tensors[name]):
                 raise ValueError(f"output must be disjoint from {name}")
         if host.overlaps(tensors["hidden"], tensors["residual"]):
             raise ValueError("hidden and residual must be disjoint")
-        self.module = load_module(device.index, wait_timeout_ns)
+        self.module = load_module(device.index, wait_timeout_ns, grouped, rows)
         self.tensors = tensors  # the maps and pointers hold their addresses
         self.arena = arena
         args = Args()
@@ -270,21 +339,21 @@ class TokenParallelMoe:
         for (field, _), pointer in zip(Args._fields_, pointers):
             setattr(args, field, pointer)
         base = arena.base
-        args.shared_input = base + SHARED_INPUT
-        args.shared_input_sf = base + SHARED_INPUT_SCALE
-        args.routed_input = base + ROUTED_INPUT
-        args.routed_input_sf = base + ROUTED_INPUT_SCALE
-        args.shared_mid = base + SHARED_MID
-        args.shared_mid_sf = base + SHARED_MID_SCALE
-        args.routed_mid = base + ROUTED_MID
-        args.routed_mid_sf = base + ROUTED_MID_SCALE
+        args.shared_input = base + layout.shared_input
+        args.shared_input_sf = base + layout.shared_input_scale
+        args.routed_input = base + layout.routed_input
+        args.routed_input_sf = base + layout.routed_input_scale
+        args.shared_mid = base + layout.shared_mid
+        args.shared_mid_sf = base + layout.shared_mid_scale
+        args.routed_mid = base + layout.routed_mid
+        args.routed_mid_sf = base + layout.routed_mid_scale
         args.out = output.data_ptr()
         for rank, peer in enumerate(arena.peers):
             args.ready[rank] = peer
         args.rank = arena.rank
         blob = (ctypes.c_uint8 * KERNEL_ARGS_BYTES)()
         ctypes.memmove(blob, ctypes.addressof(args), ctypes.sizeof(args))
-        for index, tensor_map in enumerate(encode_maps(args)):
+        for index, tensor_map in enumerate(encode_maps(args, layout)):
             host.place_map(blob, MAPS_OFFSET + 128 * index, tensor_map)
         self.blob = blob
 
@@ -292,7 +361,7 @@ class TokenParallelMoe:
         """Enqueue the layer on the current stream; graph-capturable."""
         host.launch(
             self.module.function,
-            (GRID, 1, 1),
+            (self.layout.grid, 1, 1),
             (THREADS, 1, 1),
             SMEM_BYTES,
             [self.blob],

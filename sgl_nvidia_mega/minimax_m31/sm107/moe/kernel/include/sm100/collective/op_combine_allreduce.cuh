@@ -161,7 +161,8 @@ __device__ inline void op_combine_allreduce(Context const &c, Args const &a, int
   // It is converted after the record poll, so the first record round trip
   // is issued without waiting on the fc2_alpha loads.
   consumer_sync();
-  unsigned pending = ((1u << (2 * K)) - 1u) & ~3u;
+  // Grouped build: route 0 also arrives as records.
+  unsigned pending = ((1u << (2 * K)) - 1u) & (kGrouped ? ~0u : ~3u);
   int spins = 0;
   RemoteWait wait;
   while (true) {
@@ -186,7 +187,7 @@ __device__ inline void op_combine_allreduce(Context const &c, Args const &a, int
       wait.poll();
     }
   }
-  {
+  if constexpr (!kGrouped) {
     float const *const own = reinterpret_cast<float const *>(c.smem + kDownNativeScaleScratch);
     int const odd = tid >= 128 ? 1 : 0, lane = tid & 127;
 #pragma unroll

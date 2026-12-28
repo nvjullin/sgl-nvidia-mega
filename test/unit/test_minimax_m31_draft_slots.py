@@ -15,11 +15,11 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from sglang.kernels.plugin_kernels.megakernel.spec import NumericsKind
 from sglang.srt import runtime_context
 from sglang.srt.environ import envs
 from sglang.srt.model_executor import cuda_graph_config
 
-from sgl_nvidia_mega._sglang_spec import NumericsKind
 from sgl_nvidia_mega.minimax_m31 import HF_CONFIG, MAX_REQUESTS, draft, draft_step
 from sgl_nvidia_mega.minimax_m31 import moe as m31_moe
 from sgl_nvidia_mega.minimax_m31 import runtime as m31_runtime

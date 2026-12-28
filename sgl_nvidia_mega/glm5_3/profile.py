@@ -25,7 +25,7 @@ from sgl_nvidia_mega.glm5_3.plan import SERVED_TOKENS_PER_REQUEST
 SGLANG_READS = {
     "srt/runtime_context.py": ("get_server_args",),
     "srt/arg_groups/model_override_base.py": ("resolved_view",),
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "BuildContext",
         "widths",
         "tokens_per_request",

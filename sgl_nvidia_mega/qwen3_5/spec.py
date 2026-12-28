@@ -10,26 +10,28 @@ launcher.
 
 from __future__ import annotations
 
-from sgl_nvidia_mega._sglang_spec import (
-    MegakernelSpec,
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     Numerics,
     NumericsKind,
-    launch_options,
-    make_requirements,
-    provider_api_version,
+)
+
+from sgl_nvidia_mega.common.spec import (
+    API_VERSION,
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
 )
 from sgl_nvidia_mega.qwen3_5 import TEXT_CONFIG, runtime, topology
 from sgl_nvidia_mega.qwen3_5.plan import MAX_ROWS
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
-        "MegakernelSpec",
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "server_args",
+        "device_targets",
         "Numerics",
         "NumericsKind",
         "BITWISE",
         "TOLERANCE",
-        "Requirements",
         "decode_graph_backends",
     ),
     "srt/arg_groups/fields/*.py": (
@@ -56,7 +58,9 @@ SGLANG_READS = {
         "ep_size",
     ),
     "srt/runtime_context.py": ("derive_attn_tp_size",),
-    "srt/configs/qwen3_5.py": ("text_config",),
+    # Qwen3_5Config sets text_config through init_qwen3_vl_sub_configs
+    # (sgl-project/sglang#59086)
+    "srt/configs/qwen3_vl.py": ("text_config",),
     "srt/kernel_plugins/nvidia/eagle_binding.py|srt/megakernels/eagle_binding.py": (
         "EagleForwardView",
         "LinearPrefillView",
@@ -64,10 +68,8 @@ SGLANG_READS = {
 }
 
 ARCHITECTURE = "Qwen3_5MoeForConditionalGeneration"
-# The SGLang megakernel contract this spec is written against.
-API_VERSION = provider_api_version()
 
-REQUIREMENTS = make_requirements(
+REQUIREMENTS = NvidiaRequirements(
     device_targets=frozenset({"sm_100", "sm_103"}),
     # TP8 over the two 4-GPU trays of one NVL72 rack, TP4 on one tray
     tp_sizes=frozenset({1, 2, 4, 8}),
@@ -75,6 +77,15 @@ REQUIREMENTS = make_requirements(
     # the decode CUDA graphs the covered step is tested with (eager steps too)
     decode_graph_backends=frozenset({"full", "disabled"}),
     server_args={
+        "pp_size": frozenset(),
+        "nnodes": frozenset(),
+        "enable_hierarchical_cache": frozenset(),
+        "disaggregation_decode_enable_offload_kvcache": frozenset(),
+        "enable_lmcache": frozenset(),
+        "enable_flexkv": frozenset(),
+        "ep_size": frozenset(),
+        "attn_dp_size": frozenset(),
+        "disaggregation_mode": frozenset(),
         "kv_cache_dtype": frozenset({"fp8_e4m3"}),
         # MTP (NEXTN resolves to EAGLE) as a chain: uniform verify steps of 7 rows
         "speculative_algorithm": frozenset({"EAGLE"}),
@@ -298,21 +309,9 @@ def _build(model, hf_config, ctx):
     return runtime.build(model, ctx)
 
 
-SPEC = MegakernelSpec(
+SPEC = NvidiaMegakernelSpec(
     name="Qwen3.5",
-    **launch_options(
-        REQUIREMENTS,
-        "speculative_algorithm",
-        "pp_size",
-        "nnodes",
-        "enable_hierarchical_cache",
-        "disaggregation_decode_enable_offload_kvcache",
-        "enable_lmcache",
-        "enable_flexkv",
-        "ep_size",
-        "attn_dp_size",
-        "disaggregation_mode",
-    ),
+    requires=REQUIREMENTS,
     numerics=NUMERICS,
     max_rows=MAX_ROWS,
     build=_build,

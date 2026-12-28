@@ -64,7 +64,7 @@ def test_the_tp8_prefill_role_is_refused_by_role(tokens):
     (why,) = spec.pd_reasons(cfg(8, tokens, "prefill"))
     assert "PD disaggregation (prefill role)" in why
     assert "only in the decode role" in why
-    assert "without --enable-nvidia-megakernel" in why
+    assert "without --enable-megakernel" in why
     assert "tokens per request" not in why
 
 

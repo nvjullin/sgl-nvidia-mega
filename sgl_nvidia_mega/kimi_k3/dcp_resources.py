@@ -20,7 +20,9 @@ from typing import Any
 import torch
 
 SGLANG_READS = {
-    "srt/kernel_plugins/nvidia/binding.py": ("megakernel_agree",),
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py": (
+        "megakernel_agree",
+    ),
     "srt/runtime_context.py": ("get_parallel",),
 }
 
@@ -48,8 +50,9 @@ class DcpBuildOptions:
 
 
 def _native_context():
-    from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
     from sglang.srt.runtime_context import get_parallel
+
+    from sgl_nvidia_mega.common.host import megakernel_agree
 
     return get_parallel, megakernel_agree
 

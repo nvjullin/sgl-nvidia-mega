@@ -82,13 +82,16 @@ static_assert(H % kUpgateK == 0 && kUpgateK % 512 == 0);
 // The FC1 slot payloads overlay a router job's entry-staged pages, which the
 // first FC1 transfer may overwrite only after kRouterRetired (see
 // select_routes); FC2 later reuses the retired FC1 slots.
-constexpr int kUpgateMegaSlots = 6;
+// The grouped build keeps four slots: its staged B tile takes the room of two.
+constexpr int kUpgateMegaSlots = kGrouped ? 4 : 6;
 // Routed up/gate weight requests in flight per CTA (at most the slot count).
-constexpr int kUpgateInFlight = 4;
+constexpr int kUpgateInFlight = kGrouped ? 3 : 4;
 static_assert(kUpgateInFlight >= 2 && kUpgateInFlight <= kUpgateMegaSlots);
 constexpr int kUpgateFull = 640, kUpgateEmpty = 688, kUpgateScaleReady = 736;
 constexpr int kUpgateRawScale = 128 * (kUpgateK / 2);
-constexpr int kUpgateTileReady = 896;
+// Token-parallel: three FC1 tiles per CTA; grouped: up to four (sixteen rows).
+constexpr int kMaxFc1Tiles = kGrouped && T == 16 ? 4 : 3;
+constexpr int kUpgateTileReady = kGrouped ? 864 : 896;
 // One-shot barriers: the staged routed input has landed, and its scales are
 // resident in TMEM for the issuing warp.
 constexpr int kUpgateInputBar = 144, kUpgateScalesBar = 152;
@@ -96,11 +99,17 @@ static_assert(kUpgateInputBar + 8 == kUpgateScalesBar && kUpgateScalesBar + 8 <=
 static_assert(kRoutedInput % 16 == 0 && kRoutedInputScale % 16 == 0 && (H / 2) % 16 == 0 &&
               (H / 16) % 16 == 0);
 static_assert(kRingOffset + kUpgateMegaSlots * kUpgateSlotBytes <= kSmemBytes);
-// Columns 0..23 hold three tile accumulators, 24..215 the resident input
-// scales at their legal two-column spacing, and 216.. the per-slot
-// weight-scale banks of kUpgateScaleWidth columns each.
-static_assert(216 + kUpgateMegaSlots * kUpgateScaleWidth <= 512);
-static_assert(kUpgateTileReady + 3 * 8 <= 1024);
+// Routed TMEM. FC1: three tile accumulators of T columns (N = T), the
+// resident input scales at their legal two-column spacing, then the per-slot
+// weight-scale banks of kUpgateScaleWidth columns each (T = 8: 0..23, 24..215,
+// 216..). FC2: twelve tile accumulators of T columns, then its weight-scale
+// banks and input scales.
+constexpr int kFc1SfbBase = kMaxFc1Tiles * T, kFc1SfaBase = kFc1SfbBase + 2 * (H / 64);
+constexpr int kFc2SfaBase = 12 * T;
+// The tcgen05 instruction descriptor's N field for the routed N = T MMAs.
+constexpr uint32_t kRoutedN = uint32_t(T / 8) << 17;
+static_assert(kFc1SfaBase + kUpgateMegaSlots * kUpgateScaleWidth <= 512);
+static_assert(kUpgateTileReady + kMaxFc1Tiles * 8 <= 1024);
 static_assert(kUpgateFull + kUpgateMegaSlots * 8 <= kUpgateEmpty &&
               kUpgateEmpty + kUpgateMegaSlots * 8 <= kUpgateScaleReady &&
               kUpgateScaleReady + kUpgateMegaSlots * 8 <= kRouterBar &&
@@ -138,20 +147,21 @@ __device__ inline void stage_upgate_input(Context const &c, Args const &a, int r
 
 // Shared up/gate groups three K128 contractions into one ownership transfer.
 // Distinct native pages and TMEM scale panels preserve the K32 MMA order.
-constexpr int kSharedGuPagesPerSlot = 3;
+// Sixteen rows double each page's B operand, so a slot holds two K128 pages.
+constexpr int kSharedGuPagesPerSlot = T == 16 ? 2 : 3;
 constexpr int kSharedGuRingSlots = 4;
 constexpr int kSharedGuResumeItems = 16;
-constexpr int kSharedGuNativeBytes = 18432;
+constexpr int kSharedGuNativeBytes = 16384 + T * 128 + 1024;
 constexpr int kSharedGuSlotBytes = kSharedGuPagesPerSlot * kSharedGuNativeBytes;
 constexpr int kSharedGuSmemBytes = kRingOffset + kSharedGuRingSlots * kSharedGuSlotBytes;
-constexpr int kSharedGuTmemColumns = 128;
+// Shared CTAs' TMEM (FC1 and FC2 share one allocation).
+constexpr int kSharedGuTmemColumns = T == 16 ? 256 : 128;
 static_assert(kSharedGuSmemBytes < 227 * 1024);
 
 // Request one routed FC1 item: the K-panel's scale slice on its own barrier,
 // so formatters can fill TMEM while the values arrive, then the values.
-__device__ inline void stage_routed_upgate(uint8_t *page, KernelArgs const &k, int role, int row,
+__device__ inline void stage_routed_upgate(uint8_t *page, KernelArgs const &k, int expert, int row,
                                            int k0, uint32_t barrier, uint32_t scale_ready) {
-  int const expert = route_expert(selected(role));
   expect_page(barrier, 128 * (kUpgateK / 2));
   expect_page(scale_ready, 128 * kUpgateScaleWidth);
   tensor_load_upgate_scales(page + kUpgateRawScale, &k.maps.map[RoutedFc1Scale], row, expert,
@@ -169,7 +179,11 @@ __device__ inline void stage_routed_upgate(uint8_t *page, KernelArgs const &k, i
 // Each 54KiB buffer holds values and a raw scale panel; formatter warps
 // transport the complete scales to TMEM.
 constexpr int kDownFullStride = 55296, kDownScales = 49152;
-constexpr int kDownSlots = 4, kDownSmemBytes = kRingOffset + kDownSlots * kDownFullStride;
+// The grouped build keeps three buffers: its two FC2 B tiles take the fourth's room.
+constexpr int kDownSlots = kGrouped ? 3 : 4;
+constexpr int kDownSmemBytes = kRingOffset + kDownSlots * kDownFullStride;
+static_assert(12 % kDownSlots == 0, "every pass leaves each buffer at the same phase");
+static_assert(kFc2SfaBase + kDownSlots * 48 + 24 <= 512);
 // Routed FC2 value tiles in flight per CTA (at most the down-buffer count).
 constexpr int kDownInFlight = 2;
 static_assert(kDownInFlight >= 1 && kDownInFlight <= kDownSlots);
@@ -195,22 +209,40 @@ static_assert(kDownNativeScaleScratch + 6144 <= kRingOffset);
 // one-shot-per-call barriers replace the ring.
 constexpr int kOvFull = 160, kOvEmpty = 192, kOvDone = 224, kOvLoaded = 920, kOvRetired = 952;
 static_assert(kOvDone + 4 * 8 <= kUpgateInputScale && kOvRetired + 3 * 8 <= kRouteBar);
-static_assert(kUpgateTileReady + 3 * 8 <= kOvLoaded);
-static_assert(kRingOffset + kDownSlots * kDownFullStride ==
-              kRingOffset + kUpgateMegaSlots * kUpgateSlotBytes);
+static_assert(kUpgateTileReady + kMaxFc1Tiles * 8 <= kOvLoaded);
+static_assert(kGrouped || kRingOffset + kDownSlots * kDownFullStride ==
+                             kRingOffset + kUpgateMegaSlots * kUpgateSlotBytes);
+// Grouped build. FC1's B operand is a canonical K-major, non-swizzled tile
+// [K32 chunk 0..191][column 0..T-1][16 B] of the group's member inputs (absent
+// columns zero) after the four FC1 slots; FC2 buffers overlay it only after
+// every FC1 MMA retired. FC2's B tile [chunk 0..23][column][16 B] of the
+// members' FC1 outputs sits after the FC2 ring (it may overlay the FC1 tile,
+// whose MMAs have all retired). FC1's up-row exchange and NVFP4 output stage
+// use the token-parallel bridge.
+constexpr int kGroupedFc1B = kRingOffset + kUpgateMegaSlots * kUpgateSlotBytes;
+constexpr int kGroupedFc1BBytes = (H / 32) * T * 16;
+constexpr int kGroupedFc2B = kDownSmemBytes, kGroupedFc2BBytes = (I / 32) * T * 16;
+constexpr int kGroupedExchange = kBridgeOffset, kGroupedMidStage = kGroupedExchange + 64 * T * 4;
+static_assert(!kGrouped || (kGroupedFc1B + kGroupedFc1BBytes <= kSmemBytes &&
+                            kGroupedFc2B + 2 * kGroupedFc2BBytes <= kSmemBytes &&
+                            kGroupedMidStage + T * 108 <= kRingOffset));
+// Token-parallel FC2 producer (the grouped build: produce_grouped_fc2).
 __device__ inline void produce_down_overlap(Context &c, KernelArgs const &k, int role) {
   int const expert = route_expert(selected(role));
   int const first = slab(role) * 1536;
   uint32_t const full = smem_address(c.smem + kOvFull), empty = smem_address(c.smem + kOvEmpty);
   uint32_t const done = smem_address(c.smem + kOvDone);
   uint32_t const fc1_empty = smem_address(c.smem + kUpgateEmpty);
-  constexpr int fc1_uses = 3 * (H / kUpgateK) / kUpgateMegaSlots;
-  static_assert(3 * (H / kUpgateK) % kUpgateMegaSlots == 0);
+  constexpr int fc1_items = 3 * (H / kUpgateK), fc1_uses = fc1_items / kUpgateMegaSlots;
+  static_assert(fc1_items % kUpgateMegaSlots == 0);
   int fc1_retired = 0;
   for (int tile = 0; tile < 12; ++tile) {
     int const slot = tile % kDownSlots, row = first + tile * 128;
     if (tile < kDownSlots) {
-      int const last = ((tile + 1) * kDownFullStride - 1) / kUpgateSlotBytes;
+      // Grouped: a buffer reaching the B tile waits for the last FC1 slot,
+      // whose final commit covers every FC1 MMA.
+      int const last =
+          min(((tile + 1) * kDownFullStride - 1) / kUpgateSlotBytes, kUpgateMegaSlots - 1);
       for (; fc1_retired <= last; ++fc1_retired)
         wait_bar(fc1_empty + fc1_retired * 8, (fc1_uses - 1) & 1);
     } else
@@ -219,12 +251,12 @@ __device__ inline void produce_down_overlap(Context &c, KernelArgs const &k, int
     // also waits for FC1 items N-4+2t and N-3+2t to land, so the seam never
     // stacks the FC1 tail and the FC2 head on top of each other.
     if (tile < kDownInFlight) {
-      constexpr int fc1_items = 3 * (H / kUpgateK);
       uint32_t const fc1_full = smem_address(c.smem + kUpgateFull);
 #pragma unroll
       for (int j = 0; j < 2; ++j) {
         int const item = fc1_items - 4 + 2 * tile + j;
-        wait_bar(fc1_full + (item % kUpgateMegaSlots) * 8, (item / kUpgateMegaSlots) & 1);
+        if (item < fc1_items)
+          wait_bar(fc1_full + (item % kUpgateMegaSlots) * 8, (item / kUpgateMegaSlots) & 1);
       }
     }
     // Bound the value requests in flight below the buffer count: tile t is

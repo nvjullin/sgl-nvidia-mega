@@ -70,7 +70,7 @@ SGLANG_READS = {
 # Binding v2 (fn-binding-v2-20261112), not on SGLang main yet: what SGLang hands this
 # module. Move them into SGLANG_READS when it lands.
 SGLANG_V2_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "SupportsStateSlotReset",
         "SupportsRecurrentCommit",
         "RecurrentCommitIO",

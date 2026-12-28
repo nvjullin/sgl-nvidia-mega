@@ -14,12 +14,14 @@
 
 namespace attn_ring::oproj {
 
-constexpr uint32_t kOut = 0;         // bf16 [3 tiles][8 tokens][16 channels]
-constexpr uint32_t kWarpSq = 1024;   // f32 [8 warps]
-constexpr uint32_t kFold = 2048;     // f32 [3 tiles][8 warps][16 rows][8 tokens]
-constexpr uint32_t kPayload = 16384; // e4m3 [8][2048] fragment order, staged from the O records
-constexpr uint32_t kScale = kPayload + kTokens * kAttnK; // u8 [8][64]
-static_assert(kFold + kWoTilesPerCta * kConsumerWarps * kTileRows * kTokens * 4 <= kPayload &&
+constexpr uint32_t kOut = 0;       // bf16 [3 tiles][kTokens][16 channels] (OPROJ)
+constexpr uint32_t kWarpSq = 1024; // f32 [8 warps] (FINAL, other CTAs)
+constexpr uint32_t kFold = 2048;   // f32 [3 tiles][8 warps][16 rows][kTokens]
+// e4m3 [kTokens][2048] fragment order, staged from the O records
+constexpr uint32_t kPayload = kRequests == 1 ? 16384 : 27648;
+constexpr uint32_t kScale = kPayload + kTokens * kAttnK; // u8 [kTokens][64]
+static_assert(kOut + kWoTilesPerCta * kTokens * kTileRows * 2 <= kFold &&
+                  kFold + kWoTilesPerCta * kConsumerWarps * kTileRows * kTokens * 4 <= kPayload &&
                   kScale + kTokens * (kAttnK / 32) <= kScratchBytes,
               "OPROJ scratch regions are disjoint and fit");
 constexpr uint32_t kEmptyPair = (uint32_t(mailbox::kEmpty) << 16) | mailbox::kEmpty;
@@ -59,12 +61,12 @@ __device__ __forceinline__ uint4 ld_volatile_128(uint64_t address) {
   return v;
 }
 
-// Per-warp partials of tile t: fold[t][warp][row][token].
-__device__ __forceinline__ void stage_tile(uint8_t *scratch, int t, const float (&run)[4], int warp,
-                                           int lane) {
+// Per-warp partials of tile t for request q's tokens: fold[t][warp][row][token].
+__device__ __forceinline__ void stage_tile(uint8_t *scratch, int t, int q, const float (&run)[4],
+                                           int warp, int lane) {
   constexpr int kTileValues = kTileRows * kTokens;
   float *w = reinterpret_cast<float *>(scratch + kFold) + (t * kConsumerWarps + warp) * kTileValues;
-  const int g = lane >> 2, t2 = (lane & 3) * 2;
+  const int g = lane >> 2, t2 = q * kRows + (lane & 3) * 2;
   w[g * kTokens + t2] = run[0];
   w[g * kTokens + t2 + 1] = run[1];
   w[(g + 8) * kTokens + t2] = run[2];
@@ -72,7 +74,7 @@ __device__ __forceinline__ void stage_tile(uint8_t *scratch, int t, const float 
 }
 
 // Fold the three tiles' per-warp partials in warp order, round to BF16 and publish the
-// 48 output vectors (3 tiles x 8 tokens x 2 halves of 8 channels) with one barrier pair.
+// 6 kTokens output vectors (3 tiles x kTokens x 2 halves of 8 channels) with one barrier pair.
 // stage[g]: publish generation of 128-channel group g of this CTA's channels (first, last).
 __device__ __forceinline__ void publish_tiles(const Params &p, uint8_t *scratch, int cta,
                                               const int (&stage)[2], int tid) {
@@ -81,7 +83,7 @@ __device__ __forceinline__ void publish_tiles(const Params &p, uint8_t *scratch,
   constexpr int kTileValues = kTileRows * kTokens;
   consumer_sync();
   for (int v = tid; v < kWoTilesPerCta * kTileValues; v += kConsumerThreads) {
-    const int t = v / kTileValues, idx = v % kTileValues; // idx = row * 8 + token
+    const int t = v / kTileValues, idx = v % kTileValues; // idx = row * kTokens + token
     float sum = 0.f;
 #pragma unroll
     for (int k = 0; k < kConsumerWarps; ++k)

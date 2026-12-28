@@ -11,24 +11,26 @@ from unittest.mock import patch
 
 import pytest
 import torch
+from provider_admission import admission
+from sglang.kernels.plugin_kernels.megakernel import spec as registry
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.nvidia import binding as guards
 from sglang.srt.model_executor.cuda_graph_config import default_cuda_graph_config
 from sglang.srt.server_args import ServerArgs
 
 from sgl_nvidia_mega import plugin
-from sgl_nvidia_mega._sglang_spec import get_device_targets, load_spec
+from sgl_nvidia_mega.common.host import host_module
 from sgl_nvidia_mega.minimax_m31 import HF_CONFIG, SPARSE_CONFIG, draft, kernels, spec
+
+guards = host_module()
 
 # the nvcc helper of the kernel directory this host runs (sm103/ on GB300 and on CPU)
 nvcc = kernels.module("nvcc")
 
-registry = load_spec()
 
 # the documented launch (README.md)
 DOCUMENTED = dict(
     model_path="dummy",
-    enable_nvidia_megakernel=True,
+    enable_megakernel=True,
     tp_size=4,
     kv_cache_dtype="fp8_e4m3",
     page_size=128,
@@ -69,14 +71,7 @@ def _refusal(
     )
     with (
         contextlib.ExitStack() as stack,
-        patch.object(guards, "plugin_reasons", return_value=[]),
-        patch.object(
-            guards,
-            "get_device_target"
-            if hasattr(guards, "get_device_target")
-            else "device_isa",
-            return_value=isa,
-        ),
+        admission(guards, isa) as resolve,
         patch.object(guards, "model_config_of") as model_config,
         patch.object(spec, "toolchain_reasons", return_value=list(toolchain)),
     ):
@@ -84,7 +79,7 @@ def _refusal(
         for name, value in {**DOCUMENTED_ENV, **(env or {})}.items():
             stack.enter_context(getattr(envs, name).override(value))
         try:
-            guards.handle_nvidia_megakernel(ServerArgs(**{**DOCUMENTED, **args}))
+            resolve(ServerArgs(**{**DOCUMENTED, **args}))
         except ValueError as e:
             return str(e)
     return ""
@@ -99,7 +94,7 @@ needs_host = pytest.mark.skipif(
 
 
 def test_both_specs_load_through_the_registry_and_offer_no_optional_entry():
-    """Megakernel API v3: SGLang's registry resolves the target's and the draft's
+    """Megakernel API v5/v6: SGLang's registry resolves the target's and the draft's
     spec, and its binding reads the optional entries and graph variants of what they
     build as absent, which keeps SGLang's own draft loop and graph path. (Slot markov
     sets ``draft_sampler`` on the draft's built object at its build.)"""
@@ -107,7 +102,6 @@ def test_both_specs_load_through_the_registry_and_offer_no_optional_entry():
     from sgl_nvidia_mega.minimax_m31.runtime.executor import MegakernelDecode
 
     assert spec.SPEC.api_version == registry.MEGAKERNEL_API_VERSION
-    assert spec.SPEC.api_version in (4, 5)
     assert spec.SPEC.max_rows == 128  # 8 verify rows a request, 16 requests
     assert spec.SPEC.requires.server_args["speculative_num_draft_tokens"] == {8}
     for architecture, want, cls in (
@@ -118,9 +112,7 @@ def test_both_specs_load_through_the_registry_and_offer_no_optional_entry():
         assert found is want, why
         # the draft shares the target's GPUs and contract version
         assert found.api_version == spec.API_VERSION
-        assert get_device_targets(found.requires) == get_device_targets(
-            spec.SPEC.requires
-        )
+        assert found.requires.device_targets == spec.SPEC.requires.device_targets
         for field in ("tp_sizes", "dtypes", "decode_graph_backends"):
             assert getattr(found.requires, field) == getattr(spec.SPEC.requires, field)
         built = object.__new__(cls)

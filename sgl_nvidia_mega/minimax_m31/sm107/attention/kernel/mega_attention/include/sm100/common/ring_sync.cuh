@@ -164,7 +164,7 @@ __device__ __forceinline__ void cp_async_wait_all() {
   asm volatile("cp.async.wait_all;" ::: "memory");
 }
 
-// ---- named barriers (0: whole CTA; 1: consumer warps; 2: runtime TopK; 6: COMBINE merge) ----
+// ---- named barriers (0: whole CTA; 1: consumer warps; 2: runtime TopK; 6, 7: COMBINE merges) ----
 __device__ __forceinline__ void consumer_sync() {
   asm volatile("bar.sync 1, %0;" ::"n"(kConsumerThreads) : "memory");
 }

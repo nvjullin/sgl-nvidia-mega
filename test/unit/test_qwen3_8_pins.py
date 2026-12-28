@@ -1535,8 +1535,10 @@ class TestSmallmRoutes(_Routes):
         from sgl_nvidia_mega.qwen3_8 import runtime
 
         agreed = []
+        from sgl_nvidia_mega.common.host import BINDING_MODULE
+
         self.fake_module(
-            "sglang.srt.kernel_plugins.nvidia.binding",
+            BINDING_MODULE,
             megakernel_agree=lambda reason, what: agreed.append((reason, what)),
         )
         executor = SimpleNamespace()

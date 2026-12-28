@@ -130,7 +130,9 @@ The package reads SGLang by name, so an SGLang refactor can break it.
 the installed SGLang:
 
 - A module that imports from `sglang` lists every name it reads in
-  `SGLANG_READS`. An optional extension lists its names in
+  `SGLANG_READS`. A read can name an SGLang function's whole parameter
+  list (`"f(self, a, b)"`); declare a call that way, so that a parameter SGLang
+  adds, drops or reorders fails here and not on a GPU. An optional extension lists its names in
   `SGLANG_OPTIONAL_READS`, and its tests cover the refusal when the extension is
   absent.
 - Code that mirrors an SGLang function is listed in `SGLANG_MIRRORS` with the

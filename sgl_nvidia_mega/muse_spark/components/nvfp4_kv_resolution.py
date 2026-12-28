@@ -21,11 +21,13 @@ SGLANG_READS = {
     "srt/arg_groups/overrides.py": (
         "attention_backends_of",
         "declare_resolution",
-        "post_capture_kv_sizing_planned",
         "resolved_view",
         "resolving_view",
         "use_mla_backend",
     ),
+    # sgl-project/sglang#55305 replaced overrides.post_capture_kv_sizing_planned with
+    # this module's decision; the candidate is the one taken before CUDA graph defaults.
+    "srt/arg_groups/auto_kv_sizing.py": ("auto_kv_sizing_candidate", "active"),
     "srt/runtime_context.py": ("get_platform",),
 }
 
@@ -38,10 +40,10 @@ _DFLASH_DRAFT_BACKENDS_WITH_OWN_POOL = ("fa4",)
 def handle_kv4_compatibility(
     server_args: Any, previous: Callable[[Any], None], *, allow_hicache: bool
 ) -> None:
+    from sglang.srt.arg_groups.auto_kv_sizing import auto_kv_sizing_candidate
     from sglang.srt.arg_groups.overrides import (
         attention_backends_of,
         declare_resolution,
-        post_capture_kv_sizing_planned,
         resolved_view,
         resolving_view,
         use_mla_backend,
@@ -201,10 +203,10 @@ def handle_kv4_compatibility(
                 + "; ".join(problems)
                 + "."
             )
-    if uses_sm100_trtllm_nvfp4 and post_capture_kv_sizing_planned(server_args):
+    if uses_sm100_trtllm_nvfp4 and auto_kv_sizing_candidate(server_args).active:
         raise ValueError(
             "muse_vr_plugin nvfp4_kv: post-capture KV sizing is not implemented for quantized KV pools; "
-            "serve with SGLANG_ENABLE_POST_CAPTURE_KV_SIZING=0."
+            "serve with SGLANG_ENABLE_POST_CAPTURE_KV_SIZING=0 or --mem-fraction-static."
         )
 
     if prefill_backend != decode_backend and prefill_backend != "fa4":

@@ -13,13 +13,14 @@ target spec checks the draft's server arguments at argument resolution.
 
 from __future__ import annotations
 
-from sgl_nvidia_mega._sglang_spec import (
-    MegakernelSpec,
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     Numerics,
     NumericsKind,
-    get_device_targets,
-    launch_options,
-    make_requirements,
+)
+
+from sgl_nvidia_mega.common.spec import (
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
 )
 from sgl_nvidia_mega.glm5_3 import HF_CONFIG, MODEL_TYPE
 from sgl_nvidia_mega.glm5_3 import spec as target
@@ -28,12 +29,12 @@ from sgl_nvidia_mega.glm5_3.runtime import SLOTS
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
-        "MegakernelSpec",
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "server_args",
+        "device_targets",
         "Numerics",
         "NumericsKind",
         "TOLERANCE",
-        "Requirements",
         "model_disable_reasons",
     ),
     "srt/runtime_context.py": ("get_parallel", "get_spec"),
@@ -194,26 +195,26 @@ def _max_rows() -> int:
     return target.SPEC.max_rows if "draft" in SLOTS else 0
 
 
-SPEC = MegakernelSpec(
+SPEC = NvidiaMegakernelSpec(
     name="GLM-5.3 / GLM-5.2 NextN draft",
     # the target's device, TP size, dtype and decode graphs: the draft shares its GPUs
-    **launch_options(
-        make_requirements(
-            device_targets=get_device_targets(target.SPEC.requires),
-            tp_sizes=target.SPEC.requires.tp_sizes,
-            dtypes=target.SPEC.requires.dtypes,
-            decode_graph_backends=target.SPEC.requires.decode_graph_backends,
-            hf_config={
-                **{field: HF_CONFIG[field] for field in DRAFT_HF_FIELDS},
-                "model_type": MODEL_TYPE,
-            },
-            env=target.SPEC.requires.env,
-        ),
-        "speculative_algorithm",
-        "nnodes",
-        # DP attention with an expert-parallel MoE as the target (glm5_3/dp)
-        "attn_dp_size",
-        "ep_size",
+    requires=NvidiaRequirements(
+        device_targets=target.SPEC.requires.device_targets,
+        tp_sizes=target.SPEC.requires.tp_sizes,
+        dtypes=target.SPEC.requires.dtypes,
+        decode_graph_backends=target.SPEC.requires.decode_graph_backends,
+        hf_config={
+            **{field: HF_CONFIG[field] for field in DRAFT_HF_FIELDS},
+            "model_type": MODEL_TYPE,
+        },
+        env=target.SPEC.requires.env,
+        server_args={
+            "speculative_algorithm": frozenset(),
+            "nnodes": frozenset(),
+            # DP attention with an expert-parallel MoE as the target (glm5_3/dp)
+            "attn_dp_size": frozenset(),
+            "ep_size": frozenset(),
+        },
     ),
     # the target's TP group, also across two trays
     numerics=NUMERICS,

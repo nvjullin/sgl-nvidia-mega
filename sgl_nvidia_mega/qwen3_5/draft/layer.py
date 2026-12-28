@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     "srt/models/qwen3_5_mtp.py": (
+        "is_mrope_enabled",
         "embed_tokens",
         "pre_fc_norm_embedding",
         "pre_fc_norm_hidden",
@@ -78,14 +79,15 @@ SGLANG_READS = {
 # The SGLang functions whose body this module mirrors, by the digest of their code
 # (test/unit/test_contract.py recomputes them on the installed SGLang)
 SGLANG_MIRRORS = {
-    "srt/models/qwen3_5_mtp.py:Qwen3_5ForCausalLMMTP.forward": (
-        "95a8ba199326ac1f",
-        # sgl-project/sglang#55787 changes the quantization lookup in the NPU-only
-        # branch; CUDA is unchanged
-        "080301b404e5a2c4",
-    ),
+    "srt/models/qwen3_5_mtp.py:Qwen3_5ForCausalLMMTP.forward": "cadf467dd953b19d",
     "srt/models/qwen3_5.py:Qwen3_5AttentionDecoderLayer.forward": "6473f673a1a0796b",
 }
+
+
+def draft_positions(parts, positions, mrope_positions):
+    if parts.lm.is_mrope_enabled and mrope_positions is not None:
+        return mrope_positions
+    return positions
 
 
 def fc_input(parts, token_ids, hidden):

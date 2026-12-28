@@ -46,10 +46,6 @@ from sglang.kernels.ops.speculative.dflash import (
     _prepare_dflash_draft_block_unchecked,
 )
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.nvidia.binding import (
-    built_megakernel,
-    megakernel_agree,
-)
 from sglang.srt.kernel_plugins.nvidia.kimi_k31_dflash_binding import BINDINGS
 from sglang.srt.layers.dp_attention import require_mlp_sync
 from sglang.srt.lora.layers import unwrap_lora_layer
@@ -67,10 +63,15 @@ from sglang.srt.speculative.draft_worker_common import make_draft_input_v2
 from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
 from sglang.srt.speculative.spec_utils import draft_tp_context
 
+from sgl_nvidia_mega.common.host import host_module
+
 from .aux_graphs import AuxGraphs
 from .commit import KdaCommit
 from .protocol import DRAFT_CHAINS, NO_DRAFT_CHAIN, offered
 from .sampler import MegakernelSelectorDraftSampler
+
+built_megakernel = host_module().built_megakernel
+megakernel_agree = host_module().megakernel_agree
 
 if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
@@ -79,7 +80,10 @@ if TYPE_CHECKING:
 SGLANG_READS = {
     "kernels/ops/memory/small_copy.py": ("try_small_copy",),
     "kernels/ops/speculative/dflash.py": ("_prepare_dflash_draft_block_unchecked",),
-    "srt/kernel_plugins/nvidia/binding.py": ("built_megakernel", "megakernel_agree"),
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py": (
+        "built_megakernel",
+        "megakernel_agree",
+    ),
     # A round's sampling, verify adjustment and accept: the binding's round methods.
     "srt/kernel_plugins/nvidia/kimi_k31_dflash_binding.py": (
         "BINDINGS",

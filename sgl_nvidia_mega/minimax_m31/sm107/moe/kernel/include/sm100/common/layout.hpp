@@ -10,21 +10,23 @@
 // Launch geometry, private arena layout and launch arguments, shared by the
 // kernel and the host plan.
 namespace mega_moe::token_parallel {
-constexpr int kRouted = 128, kShared = 16, kGrid = kRouted + kShared;
+// Sixteen rows use 192 routed CTAs (48 expert groups per pass): with the 16 shared, a 208-CTA grid,
+// which the host checks the GPU can hold.
+constexpr int kRouted = T == 16 ? 192 : 128, kShared = 16, kGrid = kRouted + kShared;
 constexpr int kConsumers = 256, kProducers = 128, kThreads = 384;
 // Dynamic shared memory of the kernel: the full opt-in 227 KiB.
 constexpr int kSmemBytes = 232448;
-static_assert(kRouted == 128 && kShared == 16 && kGrid == 144);
+static_assert((T == 8 && kGrid == 144) || (T == 16 && kGrid == 208));
 static_assert(kSmemBytes == 227 * 1024);
 
 // Private 16 MiB arena per rank, zeroed once at workspace creation. Offset zero
 // is the completion generation; every flag and record carries a call
 // generation, so no per-call clearing is required.
 constexpr size_t kArenaBytes = size_t(16) << 20;
-constexpr size_t kInputReady = 256, kGuReady = 2048, kDownReady = 4352;
+constexpr size_t kInputReady = 256, kGuReady = 2048, kDownReady = T == 16 ? 6144 : 4352;
 static_assert(kInputReady + size_t(T) * 16 <= kGuReady);
 static_assert(kGuReady + size_t(kGrid) * 16 <= kDownReady);
-constexpr size_t kSharedPartials = 843776;
+constexpr size_t kSharedPartials = T == 16 ? 524288 : 843776;
 static_assert(kDownReady + size_t(kGrid) * 16 <= kSharedPartials);
 static_assert(kSharedPartials + size_t(T) * H * sizeof(float) <= (size_t(1) << 20));
 // Activation hand-offs between CTAs of one call. They are written and read

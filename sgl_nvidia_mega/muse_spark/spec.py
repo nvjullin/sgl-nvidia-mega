@@ -16,31 +16,30 @@ from __future__ import annotations
 
 import os
 
-from sgl_nvidia_mega._sglang_spec import (
-    MegakernelSpec,
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     Numerics,
     NumericsKind,
-    launch_options,
-    make_requirements,
-    provider_api_version,
+)
+
+from sgl_nvidia_mega.common.spec import (
+    API_VERSION,
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
 )
 from sgl_nvidia_mega.muse_spark import HF_CONFIG
 from sgl_nvidia_mega.muse_spark.plan import MAX_ROWS
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
-        "MegakernelSpec",
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "server_args",
+        "device_targets",
         "Numerics",
         "NumericsKind",
-        "Requirements",
     ),
     "srt/model_executor/runner/__init__.py": ("get_is_capture_mode",),
 }
 
-
-# the SGLang megakernel contract this spec is written against
-API_VERSION = provider_api_version()
 
 EAGER_TEST_SWITCHES = ("SGLANG_NVIDIA_MEGAKERNEL_PARITY",)
 
@@ -72,15 +71,13 @@ DEVICE_TARGETS = frozenset({"sm_103"})
 # The opt-in components (components.register_all installs them as SGLang hooks at plugin load, each behind its own
 # MUSE_VR_* switch) come in sets, by the GPU architectures each is built for. muse_spark/components is the GB300 set;
 # Rubin runs it as well, next to the Rubin set, since its kernels come from the Rubin line. muse_spark/sm107 is the Rubin
-# set and muse_spark/sm103 holds the components built for GB300 only: the loader reads the device's architecture once
-# and registers each of these two only on the architectures listed for it here.
+# set. The SM103 TP8 verifier is selected through the spec registry separately.
 COMPONENT_ISAS = {
     "components": frozenset({"sm_103", "sm_107"}),
     "sm107": frozenset({"sm_107"}),
-    "sm103": frozenset({"sm_103"}),
 }
 
-REQUIREMENTS = make_requirements(
+REQUIREMENTS = NvidiaRequirements(
     device_targets=DEVICE_TARGETS,
     tp_sizes=frozenset({4}),
     dtypes=frozenset({"bfloat16"}),
@@ -144,16 +141,64 @@ def _build(model, hf_config, ctx):
     return runtime.build(model, ctx)
 
 
-SPEC = MegakernelSpec(
+SPEC = NvidiaMegakernelSpec(
     name="Muse Spark Open",
-    **launch_options(
-        REQUIREMENTS,
-        "speculative_algorithm",
-    ),
+    requires=REQUIREMENTS,
     numerics=NUMERICS,
     max_rows=MAX_ROWS,
     build=_build,
     api_version=API_VERSION,
     model_disable_reasons=_model_disable_reasons,
     config_disable_reasons=_config_disable_reasons,
+)
+
+
+# The TP8 kernel binds the static metadata of the one-request DFlash graph.
+# Keep its CUDA dependencies out of plugin registration and the launcher.
+VERIFY_TOKENS = 8
+
+
+def _verify_model_disable_reasons(model, hf_config) -> list[str]:
+    from .sm103 import verify_mk
+
+    return verify_mk.refusals(verify_mk.text_model(model))
+
+
+def _build_verify(model, hf_config, ctx):
+    from .sm103 import verify_mk
+
+    return verify_mk.build(model)
+
+
+def _prepare_verify(built, view):
+    built.prepare()
+
+
+VERIFY_SPEC = NvidiaMegakernelSpec(
+    name="Muse Spark Open TP8 verify",
+    requires=NvidiaRequirements(
+        device_targets=DEVICE_TARGETS,
+        resident_blocks=152,
+        tp_sizes=frozenset({8}),
+        dtypes=frozenset({"bfloat16"}),
+        decode_graph_backends=frozenset({"full"}),
+        server_args={
+            "nnodes": frozenset(),
+            "ep_size": frozenset({8}),
+            "speculative_algorithm": frozenset({"DFLASH"}),
+            "speculative_num_draft_tokens": frozenset({VERIFY_TOKENS}),
+            "attention_backend": frozenset({"trtllm_mha"}),
+            "kv_cache_dtype": frozenset({"fp8_e4m3"}),
+            "page_size": frozenset({128}),
+            "enable_unified_memory": frozenset({False}),
+        },
+        hf_config=HF_CONFIG,
+    ),
+    # Use the same acceptance tolerance. The measurement above is TP4 only.
+    numerics=NUMERICS,
+    max_rows=VERIFY_TOKENS,
+    build=_build_verify,
+    prepare=_prepare_verify,
+    api_version=API_VERSION,
+    model_disable_reasons=_verify_model_disable_reasons,
 )

@@ -69,9 +69,6 @@ SGLANG_READS = {
     ),
     "kernels/ops/gemm/cutedsl_bf16_gemm.py": (
         "cutedsl_bf16_gemm",
-        "_to_cute_swap",
-        "_get_compiled_cute_ext_kernel",
-        "_TGV_CUTE_EXT_CTA_K",
         "_run_tgv",
         "_pick_tactic",
     ),
@@ -253,18 +250,22 @@ def _tgvc_out(
     x_2d: torch.Tensor, weight: torch.Tensor, out: torch.Tensor, tactic
 ) -> None:
     import cuda.bindings.driver as cuda_driver
-    from sglang.kernels.ops.gemm import cutedsl_bf16_gemm
+
+    # sgl-project/sglang#51931 deleted SGLang's copy of the TGV cute_ext kernel; the
+    # same compile and layout helpers live in FlashInfer's module (the default
+    # arch, as SGLang's copy compiled; build's bitwise check still gates the route).
+    from flashinfer.gemm.kernels import tgv_gemm_cute_ext as tgv
 
     cta_m, cta_n, stages, use_2cta = tactic
-    a_, b_, c_, _, (a_leading, b_leading, c_leading) = cutedsl_bf16_gemm._to_cute_swap(
+    a_, b_, c_, _, (a_leading, b_leading, c_leading) = tgv._to_cute_swap(
         x_2d, weight.t(), out, None
     )
-    compiled = cutedsl_bf16_gemm._get_compiled_cute_ext_kernel(
+    compiled = tgv._get_compiled_cute_ext_kernel(
         dtype=x_2d.dtype,
         c_dtype=out.dtype,
         cta_m=cta_m,
         cta_n=cta_n,
-        cta_k=cutedsl_bf16_gemm._TGV_CUTE_EXT_CTA_K,
+        cta_k=tgv._TGV_CUTE_EXT_CTA_K,
         num_ab_stage=stages,
         use_2cta=use_2cta,
         use_pdl=True,

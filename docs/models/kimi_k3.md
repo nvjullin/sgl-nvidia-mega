@@ -84,7 +84,7 @@ interfaces below do not expand the registered hardware, model or width guards.
 
 Native SGLang embedding and no cross-layer weight prefetch remain the defaults.
 For experiments, set either of these plugin-owned switches before launching
-the server with `--enable-nvidia-megakernel`:
+the server with `--enable-megakernel`:
 
 | Environment variable | Unset or `0` | `1` |
 | --- | --- | --- |

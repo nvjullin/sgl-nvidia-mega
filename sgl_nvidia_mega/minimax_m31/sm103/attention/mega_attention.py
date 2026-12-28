@@ -30,6 +30,8 @@ KERNEL_ROOT = Path(__file__).resolve().parent / "kernel"
 ROOTS = (KERNEL_ROOT / "mega_attention", KERNEL_ROOT)
 
 ROWS, HIDDEN, HEAD_DIM, HEADS, PAGE, TOPK = 8, 6144, 128, 16, 128, 16
+# the builds: one request's verify rows only (no sixteen-row build)
+BUILD_ROWS = (8,)
 PROJECTION_ROWS = 2560  # 16 Q heads | K | V | indexer Q | indexer K per rank
 O_PROJ_K = HEADS * HEAD_DIM
 TILE_ROWS, TILE_K = 16, 2048

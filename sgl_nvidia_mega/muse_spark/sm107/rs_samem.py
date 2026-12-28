@@ -62,10 +62,7 @@ SGLANG_MIRRORS = {
     ),
     # one call per model forward; every decoder layer's only reduce-scatter call is its o_proj, after its qkv all-gather
     # sgl-project/sglang#52182 adds an SM90-only norm and last-layer tail; bf16 taps are returned as before.
-    "srt/models/muse_spark.py:MuseSpark1xModel.forward": (
-        "5a17d5920ad718b9",
-        "c21c1ab2e240f10a",
-    ),
+    "srt/models/muse_spark.py:MuseSpark1xModel.forward": "f8ae4db85bfeb3c6",
 }
 
 

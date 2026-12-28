@@ -2,39 +2,30 @@
 # SPDX-FileCopyrightText: Copyright contributors to the SGLang project
 """SGLang megakernel contract and runtime views used by Kimi K3/K3.1."""
 
-from sgl_nvidia_mega._sglang_spec import (
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     BuildContext,
     BuiltMegakernel,
-    MegakernelSpec,
     Numerics,
     NumericsKind,
     Step,
 )
 
-try:
-    from sglang.srt.kernel_plugins.nvidia.binding import (
-        HybridPoolView,
-        HybridStepView,
-        PreparationView,
-    )
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.binding import (
-        HybridPoolView,
-        HybridStepView,
-        PreparationView,
-    )
+from sgl_nvidia_mega.common.host import host_module
+
+HybridPoolView = host_module("views").HybridPoolView
+HybridStepView = host_module("views").HybridStepView
+PreparationView = host_module("views").PreparationView
 
 # Names read from SGLang. A contract test checks these before GPU use.
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "BuildContext",
         "BuiltMegakernel",
-        "MegakernelSpec",
         "Numerics",
         "NumericsKind",
         "Step",
     ),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
         "HybridPoolView",
         "HybridStepView",
         "PreparationView",
@@ -46,7 +37,6 @@ __all__ = [
     "BuiltMegakernel",
     "HybridPoolView",
     "HybridStepView",
-    "MegakernelSpec",
     "Numerics",
     "NumericsKind",
     "PreparationView",

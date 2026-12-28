@@ -7,14 +7,14 @@ blocks of 7), 1-16 running requests in one server.
 The accuracy and the performance test (test_minimax_m31_acc.py, test_minimax_m31_perf.py)
 compare two arms on the same GPUs, one after the other: the baseline, native SGLang
 (``serve(megakernel=False)``: the launch below without the flag), and the candidate,
-the same launch with --enable-nvidia-megakernel. Both arms get the same arguments and
+the same launch with --enable-megakernel. Both arms get the same arguments and
 the same environment, so they differ only by the flag; an arm is torn down, and its GPU
 memory released, before the next one launches. ``Server.reasons()`` reads an arm's log
 for the path it ran (minimax_m31_verdict.py).
 
 The environment of both arms:
 - SGLANG_PLUGINS=nvidia_megakernel, SGLang's general-plugin whitelist. SGLang's cu134
-  image also installs MSA's own SGLang plugin, and SGLang gives --enable-nvidia-megakernel
+  image also installs MSA's own SGLang plugin, and SGLang gives --enable-megakernel
   to it for this architecture when it is loaded; the whitelist keeps it unloaded, so this
   package's specs serve the flag and the baseline is SGLang's own forward;
 - SGLANG_FORCE_COARSE_WAR_BARRIER=1: MegaAttention keeps all its CTAs resident, so no

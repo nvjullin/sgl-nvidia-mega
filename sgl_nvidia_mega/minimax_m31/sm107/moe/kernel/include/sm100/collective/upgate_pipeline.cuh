@@ -6,9 +6,16 @@
 
 namespace mega_moe::token_parallel {
 
+// Slot: the weight pages, the T-row input pages, then the scale panels.
 constexpr int kSharedGuBStorage = 16384 * kSharedGuPagesPerSlot;
-constexpr int kSharedGuSfaStorage = 17408 * kSharedGuPagesPerSlot;
-constexpr int kSharedGuSfbStorage = 17920 * kSharedGuPagesPerSlot;
+constexpr int kSharedGuSfaStorage = kSharedGuBStorage + T * 128 * kSharedGuPagesPerSlot;
+constexpr int kSharedGuSfbStorage = kSharedGuSfaStorage + 512 * kSharedGuPagesPerSlot;
+static_assert(kSharedGuSfbStorage + 512 * kSharedGuPagesPerSlot == kSharedGuSlotBytes);
+// TMEM: four K32-phase accumulators of T columns, then one 8-column scale
+// panel per native page (T = 8: accumulators 0, 104, 112, 120; panels 8..103).
+constexpr int kSharedScaleBase = T == 16 ? 64 : 8;
+static_assert(kSharedScaleBase + 8 * kSharedGuRingSlots * kSharedGuPagesPerSlot <=
+              (T == 16 ? 128 : 104));
 
 __device__ __forceinline__ uint4 upgate_scale16(uint8_t const *p) {
   return *reinterpret_cast<uint4 const *>(p);
@@ -45,7 +52,7 @@ __device__ inline void produce_upgate_values(Context &c, KernelArgs const &k, in
     uint8_t *slot =
         c.producer.ring.payload + (c.producer.item % kSharedGuRingSlots) * kSharedGuSlotBytes;
     uint32_t const full = c.producer.ring.full + (c.producer.item % kSharedGuRingSlots) * 8;
-    expect_page(full, kSharedGuPagesPerSlot * (16384 + 1024));
+    expect_page(full, kSharedGuPagesPerSlot * (16384 + T * 128));
     upgate_pair_load(slot, &k.maps.map[SharedFc1Value], group * kSharedGuPagesPerSlot, row, full);
     upgate_input_load(slot + kSharedGuBStorage, &k.maps.map[SharedInputValue],
                       group * kSharedGuPagesPerSlot, full);
@@ -104,7 +111,7 @@ __device__ inline void produce_upgate_weight_scales(Context &c, KernelArgs const
 #pragma unroll
         for (int sub = 0; sub < kSharedGuPagesPerSlot; ++sub) {
           uint32_t const target =
-              c.tmem + 8 +
+              c.tmem + kSharedScaleBase +
               ((c.producer.item % kSharedGuRingSlots) * kSharedGuPagesPerSlot + sub) * 8;
           shared_tc::copy_scales(target, shared_tc::scale_desc(slot + panel + sub * 512));
         }
@@ -152,7 +159,7 @@ __device__ inline void produce_upgate_input_scales_impl(Context &c, KernelArgs c
 #pragma unroll
         for (int sub = 0; sub < kSharedGuPagesPerSlot; ++sub) {
           uint32_t const target =
-              c.tmem + 12 +
+              c.tmem + kSharedScaleBase + 4 +
               ((c.producer.item % kSharedGuRingSlots) * kSharedGuPagesPerSlot + sub) * 8;
           shared_tc::copy_scales(target,
                                  shared_tc::scale_desc(slot + kSharedGuSfbStorage + sub * 512));
@@ -169,14 +176,14 @@ __device__ inline void produce_upgate_input_scales_impl(Context &c, KernelArgs c
 // preserves its accumulation order and stays FP32 end to end; the final
 // cross-chain sums are FP32 register adds in a fixed epilogue order.
 __host__ __device__ constexpr uint32_t upgate_acc_column(int k) {
-  return k == 0 ? 0u : uint32_t(96 + 8 * k);
+  return T == 16 ? uint32_t(16 * k) : k == 0 ? 0u : uint32_t(96 + 8 * k);
 }
 
 __device__ inline void issue_upgate_ready_page(uint8_t const *slot, uint32_t tmem, int native_slot,
                                                int sub, bool accumulate, int half) {
-  uint32_t const sfa = tmem + 8 + native_slot * 8, sfb = sfa + 4;
+  uint32_t const sfa = tmem + kSharedScaleBase + native_slot * 8, sfb = sfa + 4;
   uint64_t const ad = shared_tc::value_desc(slot + sub * 16384);
-  uint64_t const bd = shared_tc::value_desc(slot + kSharedGuBStorage + sub * 1024);
+  uint64_t const bd = shared_tc::value_desc(slot + kSharedGuBStorage + sub * T * 128);
 #pragma unroll
   for (int j = 0; j < 2; ++j) {
     int const k = half + j;

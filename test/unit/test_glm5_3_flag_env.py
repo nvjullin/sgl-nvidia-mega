@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""GLM-5.3 / GLM-5.2: ``--enable-nvidia-megakernel`` turns on the embedding replication
+"""GLM-5.3 / GLM-5.2: ``--enable-megakernel`` turns on the embedding replication
 slot ``draft`` needs, on CPU.
 
 The spec pins its environment per TP size (``ENV`` at TP8 / TP4, ``glm5_3/sm107``'s at

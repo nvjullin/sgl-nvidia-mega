@@ -30,6 +30,13 @@ __device__ __forceinline__ uint64_t scale_desc(void const *p) {
          (1ull << 46);
 }
 
+// A canonical K-major, non-swizzled operand: 8-row x 16-byte core matrices,
+// lbo bytes to the next core matrix along K, sbo bytes to the next 8 rows.
+__device__ __forceinline__ uint64_t kmajor_desc(void const *p, uint32_t lbo, uint32_t sbo) {
+  return desc_encode(smem_addr(p)) | (desc_encode(lbo) << 16) | (desc_encode(sbo) << 32) |
+         (1ull << 46);
+}
+
 // Allocate and deallocate with one complete warp, after the caller has joined
 // all threads that may still read the allocation.  MMA/copy/commit are instead
 // issued by one elected consumer thread.
@@ -75,8 +82,8 @@ __device__ __forceinline__ void copy_scales(uint32_t destination, uint64_t descr
 __device__ __forceinline__ void mma_mxf8(uint32_t accumulator, uint64_t a_desc, uint64_t b_desc,
                                          uint32_t sfa, uint32_t sfb, bool accumulate,
                                          uint32_t scale_byte) {
-  // E4M3 x E4M3, independent UE8M0 scales, M128 x N8 x K32, FP32 D.
-  constexpr uint32_t kDescriptor = (1u << 17) | (1u << 23) | (1u << 27);
+  // E4M3 x E4M3, independent UE8M0 scales, M128 x N(T) x K32, FP32 D.
+  constexpr uint32_t kDescriptor = (uint32_t(T / 8) << 17) | (1u << 23) | (1u << 27);
   uint32_t const descriptor = kDescriptor | (scale_byte << 29) | (scale_byte << 4);
   asm volatile("{ .reg .pred p; setp.ne.b32 p, %6, 0; "
                "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale "
@@ -92,6 +99,45 @@ __device__ __forceinline__ void load_acc8(uint32_t address, float (&v)[8]) {
                  "=f"(v[7])
                : "r"(address)
                : "memory");
+  asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+}
+
+__device__ __forceinline__ void load_acc16(uint32_t address, float (&v)[16]) {
+  asm volatile("tcgen05.ld.sync.aligned.32x32b.x16.b32 "
+               "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];"
+               : "=f"(v[0]), "=f"(v[1]), "=f"(v[2]), "=f"(v[3]), "=f"(v[4]), "=f"(v[5]), "=f"(v[6]),
+                 "=f"(v[7]), "=f"(v[8]), "=f"(v[9]), "=f"(v[10]), "=f"(v[11]), "=f"(v[12]),
+                 "=f"(v[13]), "=f"(v[14]), "=f"(v[15])
+               : "r"(address)
+               : "memory");
+  asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
+}
+// One row's N accumulator columns (N = 4, 8 or 16) without the wait.
+template <int N> __device__ __forceinline__ void load_columns(uint32_t address, float (&v)[N]) {
+  static_assert(N == 4 || N == 8 || N == 16);
+  if constexpr (N == 4)
+    asm volatile("tcgen05.ld.sync.aligned.32x32b.x4.b32 {%0,%1,%2,%3}, [%4];"
+                 : "=f"(v[0]), "=f"(v[1]), "=f"(v[2]), "=f"(v[3])
+                 : "r"(address)
+                 : "memory");
+  else if constexpr (N == 8)
+    asm volatile("tcgen05.ld.sync.aligned.32x32b.x8.b32 {%0,%1,%2,%3,%4,%5,%6,%7}, [%8];"
+                 : "=f"(v[0]), "=f"(v[1]), "=f"(v[2]), "=f"(v[3]), "=f"(v[4]), "=f"(v[5]),
+                   "=f"(v[6]), "=f"(v[7])
+                 : "r"(address)
+                 : "memory");
+  else
+    asm volatile("tcgen05.ld.sync.aligned.32x32b.x16.b32 "
+                 "{%0,%1,%2,%3,%4,%5,%6,%7,%8,%9,%10,%11,%12,%13,%14,%15}, [%16];"
+                 : "=f"(v[0]), "=f"(v[1]), "=f"(v[2]), "=f"(v[3]), "=f"(v[4]), "=f"(v[5]),
+                   "=f"(v[6]), "=f"(v[7]), "=f"(v[8]), "=f"(v[9]), "=f"(v[10]), "=f"(v[11]),
+                   "=f"(v[12]), "=f"(v[13]), "=f"(v[14]), "=f"(v[15])
+                 : "r"(address)
+                 : "memory");
+}
+// One row's N accumulator columns, waited.
+template <int N> __device__ __forceinline__ void load_acc(uint32_t address, float (&v)[N]) {
+  load_columns<N>(address, v);
   asm volatile("tcgen05.wait::ld.sync.aligned;" ::: "memory");
 }
 

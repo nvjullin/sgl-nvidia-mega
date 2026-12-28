@@ -31,8 +31,8 @@ import logging
 from typing import Dict, Optional
 
 import torch
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
-from sgl_nvidia_mega._sglang_spec import Step
 from sgl_nvidia_mega.glm5_3 import logits
 from sgl_nvidia_mega.glm5_3.attention.step import (
     StepContext,
@@ -52,7 +52,7 @@ logger = logging.getLogger(__name__)
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     # Step, and the BuiltMegakernel members SGLang reads
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "Step",
         "mode",
         "rows",
@@ -63,7 +63,7 @@ SGLANG_READS = {
         "plan",
         "forward",
     ),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
         "forward_view",
     ),
     "srt/runtime_context.py": ("get_parallel", '"tp_rank"'),

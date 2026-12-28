@@ -4,7 +4,7 @@
 megakernel against SGLang's own path on the same GSM8K questions.
 
 ``TestAccuracyAgainstBaseline`` launches the baseline (no
-``--enable-nvidia-megakernel``), scores it, stops it, then launches the candidate
+``--enable-megakernel``), scores it, stops it, then launches the candidate
 with the flag and scores it the same way: few-shot GSM8K (5 shots, all 1319 test
 questions, greedy, 512 new tokens), real speculative acceptance. Two client
 concurrencies: 8 requests keep every verify step within the TP4 kernel units' widths

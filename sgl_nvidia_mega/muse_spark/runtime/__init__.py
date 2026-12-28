@@ -3,7 +3,7 @@
 """The built Muse Spark megakernel: what it serves, and the step it runs.
 
 SKELETON. ``build`` reports that nothing was built, so a server started with
---enable-nvidia-megakernel on this architecture keeps running SGLang's own
+--enable-megakernel on this architecture keeps running SGLang's own
 forward and says so. Each slot lands here one at a time, with an A/B against
 the stock forward before it is turned on.
 """
@@ -12,12 +12,13 @@ from __future__ import annotations
 
 from typing import Any, Callable, Optional
 
-from sgl_nvidia_mega._sglang_spec import Step
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
+
 from sgl_nvidia_mega.muse_spark.plan import Facts, plan
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them against the supported SGLang)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": ("Step",),
+    "kernels/plugin_kernels/megakernel/spec.py": ("Step",),
 }
 
 

@@ -43,7 +43,9 @@ SGLANG_READS = {
 # (test/unit/test_contract.py recomputes them on the installed SGLang); SGLang branch
 # nvidia/qwen35-agentx-gb300 has the same digests
 SGLANG_MIRRORS = {
-    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._get_bmm_scales": "90a1387e8f561611",
+    # sgl-project/sglang#58432: the per-layer KV dtype; skip-layers never applies to a
+    # draft worker, and unsupported_reason requires FP8 KV views
+    "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._get_bmm_scales": "b7d9345bf86dbe97",
     "srt/layers/attention/trtllm_mha_backend.py:TRTLLMHAAttnBackend._reshape_paged_kv_cache": "53ae20937769b99a",
     "srt/mem_cache/layout/paged_view.py:paged_kv_view": "e73ce9ff261c4a9b",
     "srt/mem_cache/layout/paged_view.py:paged_view": "5fd2565ec50e2620",

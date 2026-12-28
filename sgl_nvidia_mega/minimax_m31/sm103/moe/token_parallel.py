@@ -34,6 +34,8 @@ SHARED_MID_SCALE = SHARED_MID + T * I
 ROUTED_MID = SHARED_MID_SCALE + T * (I // 32)
 ROUTED_MID_SCALE = ROUTED_MID + R * (I // 2)
 UPGATE_K, SHARED_GU_PAGES_PER_SLOT, SHARED_CTAS = 512, 3, 16
+# the builds: eight rows only (no sixteen-row build)
+ROWS = (8,)
 
 # The kernel's exact-IEEE contract (no fast math, no flush to zero), and the half and
 # bfloat16 operator macros it was validated with.

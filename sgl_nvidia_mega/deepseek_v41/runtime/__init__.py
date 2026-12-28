@@ -512,7 +512,7 @@ SGLANG_READS = {
     ),
     # kv_layout: the layout slot attn_core_lean reads
     "srt/environ.py": ("envs", "SGLANG_DSV4_KV_LAYOUT"),
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "widths",
         "tokens_per_request",
         "deadline_s",

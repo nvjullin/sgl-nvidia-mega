@@ -15,7 +15,7 @@ __device__ inline void upgate_input_scales(Context const &c) {
   uint32_t lane_group = uint32_t(c.tid / 32) << 21;
   auto sf = reinterpret_cast<uint32_t const *>(c.smem + kUpgateInputScale);
   for (int g = 0; g < H / 64; g += 16) {
-    uint32_t address = c.tmem + 24 + g * 2 + lane_group;
+    uint32_t address = c.tmem + kFc1SfbBase + g * 2 + lane_group;
     asm volatile("tcgen05.st.sync.aligned.32x32b.x32.b32 [%0], "
                  "{%1,%17,%2,%17,%3,%17,%4,%17,%5,%17,%6,%17,%7,%17,%8,%17,"
                  "%9,%17,%10,%17,%11,%17,%12,%17,%13,%17,%14,%17,%15,%17,%16,%17};" ::"r"(address),
@@ -37,20 +37,27 @@ __device__ inline void upgate_issue(uint8_t const *page, uint32_t base, int kpag
   // Only N0 is a public result for this token-owned CTA. A non-swizzled
   // descriptor reads its two K32 byte vectors directly from the input prefix.
   // The other seven N columns read initialized shifted/padded input bytes.
-  uint64_t db = shared_tc::scale_desc(input + kpage * (kUpgateK / 2));
-  constexpr uint32_t descriptor = (1u << 7) | (1u << 10) | (1u << 17) | (1u << 27);
-  uint32_t acc = base + uint32_t(tile) * 8;
+  // Grouped: column n reads member n's row of the staged B tile, whose K32
+  // chunks are T x 16 bytes apart (LBO) and whose 8-column groups 128 bytes
+  // apart (SBO): 16 chunks per K512 page and two per K64 contraction.
+  constexpr uint32_t chunk = T * 16;
+  uint64_t const db = kGrouped
+                          ? shared_tc::kmajor_desc(input + kpage * (kUpgateK / 32) * chunk, chunk, 128)
+                          : shared_tc::scale_desc(input + kpage * (kUpgateK / 2));
+  constexpr int db_step = kGrouped ? 2 * chunk / 16 : 2;
+  constexpr uint32_t descriptor = (1u << 7) | (1u << 10) | kRoutedN | (1u << 27);
+  uint32_t acc = base + uint32_t(tile) * T;
 #pragma unroll
   for (int g = 0; g < kUpgateK / 64; ++g) {
     uint64_t da = shared_tc::value_desc(page + (g / 4) * 1024);
     da = (da & ~(0x3fffull << 32)) | (shared_tc::desc_encode((kUpgateK / 256) * 1024) << 32);
     da += (g & 3) * 2;
-    uint32_t sfa = base + 216 + slot * kUpgateScaleWidth + g * 4,
-             sfb = base + 24 + (kpage * (kUpgateK / 64) + g) * 2;
+    uint32_t sfa = base + kFc1SfaBase + slot * kUpgateScaleWidth + g * 4,
+             sfb = base + kFc1SfbBase + (kpage * (kUpgateK / 64) + g) * 2;
     asm volatile("{ .reg .pred acc; setp.ne.b32 acc,%6,0; "
                  "tcgen05.mma.cta_group::1.kind::mxf4nvf4.block_scale.block16 "
                  "[%0],%1,%2,%3,[%4],[%5],acc; }" ::"r"(acc),
-                 "l"(da), "l"(db + g * 2), "r"(descriptor), "r"(sfa), "r"(sfb),
+                 "l"(da), "l"(db + g * db_step), "r"(descriptor), "r"(sfa), "r"(sfb),
                  "r"(int(kpage != 0 || g != 0))
                  : "memory");
   }
@@ -60,6 +67,7 @@ __device__ inline void upgate_issue(uint8_t const *page, uint32_t base, int kpag
 // warps are available for epilogues while later weight pages are in flight.
 __device__ inline void routed_upgate_mapped_issue(Context &c, Args const &a) {
   constexpr int pages = H / kUpgateK, slots = kUpgateMegaSlots;
+  uint8_t const *const input = c.smem + kUpgateInput;
   if (down_elect_one()) {
     wait_bar(smem_address(c.smem + kUpgateScalesBar), 0);
     uint32_t const full = smem_address(c.smem + kUpgateFull);
@@ -70,8 +78,7 @@ __device__ inline void routed_upgate_mapped_issue(Context &c, Args const &a) {
       for (int page = 0; page < pages; ++page, ++item) {
         int const slot = item % slots;
         wait_bar(full + slot * 8, (item / slots) & 1);
-        upgate_issue(upgate_slot(c.smem, item, slots), c.tmem, page, c.smem + kUpgateInput, slot,
-                     tile);
+        upgate_issue(upgate_slot(c.smem, item, slots), c.tmem, page, input, slot, tile);
         // EMPTY retires all value/scale readers. READY independently
         // publishes the complete tile to its four physical owner warps.
         shared_tc::commit(empty + slot * 8);
@@ -113,7 +120,7 @@ __device__ inline void upgate_layout(Context const &c, uint8_t *page, int slot) 
     asm volatile("tcgen05.fence::after_thread_sync;" ::: "memory");
 #pragma unroll
     for (int g = 0; g < 4; ++g)
-      shared_tc::copy_scales(c.tmem + 216 + slot * kUpgateScaleWidth + piece * 16 + g * 4,
+      shared_tc::copy_scales(c.tmem + kFc1SfaBase + slot * kUpgateScaleWidth + piece * 16 + g * 4,
                              shared_tc::scale_desc(native + g * 512));
     // FULL also counts every formatter's native scale-copy completion. Its
     // single acquire covers both the value TMA and every TMEM scale panel.
@@ -198,6 +205,7 @@ __device__ inline void routed_upgate_mapped_epilogue(Context &c, Args const &a, 
   }
 }
 
+// Token-parallel FC1 (the grouped build runs op_grouped.cuh).
 __device__ inline void op_routed_upgate(Context &c, Args const &a, int role) {
   if (c.tid < 128)
     routed_upgate_mapped_epilogue(c, a, role);

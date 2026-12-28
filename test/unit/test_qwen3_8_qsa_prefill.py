@@ -38,6 +38,9 @@ class _Mode(enum.Enum):
     TARGET_VERIFY = 4
     DRAFT_EXTEND_V2 = 5
 
+    def is_idle(self):
+        return False
+
     def is_extend_or_draft_extend_or_mixed(self):
         return self in (_Mode.EXTEND, _Mode.MIXED)
 
@@ -200,7 +203,9 @@ def _install(test):
         "sglang.kernels.ops.elementwise.elementwise": dict(
             fused_sigmoid_mul=sigmoid_mul
         ),
-        "sglang.srt.layers.attention.qsa.mqa": dict(HAS_TILELANG=True),
+        "sglang.srt.layers.attention.qsa.mqa": dict(
+            HAS_TILELANG=True, qsa_logits_width=lambda width: (width + 3) // 4 * 4
+        ),
         "sglang.srt.layers.attention.qsa.kernel": dict(
             qsa_fast_topk=fast_topk, expand_qsa_block_indices=expand
         ),
@@ -302,6 +307,7 @@ class TestRopeStoreContract(unittest.TestCase):
             "srt/models/qwen4_exp.py",
             "Qwen4ExpAttentionDecoderLayer",
             "self_attention",
+            _get_ple_forward_mode=lambda fb: fb.forward_mode,
             _shards_rows_over_cp=lambda fb: False,
         )
         fb = _fb()
@@ -741,6 +747,7 @@ class TestIndexer(unittest.TestCase):
         self.assertEqual(self.layer.stock, [8])
 
     def test_prologue_then_fast_select(self):
+        _STATE["md"] = _metadata(8, max_row_keys=39)
         selected = []
         with mock.patch.object(
             qp, "fast_select", lambda *a: selected.append(a) or a[7].fill_(4)
@@ -754,7 +761,8 @@ class TestIndexer(unittest.TestCase):
         self.assertEqual(self.ix.calls[0][:3], ("project_qk", 8, None))
         self.assertEqual(self.ix.calls[1], ("update", logical, True))
         self.assertEqual(_STATE["md"].calls, [self.fb.seq_lens_cpu])
-        self.assertEqual(selected[0][-1], 40)  # the host width
+        self.assertEqual(selected[0][-1], 40)  # 39 scores padded to 16-byte alignment
+        self.assertEqual((selected[0][4] - selected[0][3]).tolist(), [30] * 8)
 
     def test_scale_fold_where_fast_select_declines(self):
         scored = []
@@ -764,7 +772,7 @@ class TestIndexer(unittest.TestCase):
             return torch.zeros(q.shape[0], width)
 
         # wider than the 8,192 compressed keys of a 32K context: no fast select
-        _STATE["md"] = _metadata(8, max_row_keys=9000)
+        _STATE["md"] = _metadata(8, max_row_keys=8999)
         with mock.patch.object(
             prefill_scale_fold, "tilelang_qsa_mqa_prefill_relative", relative
         ):
@@ -949,6 +957,30 @@ class TestFastSelect(unittest.TestCase):
         self.assertEqual(qp.logits_budget(qp.DEFAULT, 24575), 128 << 20)
         self.assertEqual(qp.logits_budget(qp.DEFAULT, 24576), 256 << 20)
         self.assertEqual(qp.logits_budget(qp.MID_CONCURRENCY, 10**6), 128 << 20)
+
+    def test_stock_topk_uses_relative_scores_and_writes_into_the_chunk(self):
+        select = mock.Mock()
+        module = SimpleNamespace(topk_transform_ragged=select)
+        jit = mock.Mock(return_value=module)
+        raw = prefill_select
+        raw._topk_launcher.cache_clear()
+        self.addCleanup(raw._topk_launcher.cache_clear)
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "sglang.kernels.ops.attention.dsv4.topk": SimpleNamespace(
+                    _jit_topk_v2_module=jit
+                )
+            },
+        ):
+            launch = raw._topk_launcher(raw._topk_impl_for(1024, "onepass"))
+            jit.assert_called_once_with()
+        scores = torch.empty(2, 1024)
+        offsets = torch.zeros(2, dtype=torch.int32)
+        indices = torch.empty(2, 512, dtype=torch.int32)
+        lengths = torch.tensor([31, 1023], dtype=torch.int32)
+        launch(scores, offsets, indices, lengths)
+        select.assert_called_once_with(scores, lengths, None, offsets, indices)
 
     def test_io_follows_the_source_plan(self):
         raw = prefill_select

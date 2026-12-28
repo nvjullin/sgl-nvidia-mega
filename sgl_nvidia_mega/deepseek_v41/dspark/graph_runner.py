@@ -455,7 +455,9 @@ SGLANG_READS = {
     "kernels/ops/attention/dsv4/__init__.py": ("plan_topk_v2",),
     "srt/arg_groups/fields/*.py": ("attn_cp_size", "debug_cuda_graph"),
     "srt/environ.py": ("SGLANG_IS_IN_CI", "envs"),
-    "srt/kernel_plugins/nvidia/binding.py": ("request_window",),
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py": (
+        "request_window",
+    ),
     "srt/layers/attention/base_attn_backend.py": (
         "attn_backend_list",
         "requires_eager_metadata",

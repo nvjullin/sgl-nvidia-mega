@@ -186,12 +186,20 @@ def test_the_tables_carry_both_arms_the_difference_and_the_verdict():
 
 # The log lines the engagement check reads, as the installed SGLang formats them
 ROOT = Path(sglang.__file__).resolve().parent
-BINDING = "srt/kernel_plugins/nvidia/binding.py"
+BINDING = "srt/kernel_plugins/megakernel/binding.py"
+if not (ROOT / BINDING).exists():
+    BINDING = "srt/kernel_plugins/nvidia/binding.py"
 
 
 def _sglang_format(start: str) -> str:
     """The one string constant of SGLang's megakernel binding that starts this way."""
     path = ROOT / BINDING
+    prefix = ""
+    if "megakernel/binding.py" in BINDING:
+        from sgl_nvidia_mega.binding import BINDING as provider
+
+        prefix = provider.log_prefix
+        start = start.removeprefix(prefix)
     found = [
         node.value
         for node in ast.walk(ast.parse(path.read_text()))
@@ -200,7 +208,7 @@ def _sglang_format(start: str) -> str:
         and node.value.startswith(start)
     ]
     assert len(found) == 1, f"{path}: {len(found)} strings start {start!r}"
-    return found[0]
+    return prefix + found[0]
 
 
 def _line(rank, message, pid=4000):

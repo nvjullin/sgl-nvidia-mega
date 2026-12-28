@@ -15,7 +15,7 @@ namespace attn_ring::proj {
 
 // Consumer scratch layout (bytes).
 constexpr uint32_t kSumsq = 0;   // f32 [8 warps]
-constexpr uint32_t kFold = 1024; // f32 [8 warps][16 rows][8 tokens]
+constexpr uint32_t kFold = 1024; // f32 [8 warps][16 rows][kTokens]
 
 // ---- NORM ----------------------------------------------------------------------------
 // CTA (token t, slice s): full-row RMS statistics of token t, then input RMSNorm (gamma form
@@ -237,6 +237,38 @@ __device__ __forceinline__ void tiles_gemv_h(const uint32_t (&slot)[T],
   }
 }
 
+// One tile for every request: each A fragment is loaded once and multiplied by every request's
+// activation; per request the arithmetic and its order are exactly those of tile_gemv_h.
+__device__ __forceinline__ void tile_gemv_h_requests(uint32_t tile_smem, const uint32_t (&sfw)[2][2],
+                                                     const BFragH (&f)[kRequests], int warp,
+                                                     int lane, float (&run)[kRequests][4]) {
+#pragma unroll
+  for (int q = 0; q < kRequests; ++q)
+    run[q][0] = run[q][1] = run[q][2] = run[q][3] = 0.f;
+#pragma unroll
+  for (int g = 0; g < kGroupsPerWarp; ++g) {
+    const uint4 a = weight_a_frag(tile_smem, warp * 2 + g / 4, g % 4, lane);
+    const uint32_t w0 = sfw[0][g / 4], w1 = sfw[1][g / 4];
+    const float sa0 = (g % 4) == 0   ? sa_of<0>(w0)
+                      : (g % 4) == 1 ? sa_of<1>(w0)
+                      : (g % 4) == 2 ? sa_of<2>(w0)
+                                     : sa_of<3>(w0);
+    const float sa1 = (g % 4) == 0   ? sa_of<0>(w1)
+                      : (g % 4) == 1 ? sa_of<1>(w1)
+                      : (g % 4) == 2 ? sa_of<2>(w1)
+                                     : sa_of<3>(w1);
+#pragma unroll
+    for (int q = 0; q < kRequests; ++q) {
+      float d[4] = {0.f, 0.f, 0.f, 0.f};
+      qmma_h(d, a, f[q].b[g]);
+      run[q][0] = __fmaf_rn(d[0], __fmul_rn(sa0, f[q].sb0[g]), run[q][0]);
+      run[q][2] = __fmaf_rn(d[2], __fmul_rn(sa1, f[q].sb0[g]), run[q][2]);
+      run[q][1] = __fmaf_rn(d[1], __fmul_rn(sa0, f[q].sb1[g]), run[q][1]);
+      run[q][3] = __fmaf_rn(d[3], __fmul_rn(sa1, f[q].sb1[g]), run[q][3]);
+    }
+  }
+}
+
 // This warp's A fragments of a tile unpacked to f16 into a private shared-memory image (8 KB per
 // warp: [group][lo / hi half][lane] uint4, conflict-free), built ahead of the GEMV in an idle
 // window.
@@ -294,15 +326,21 @@ __device__ __forceinline__ void tiles_gemv_h_pre0(const uint32_t (&slot)[T], uin
   }
 }
 
-// Ordered fold 0 + w0 + ... + w7 for 128 (token, row) pairs; threads 0..127 return it.
-__device__ __forceinline__ float fold_tile(float *fold, const float (&run)[4], int tid, int warp,
+// Ordered fold 0 + w0 + ... + w7 for the 16 x kTokens (row, token) pairs (run[q]: the warp's
+// partials of request q's tokens); threads tid < 16 kTokens return pair (tid / kTokens,
+// tid % kTokens).
+__device__ __forceinline__ float fold_tile(float *fold, const float (*run)[4], int tid, int warp,
                                            int lane) {
   const int g = lane >> 2, t2 = (lane & 3) * 2;
   float *w = fold + warp * (kTileRows * kTokens);
-  w[g * kTokens + t2] = run[0];
-  w[g * kTokens + t2 + 1] = run[1];
-  w[(g + 8) * kTokens + t2] = run[2];
-  w[(g + 8) * kTokens + t2 + 1] = run[3];
+#pragma unroll
+  for (int q = 0; q < kRequests; ++q) {
+    const int t = q * kRows + t2;
+    w[g * kTokens + t] = run[q][0];
+    w[g * kTokens + t + 1] = run[q][1];
+    w[(g + 8) * kTokens + t] = run[q][2];
+    w[(g + 8) * kTokens + t + 1] = run[q][3];
+  }
   consumer_sync();
   float sum = 0.f;
   if (tid < kTileRows * kTokens) {
@@ -310,7 +348,7 @@ __device__ __forceinline__ float fold_tile(float *fold, const float (&run)[4], i
     for (int k = 0; k < kConsumerWarps; ++k)
       sum = __fadd_rn(sum, fold[k * (kTileRows * kTokens) + tid]);
   }
-  return sum; // (row = tid / 8, token = tid % 8)
+  return sum; // (row = tid / kTokens, token = tid % kTokens)
 }
 
 // ---- QKFIN --------------------------------------------------------------------------
@@ -339,7 +377,7 @@ __device__ __forceinline__ void store_nvfp4_row(uint8_t *data, uint8_t *scale, i
 }
 
 // Per-token inputs of the head finish that do not depend on the projection; loaded before the
-// finisher polls its heads' partials. Warp `tok` finishes token tok; lane owns dims 4 lane .. 4
+// finisher polls its heads' partials. Warp w finishes tokens w + 8 j; lane owns dims 4 lane .. 4
 // lane + 3.
 struct FinInputs {
   float gamma[2][4];
@@ -350,8 +388,8 @@ __device__ __forceinline__ int norm_index(int head) {
   return head < kHeads ? 0 : (head == kHeadK ? 1 : (head == kHeadQi ? 2 : 3));
 }
 __device__ __forceinline__ void fin_prefetch(const Params &p, const int (&heads)[2], int nh,
-                                             int tid, FinInputs &in) {
-  const int tok = tid >> 5, lane = tid & 31, d0 = lane * 4;
+                                             int tok, int lane, FinInputs &in) {
+  const int d0 = lane * 4;
 #pragma unroll
   for (int h = 0; h < 2; ++h) {
     if (h < nh && heads[h] != kHeadV) {
@@ -451,8 +489,7 @@ __device__ __forceinline__ uint8_t *part_rec(const Params &p, int tile, int seg)
 template <bool kDeadline>
 __device__ __forceinline__ void qkfin_records(const Params &p, const Deadline<kDeadline> &dl,
                                               const int (&heads)[2], int nh, const FinInputs &in,
-                                              uint32_t tag, int tid) {
-  const int tok = tid >> 5, lane = tid & 31;
+                                              uint32_t tag, int tok, int lane) {
   const int d0 = lane * 4, row0 = d0 % kTileRows, t = d0 / kTileRows;
   uint4 r[2][kKSegs][2];
   uint32_t pending = nh > 1 ? 0xfffu : 0x3fu;

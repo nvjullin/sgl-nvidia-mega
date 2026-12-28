@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
-"""Qwen3.8-Flash-Next with --enable-nvidia-megakernel against SGLang's own path (the
+"""Qwen3.8-Flash-Next with --enable-megakernel against SGLang's own path (the
 switch off, every other setting the same; qwen3_8_server.py) on one Rubin GPU (SM107),
 TP1, MTP:
 

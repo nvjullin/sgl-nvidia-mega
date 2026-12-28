@@ -15,20 +15,20 @@ from dataclasses import dataclass
 
 import torch
 import torch.distributed as dist
-
-from sgl_nvidia_mega._sglang_spec import (
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     HooksFactory,
     LocalKeysFn,
     ShardedLogitsView,
     SpeculativeRuntimeHooks,
 )
+
 from sgl_nvidia_mega.qwen3_5.sm103 import sharded_gumbel
 
 logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them).
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "HooksFactory",
         "LocalKeysFn",
         "ShardedLogitsView",

@@ -85,7 +85,7 @@ SGLANG_READS = {
         "get_swa_key_layout",
     ),
     "srt/runtime_context.py": ("get_platform", '"is_blackwell"', '"is_sm100"'),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
         "ForwardView",
         "metadata",
         "kv_pool",

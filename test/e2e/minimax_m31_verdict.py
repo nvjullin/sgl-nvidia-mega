@@ -4,7 +4,7 @@
 server log that says which path an arm ran. No SGLang import and no GPU: test/unit
 checks them on hand-made inputs (test_minimax_m31_e2e_verdicts.py).
 
-The baseline is native SGLang (the launch without --enable-nvidia-megakernel), the
+The baseline is native SGLang (the launch without --enable-megakernel), the
 candidate the same launch with the flag. A verdict is ``pass``, ``fail`` or
 ``unavailable`` (the case holds no evidence); a test accepts ``pass`` only.
 

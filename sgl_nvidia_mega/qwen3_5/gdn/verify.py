@@ -141,23 +141,10 @@ SGLANG_MIRRORS = {
     # sgl-project/sglang#44195 changes the prefill arm's track snapshot only.
     # sgl-project/sglang#42388 adds lossless tuple verify only when ReplaySSM is off (this spec requires ReplaySSM).
     # sgl-project/sglang#52974 casts tracked activations to the conv-state dtype (a no-op when they match).
-    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": (
-        "3ea1a8e0a1b5c8c2",
-        "3934190b77b77393",
-        # sgl-project/sglang#56614: replayssm_ring_indices renamed request_units (same ids)
-        "a82384cecc5a41da",
-        # Request-local arena scratch is used by recurrent verify, not ReplaySSM.
-        "7ee4c9674d131e0b",
-    ),
+    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend.forward_extend": "a9bef5cff9dae701",
     # Importing the ReplaySSM kernel from fla/ and, after sgl-project/sglang#45112, from
     # linear/; the first goes once all supported SGLangs have the move
-    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend._replayssm_target_verify": (
-        "2aec3b7168214c1d",
-        # sgl-project/sglang#55046: an SM100/SM103 CUDA kernel behind
-        # SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA (off by default); the Triton
-        # kernel this slot mirrors is unchanged
-        "e195d2f3671bc407",
-    ),
+    "srt/layers/attention/linear/gdn_backend.py:GDNAttnBackend._replayssm_target_verify": "adde14b954989713",
     "srt/layers/linear.py:RowParallelLinear.forward": (
         "b291a3c452e428a5",
         "1d5fb1eabbb87ec4",
@@ -167,7 +154,7 @@ SGLANG_MIRRORS = {
     ),
     # The follow-up also accepts an already-quantized FP8 input, which is the path
     # _out_proj mirrors; the BF16 path remains the stock alternative.
-    "srt/layers/quantization/fp8_utils.py:apply_fp8_linear_bmm_flashinfer": "8b93035af493c283",
+    "srt/layers/quantization/fp8_utils.py:apply_fp8_linear_bmm_flashinfer": "5d293a74936d85f0",
     "srt/layers/quantization/modelopt_quant.py:ModelOptFp8LinearMethod.apply": "8990a7a07c5fef74",
 }
 

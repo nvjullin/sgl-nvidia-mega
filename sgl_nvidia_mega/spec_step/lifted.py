@@ -55,7 +55,8 @@ SGLANG_READS = {
 # The SGLang function bodies lifted here, by the digest of their code
 # (test/unit/test_contract.py pins them): a change there is ported here
 SGLANG_MIRRORS = {
-    "srt/speculative/eagle_utils.py:_tree_accept": "e635b1a17caa47b3",
+    # The added is_ngram argument is NPU-only; this CUDA copy keeps its default False.
+    "srt/speculative/eagle_utils.py:_tree_accept": "d7416b1bd450e6a4",
 }
 
 logger = logging.getLogger(__name__)

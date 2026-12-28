@@ -44,7 +44,7 @@ echo "AB SGLANG_ENABLE_NV_MEGA_RUNTIME_OPTIMIZATION=${SGLANG_ENABLE_NV_MEGA_RUNT
 sed 's/^/AB ENV /' "${AB_ENVFILE:-/dev/null}"
 
 COMMON=(--model-path "$AB_MODEL" --served-model-name deepseek-ai/DeepSeek-V4.1-Flash
-  --trust-remote-code --enable-nvidia-megakernel
+  --trust-remote-code --enable-megakernel
   --moe-a2a-backend none --moe-runner-backend flashinfer_mxfp4
   --dsv4-attn-backend flashmla --kv-cache-dtype fp8_e4m3
   --engram-config '{"placement": "cpu"}'

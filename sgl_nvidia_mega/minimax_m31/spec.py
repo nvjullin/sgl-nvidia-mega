@@ -21,13 +21,15 @@ import importlib.util
 import os
 from pathlib import Path
 
-from sgl_nvidia_mega._sglang_spec import (
-    MegakernelSpec,
+from sglang.kernels.plugin_kernels.megakernel.spec import (
     Numerics,
     NumericsKind,
-    launch_options,
-    make_requirements,
-    provider_api_version,
+)
+
+from sgl_nvidia_mega.common.spec import (
+    API_VERSION,
+    NvidiaMegakernelSpec,
+    NvidiaRequirements,
 )
 from sgl_nvidia_mega.minimax_m31 import (
     HF_CONFIG,
@@ -49,12 +51,12 @@ from sgl_nvidia_mega.minimax_m31.runtime import (
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": (
-        "MegakernelSpec",
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "server_args",
+        "device_targets",
         "Numerics",
         "NumericsKind",
         "TOLERANCE",
-        "Requirements",
         "config_disable_reasons",
         "model_disable_reasons",
     ),
@@ -84,8 +86,6 @@ SGLANG_READS = {
     ),
 }
 
-# the SGLang megakernel contract this spec is written against
-API_VERSION = provider_api_version()
 # MXFP8 GEMM backends that keep each linear's checkpoint-layout weight (flashinfer_trtllm
 # shuffles it in place)
 MXFP8_GEMM_BACKENDS = frozenset(
@@ -111,11 +111,13 @@ def serves_this_step() -> bool:
     return get_is_capture_mode() or parity()
 
 
-REQUIREMENTS = make_requirements(
+REQUIREMENTS = NvidiaRequirements(
     # GB300 and Rubin (kernels.py picks sm103/ or sm107/ from the device)
     device_targets=frozenset({"sm_103", "sm_107"}),
     tp_sizes=frozenset({TP}),
-    # slot mega: MegaAttention's persistent grid, all of it resident (the MoE takes 144)
+    # slot mega: MegaAttention's persistent grid, all of it resident (the MoE takes 144);
+    # slot mega16's sixteen-row grids take every SM, which its build checks
+    # (runtime.mega.sixteen_row_reason), leaving the slot off where they do not fit
     resident_blocks=148 if "mega" in SLOTS else 0,
     dtypes=frozenset({"bfloat16"}),
     decode_graph_backends=frozenset({"full", "disabled"} if parity() else {"full"}),
@@ -222,7 +224,7 @@ def toolchain_reasons(slots: frozenset = SLOTS) -> list[str]:
 
 
 # Slot moe_nofill launches FlashInfer's per-token NVFP4 kernel through these names of
-# flashinfer/quantization/kernels/nvfp4_quantize.py (FlashInfer 0.7.4), read here from
+# flashinfer/quantization/kernels/nvfp4_quantize.py (FlashInfer 0.7.8), read here from
 # the installed source without importing it; moe_nofill.config_reasons checks them again
 # at build, on the imported module, with the kernel getter's parameters
 FLASHINFER_NAMES = (
@@ -230,9 +232,9 @@ FLASHINFER_NAMES = (
     "SF_LAYOUT_LINEAR",
     "_env_flag_enabled",
     "resolve_nvfp4_4over6",
-    "_per_token_cta_threads",
+    "_per_token_cta_config",
+    "_per_token_target_threads_per_sm",
     "get_device_sm_count",
-    "_MAX_THREADS_PER_BLOCK",
 )
 FLASHINFER_QUANTIZE = "quantization/kernels/nvfp4_quantize.py"
 
@@ -403,12 +405,9 @@ def _build(model, hf_config, ctx):
     return runtime.build(model, hf_config, ctx)
 
 
-SPEC = MegakernelSpec(
+SPEC = NvidiaMegakernelSpec(
     name="MiniMax-M3.1",
-    **launch_options(
-        REQUIREMENTS,
-        "speculative_algorithm",
-    ),
+    requires=REQUIREMENTS,
     numerics=NUMERICS,
     max_rows=MAX_ROWS,
     build=_build,

@@ -12,21 +12,22 @@ constexpr int kSharedDownWBytes = 6 * 16384;
 constexpr int kSharedDownW0 = 0;
 constexpr int kSharedDownW1 = kSharedDownW0 + kSharedDownWBytes;
 constexpr int kSharedDownB = kSharedDownW1 + kSharedDownWBytes;
-constexpr int kSharedDownSfa0 = kSharedDownB + 6 * 1024;
-constexpr int kSharedDownSfa1 = kSharedDownSfa0 + 6 * 512;
-constexpr int kSharedDownSfb = kSharedDownSfa1 + 6 * 512;
-constexpr int kSharedDownRaw = kSharedDownSfb + 6 * 512;
+constexpr int kSharedDownBBytes = 6 * T * 128;
+// Eight rows keep the historical (unused) scale-panel gap before the raw scales.
+constexpr int kSharedDownRaw = kSharedDownB + kSharedDownBBytes + (T == 8 ? 3 * 6 * 512 : 0);
 constexpr int kSharedDownPayloadBytes = kSharedDownRaw + 512 * 24;
-static_assert(kSharedDownPayloadBytes == kSmemBytes - kRingOffset);
+static_assert(T == 16 ? kSharedDownPayloadBytes <= kSmemBytes - kRingOffset
+                      : kSharedDownPayloadBytes == kSmemBytes - kRingOffset);
 constexpr int kSharedDownInputScale = kBridgeOffset;
 static_assert(kSharedDownInputScale + T * 24 <= kRingOffset);
 
 // Each output tile owns one scale bank for this invocation. All four banks
 // and the common input scales fit beside the accumulator in 128 columns.
-constexpr int kSharedDownTmemColumns = 128;
-constexpr int kSharedDownScaleBase = 8, kSharedDownInputScaleBase = 104;
+// The accumulator holds T columns (N = T).
+constexpr int kSharedDownTmemColumns = kSharedGuTmemColumns;
+constexpr int kSharedDownScaleBase = T, kSharedDownInputScaleBase = T + 96;
 static_assert(kSharedDownScaleBase + 4 * 24 == kSharedDownInputScaleBase);
-static_assert(kSharedDownInputScaleBase + 24 == kSharedDownTmemColumns);
+static_assert(kSharedDownInputScaleBase + 24 <= kSharedDownTmemColumns);
 
 __device__ inline void store_down_scale8(uint32_t address, uint32_t x0, uint32_t y0, uint32_t z0,
                                          uint32_t w0, uint32_t x1, uint32_t y1, uint32_t z1,
@@ -51,6 +52,13 @@ __device__ inline void issue_down_tile(Context const &c, uint32_t a_base, uint32
   // descriptor adds, four immediate instruction descriptors, and two
   // predicates hoisted out of the chain (down from 24 mov+setp pairs).
   constexpr uint64_t upper = 0x4000404000000000ull;
+  // Instruction descriptors of the four K32 phases (N = T), and the B advance
+  // from the fourth phase to the next K128 page (T rows x 128 bytes).
+  constexpr uint32_t n_field = uint32_t(T / 8) << 17;
+  constexpr uint32_t d0 = 0x08800000u | n_field, d1 = 0x28800010u | n_field,
+                     d2 = 0x48800020u | n_field, d3 = 0x68800030u | n_field;
+  constexpr int b_page = T * 8 - 6;
+  static_assert(T != 8 || (d0 == 0x08820000u && d3 == 0x68820030u && b_page == 58));
   uint32_t const a_tile = a_base + uint32_t(ping) * (kSharedDownWBytes / 16);
   uint64_t const ad0 = upper | uint64_t(a_tile);
   uint64_t const bd0 = upper | uint64_t(b_base);
@@ -63,10 +71,10 @@ __device__ inline void issue_down_tile(Context const &c, uint32_t a_base, uint32
                ".reg .b32 sa,sb,d0,d1,d2,d3;\n\t"
                "setp.eq.b32 pf,1,0;\n\t"
                "setp.ne.b32 pt,1,0;\n\t"
-               "mov.b32 d0,0x08820000;\n\t"
-               "mov.b32 d1,0x28820010;\n\t"
-               "mov.b32 d2,0x48820020;\n\t"
-               "mov.b32 d3,0x68820030;\n\t"
+               "mov.b32 d0,%5;\n\t"
+               "mov.b32 d1,%6;\n\t"
+               "mov.b32 d2,%7;\n\t"
+               "mov.b32 d3,%8;\n\t"
                "mov.b64 ad,%1;\n\t"
                "mov.b64 bd,%2;\n\t"
                "mov.b32 sa,%3;\n\t"
@@ -82,7 +90,7 @@ __device__ inline void issue_down_tile(Context const &c, uint32_t a_base, uint32
                "add.u64 bd,bd,2;\n\t"
                "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale [%0],ad,bd,d3,[sa],[sb],pt;\n\t"
                "add.u64 ad,ad,1018;\n\t"
-               "add.u64 bd,bd,58;\n\t"
+               "add.u64 bd,bd,%9;\n\t"
                "add.u32 sa,sa,4;\n\t"
                "add.u32 sb,sb,4;\n\t"
                "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale [%0],ad,bd,d0,[sa],[sb],pt;\n\t"
@@ -96,7 +104,7 @@ __device__ inline void issue_down_tile(Context const &c, uint32_t a_base, uint32
                "add.u64 bd,bd,2;\n\t"
                "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale [%0],ad,bd,d3,[sa],[sb],pt;\n\t"
                "add.u64 ad,ad,1018;\n\t"
-               "add.u64 bd,bd,58;\n\t"
+               "add.u64 bd,bd,%9;\n\t"
                "add.u32 sa,sa,4;\n\t"
                "add.u32 sb,sb,4;\n\t"
                "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale [%0],ad,bd,d0,[sa],[sb],pt;\n\t"
@@ -110,7 +118,7 @@ __device__ inline void issue_down_tile(Context const &c, uint32_t a_base, uint32
                "add.u64 bd,bd,2;\n\t"
                "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale [%0],ad,bd,d3,[sa],[sb],pt;\n\t"
                "add.u64 ad,ad,1018;\n\t"
-               "add.u64 bd,bd,58;\n\t"
+               "add.u64 bd,bd,%9;\n\t"
                "add.u32 sa,sa,4;\n\t"
                "add.u32 sb,sb,4;\n\t"
                "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale [%0],ad,bd,d0,[sa],[sb],pt;\n\t"
@@ -124,7 +132,7 @@ __device__ inline void issue_down_tile(Context const &c, uint32_t a_base, uint32
                "add.u64 bd,bd,2;\n\t"
                "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale [%0],ad,bd,d3,[sa],[sb],pt;\n\t"
                "add.u64 ad,ad,1018;\n\t"
-               "add.u64 bd,bd,58;\n\t"
+               "add.u64 bd,bd,%9;\n\t"
                "add.u32 sa,sa,4;\n\t"
                "add.u32 sb,sb,4;\n\t"
                "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale [%0],ad,bd,d0,[sa],[sb],pt;\n\t"
@@ -138,7 +146,7 @@ __device__ inline void issue_down_tile(Context const &c, uint32_t a_base, uint32
                "add.u64 bd,bd,2;\n\t"
                "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale [%0],ad,bd,d3,[sa],[sb],pt;\n\t"
                "add.u64 ad,ad,1018;\n\t"
-               "add.u64 bd,bd,58;\n\t"
+               "add.u64 bd,bd,%9;\n\t"
                "add.u32 sa,sa,4;\n\t"
                "add.u32 sb,sb,4;\n\t"
                "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale [%0],ad,bd,d0,[sa],[sb],pt;\n\t"
@@ -152,7 +160,8 @@ __device__ inline void issue_down_tile(Context const &c, uint32_t a_base, uint32
                "add.u64 bd,bd,2;\n\t"
                "tcgen05.mma.cta_group::1.kind::mxf8f6f4.block_scale [%0],ad,bd,d3,[sa],[sb],pt;\n\t"
                "}" ::"r"(c.tmem),
-               "l"(ad0), "l"(bd0), "r"(sfa0), "r"(sfb0)
+               "l"(ad0), "l"(bd0), "r"(sfa0), "r"(sfb0), "n"(d0), "n"(d1), "n"(d2), "n"(d3),
+               "n"(b_page)
                : "memory");
 }
 
@@ -173,7 +182,7 @@ __device__ __forceinline__ void begin_shared_down(KernelArgs const &k, int role,
   expect_bytes(ring.loaded, 384 * 24 + T * 24);
   bulk_load_ef(ring.payload + kSharedDownRaw, ws, 384 * 24, ring.loaded);
   bulk_load(smem + kSharedDownInputScale, xs, T * 24, ring.loaded);
-  expect_page(ring.full, kSharedDownWBytes + 6 * 1024);
+  expect_page(ring.full, kSharedDownWBytes + kSharedDownBBytes);
   load_down_full(ring.payload + kSharedDownW0, &k.maps.map[SharedFc2Value], row, ring.full);
   load_down_full(ring.payload + kSharedDownB, &k.maps.map[SharedMidValue], 0, ring.full);
 }
@@ -280,8 +289,8 @@ __device__ inline void consume_shared_down_tile(Context &c, Args const &a, int r
     }
     con.release_tc();
     if (c.tid < 128) {
-      float v[8];
-      shared_tc::load_acc8(c.tmem + (uint32_t(c.tid / 32) << 21), v);
+      float v[T];
+      shared_tc::load_acc<T>(c.tmem + (uint32_t(c.tid / 32) << 21), v);
       int row = (role - kRouted) * 384 + tile * 128 + c.tid;
 #pragma unroll
       for (int t = 0; t < T; ++t)

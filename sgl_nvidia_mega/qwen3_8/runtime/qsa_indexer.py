@@ -22,7 +22,7 @@ indexer here on the plugin's kernels, each op behind its own switch:
   grouped draft extend) the sampled verify top-512 (v2).
 
 An op no kernel serves runs SGLang's own (``project_qk`` +
-``update_key_state_and_compress``, ``qsa_mqa_decode``, ``fast_topk``). Prefill / extend,
+``update_key_state_and_compress``, ``qsa_mqa_decode``, ``topk_unfused_v2``). Prefill / extend,
 breakable graphs, CP, batch-invariant mode, eager metadata and any other geometry call
 ``layer._compute_qsa_topk_indices``. An MTP draft decode step that reuses the draft
 extend's captured indices runs SGLang's lookup; a draft extend captures its indices
@@ -39,9 +39,9 @@ token indices.
 Numerics: the fold's q, ring rows, RoPE positions and compressed rows are
 bit-identical to SGLang's two launches; v5 is SGLang's per-row scorer kernel, and v4 /
 v6 / v7 give its logits bit for bit (v0 / v3: the source's exact mapping, not
-re-qualified here). v1 and v2 select the blocks SGLang's ``fast_topk`` selects wherever
-a row's 512th score is not tied (at a tie they take the smaller indices, ``fast_topk``
-any); the order within a row differs, as ``fast_topk``'s own order is unspecified.
+re-qualified here). v1 and v2 select the blocks SGLang's ``topk_unfused_v2`` selects wherever
+a row's 512th score is not tied (at a tie they take the smaller indices, ``topk_unfused_v2``
+any); the order within a row differs, as ``topk_unfused_v2``'s own order is unspecified.
 """
 
 from __future__ import annotations
@@ -164,7 +164,9 @@ SGLANG_READS = {
     ),
     "srt/batch_invariant_ops/__init__.py": ("is_batch_invariant_mode_enabled",),
     "srt/runtime_context.py": ("get_parallel",),
-    "kernels/ops/attention/fast_topk.py": ("fast_topk",),
+    "srt/layers/attention/dsa/dsa_topk_backend.py": (
+        "topk_unfused_v2(logits, lengths, topk, row_starts)",
+    ),
     "kernels/jit/utils/compile/paths.py": ("KERNEL_PATH",),
     "kernels/ops/attention/qsa_indexer.py": ("qsa_index_q_norm_rope_store",),
 }
@@ -172,10 +174,7 @@ SGLANG_READS = {
 # _project_qk mirrors project_qk when BF16 pins are on. It serves decode/verify
 # without the prefill query_slice added for TP-sharded prefill.
 SGLANG_MIRRORS = {
-    "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer.project_qk": (
-        "0df8761ad501b30a",
-        "e880a7499e73f953",
-    ),
+    "srt/layers/attention/qsa/qsa_indexer.py:QSAIndexer.project_qk": "b6051cc61e53167e",
 }
 
 # Reads and mirrors that need an SGLang change newer than the unit job's pin: the
@@ -702,9 +701,9 @@ class IndexerKernels:
         most 512 blocks select 0..length-1, then -1."""
         lengths = lengths.to(torch.int32)
         if step.select == STOCK:
-            from sglang.kernels.ops.attention.fast_topk import fast_topk
+            from sglang.srt.layers.attention.dsa.dsa_topk_backend import topk_unfused_v2
 
-            return fast_topk(scores, lengths, topk=BLOCK_TOPK, row_starts=None)
+            return topk_unfused_v2(scores, lengths, topk=BLOCK_TOPK, row_starts=None)
         rows = scores.shape[0]
         out = torch.empty((rows, BLOCK_TOPK), dtype=torch.int32, device=scores.device)
         if step.select == "v1":

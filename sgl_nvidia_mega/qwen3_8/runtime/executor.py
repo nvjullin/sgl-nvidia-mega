@@ -43,11 +43,7 @@ pinned kernels.
 from __future__ import annotations
 
 import torch
-
-try:
-    from sgl_nvidia_mega._sglang_spec import Step
-except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-    from sglang.srt.megakernels.spec import Step
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
 from sgl_nvidia_mega.qwen3_8.runtime import (
     attention,
@@ -70,7 +66,7 @@ SGLANG_READS = {
         "ForwardMode",
         "TARGET_VERIFY",
     ),
-    "kernels/plugin_kernels/nvidia/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "Step",
         "mode",
         "rows",

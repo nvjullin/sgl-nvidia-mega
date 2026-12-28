@@ -10,9 +10,9 @@ constexpr int kRouterK = 256;
 // readiness proof, so router jobs publish without a release fence; a relaxed
 // arrival counter is only a hint telling each routed CTA's single poller when
 // to load its token's records.
-constexpr size_t kRouterRecords = size_t(8) << 20;
-static_assert(kRouterRecords >= (size_t(7) << 20) &&
-              kRouterRecords + size_t(kRouterSplits) * T * E * 8 <= (size_t(9) << 20));
+// (Grouped: after the per-tile routed FC2 records at 6..9 MiB.)
+constexpr size_t kRouterRecords = size_t(kGrouped ? 9 : 8) << 20;
+static_assert(kRouterRecords + size_t(kRouterSplits) * T * E * 8 <= kRouteRecords);
 // One-shot CTA barrier: this CTA's router job has finished reading its
 // entry-staged pages, which the first FC1 slots overlay.
 constexpr int kRouterRetired = 800;
@@ -28,6 +28,10 @@ constexpr int kFusedRouterStride = 260;
 constexpr int kFusedRouterXLo = 16 * kFusedRouterStride * 4;
 constexpr int kFusedRouterXHi = kFusedRouterXLo + kRouterK * 16;
 constexpr int kFusedRouterPartials = 2 * kSlotBytes;
+// Sixteen rows: tokens 8..15's vectors (low 8..11, high 12..15) per stage
+// after the warp partials [warp][expert][token].
+constexpr int kFusedRouterX2 = kFusedRouterPartials + 8 * 16 * T * 4;
+static_assert(kRingOffset + kFusedRouterX2 + 2 * 2 * kRouterK * 16 <= kSmemBytes);
 static_assert(kFusedRouterStride % 32 == 4 && (kFusedRouterStride * 4) % 16 == 0);
 static_assert(kFusedRouterXHi + kRouterK * 16 <= kSlotBytes && kFusedRouterXLo % 16 == 0);
 static_assert(kRouterPages <= kSlots);
@@ -87,7 +91,7 @@ __device__ inline void produce_router_early(uint8_t *smem, KernelArgs const &k, 
   }
   // Request this job's BF16 token vectors before the join so their latency
   // overlaps it. Adjacent producer lanes read adjacent K positions.
-  uint32_t words[kRouterPages][2][4];
+  uint32_t words[kRouterPages][2][T / 2];
 #pragma unroll
   for (int stage = 0; stage < kRouterPages; ++stage) {
     auto raw = k.a.post_attention_norm + split * (H / kRouterSplits) + stage * kRouterK;
@@ -95,7 +99,7 @@ __device__ inline void produce_router_early(uint8_t *smem, KernelArgs const &k, 
     for (int j = 0; j < 2; ++j) {
       int const kk = ptid + j * kProducers;
 #pragma unroll
-      for (int pair = 0; pair < 4; ++pair)
+      for (int pair = 0; pair < T / 2; ++pair)
         words[stage][j][pair] =
             uint32_t(raw[(2 * pair) * H + kk]) | (uint32_t(raw[(2 * pair + 1) * H + kk]) << 16);
     }
@@ -114,6 +118,13 @@ __device__ inline void produce_router_early(uint8_t *smem, KernelArgs const &k, 
           make_uint4(w[0] << 16, w[0] & 0xffff0000u, w[1] << 16, w[1] & 0xffff0000u);
       *reinterpret_cast<uint4 *>(page + kFusedRouterXHi + kk * 16) =
           make_uint4(w[2] << 16, w[2] & 0xffff0000u, w[3] << 16, w[3] & 0xffff0000u);
+      if constexpr (T == 16) {
+        uint8_t *const x2 = smem + kRingOffset + kFusedRouterX2 + stage * 2 * kRouterK * 16;
+        *reinterpret_cast<uint4 *>(x2 + kk * 16) =
+            make_uint4(w[4] << 16, w[4] & 0xffff0000u, w[5] << 16, w[5] & 0xffff0000u);
+        *reinterpret_cast<uint4 *>(x2 + kRouterK * 16 + kk * 16) =
+            make_uint4(w[6] << 16, w[6] & 0xffff0000u, w[7] << 16, w[7] & 0xffff0000u);
+      }
     }
     asm volatile("fence.proxy.async.shared::cta;" ::: "memory");
     __syncwarp();
@@ -139,7 +150,7 @@ __device__ __forceinline__ uint64_t router_record_load(uint64_t const *p) {
 // cross-CTA hand-off. Each producer thread reduces one expert.
 __device__ inline void select_routes(Context const &c, Args const &a, int role, float bias) {
   static_assert(kProducers == E);
-  int const t = token(role), ptid = c.producer.ptid, lane = ptid & 31;
+  int const t = select_token(role), ptid = c.producer.ptid, lane = ptid & 31;
   float *raw_s = reinterpret_cast<float *>(c.smem + kRouteScratch);
   float *score_s = raw_s + E;
   {
@@ -302,6 +313,9 @@ __device__ inline void select_routes(Context const &c, Args const &a, int role, 
       float const w = weight / denominator;
       ids_s[lane] = id;
       weights_s[lane] = w;
+      if (kGrouped && role < T)
+        record_store_words(route_record(a, t * K + lane), uint32_t(id), __float_as_uint(w), 0u,
+                           c.local_epoch);
     }
     // The warp barrier orders lanes 1..3's stores before lane zero's
     // CTA-scope release, which publishes the routes to every consumer warp.
@@ -311,7 +325,7 @@ __device__ inline void select_routes(Context const &c, Args const &a, int role, 
   }
   producer_sync();
   // A router-job CTA's first FC1 slots overlay its entry-staged router pages.
-  if (ptid == 0 && role >= 8 && role < 8 + kRouterJobs)
+  if (ptid == 0 && role >= kRouterFirst && role < kRouterFirst + kRouterJobs)
     wait_bar(smem_address(c.smem + kRouterRetired), 0);
 }
 __device__ inline void quantize_input8(Args const &a, int t, int base, float const (&value)[8]) {
@@ -361,7 +375,11 @@ __device__ inline void quantize_input8(Args const &a, int t, int base, float con
   for (int j = 0; j < 4; ++j)
     routed_bits |= uint32_t(pack_fp4(value[2 * j] * routed_inv, value[2 * j + 1] * routed_inv))
                    << (8 * j);
-  *reinterpret_cast<uint32_t *>(a.routed_input + size_t(t) * (H / 2) + base / 2) = routed_bits;
+  // Grouped: the arena holds the routed input as the FC1 B tile [K32 chunk][token]
+  // [16 B], from which a routed CTA stages its member tokens.
+  size_t const routed_at = kGrouped ? size_t(base / 32) * (T * 16) + t * 16 + (base / 2) % 16
+                                    : size_t(t) * (H / 2) + base / 2;
+  *reinterpret_cast<uint32_t *>(a.routed_input + routed_at) = routed_bits;
   if (!(lane & 1))
     a.routed_input_sf[size_t(t) * (H / 16) + base / 16] = uint8_t(routed_code);
 }

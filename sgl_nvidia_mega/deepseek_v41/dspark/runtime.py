@@ -10,7 +10,6 @@ from bisect import bisect_left
 import torch
 from sglang.srt.configs.model_config import uses_compressed_kv_attention
 from sglang.srt.environ import envs
-from sglang.srt.kernel_plugins.nvidia.binding import built_megakernel
 from sglang.srt.layers.attention.graph_variants import (
     create_dsv41_candidate_graph_variants,
 )
@@ -27,6 +26,7 @@ from sglang.srt.speculative.dspark_components.dspark_observability import InfoSe
 from sglang.srt.speculative.dspark_components.dspark_planner import alloc_verify_window
 from sglang.srt.speculative.spec_sampling_mask import SpeculativeSamplingMaskCapture
 
+from sgl_nvidia_mega.common.host import host_module
 from sgl_nvidia_mega.deepseek_v41.dspark.accept import VerifyExecutor
 from sgl_nvidia_mega.deepseek_v41.dspark.deferred_draft_kv import (
     maybe_build_deferred_draft_kv,
@@ -48,6 +48,8 @@ from sgl_nvidia_mega.deepseek_v41.dspark.sampling_accept_graph import (
     DsparkSamplingAcceptGraph,
 )
 from sgl_nvidia_mega.deepseek_v41.dspark.verify import CommitContext, VerifyEpilogue
+
+built_megakernel = host_module().built_megakernel
 
 logger = logging.getLogger(__name__)
 
@@ -720,7 +722,9 @@ SGLANG_READS = {
         "SGLANG_SIMULATE_ACC_LEN",
         "envs",
     ),
-    "srt/kernel_plugins/nvidia/binding.py": ("built_megakernel",),
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py": (
+        "built_megakernel",
+    ),
     "srt/layers/attention/graph_variants.py": (
         "create_dsv41_candidate_graph_variants",
     ),

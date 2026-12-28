@@ -30,7 +30,7 @@ import torch
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
         "metadata",
         "kv_pool",
         "dsa",
@@ -78,6 +78,7 @@ SGLANG_READS = {
         "use_gfx950_fused_indexer",
         "dsa_enable_prefill_cp",
         "_aiter_fused_fp8_active",
+        "q_input_norm",
     ),
     "srt/state_capturer/indexer_topk.py": ("maybe_capture_indexer_topk",),
     "kernels/ops/attention/utils.py": ("mla_quantize_and_rope_for_fp8",),
@@ -140,26 +141,9 @@ SGLANG_READS = {
 # The SGLang function bodies this module's stock steps copy, by the digest of their
 # code (test/unit/test_contract.py pins them)
 SGLANG_MIRRORS = {
-    # before and after sgl-project/sglang#46359, which changed only the
-    # --dcp-replicate-q-proj lines (decode context parallelism, refused here), and
-    # after sgl-project/sglang#45946, which added SAIL-only fp8 conditions and a
-    # FlashMLA-backend-only llama_4_scaling step (the DSA path served here is unchanged)
+    # XPU's FP8 upcast branch does not change the CUDA BF16 absorb served here.
     "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.forward_absorb_prepare": (
-        "40202da2cffe9560",
-        "4f3bf6125427f3c7",
-        "13dadb6e42fe43f5",
-        # sgl-project/sglang#44503 (the indexer and the unfused RoPE through the
-        # run_mla_indexer / prepare_mla_qkv hooks, whose defaults are the calls
-        # above; no SGLang class overrides them) and #38943 (the DCP extend
-        # gather): the same verify step
-        "19896b37f7714fbd",
-        # sgl-project/sglang#48414 (the Q absorb on the alt stream under
-        # dsa_decode_absorb_under_indexer, a Kimi-K3 class flag) and #49943 (a DCP-only
-        # extend gather): the same verify step
-        "b5725ae563f87c3f",
-        # Without q_lora, the Mistral path can fuse its BMM; GLM requires
-        # q_lora_rank=2048 and does not absorb Q on the indexer stream.
-        "1430e5d5073bc2ca",
+        "4c84bff43d4aecb9",
         # sgl-project/sglang#56754's megakernel slots (stock without a slot table)
         "bce162122225d14f",
     ),
@@ -197,29 +181,25 @@ SGLANG_MIRRORS = {
         # the served verify and draft steps have prefill CP off
         "2aca10d9002ec2d2",
         # sgl-project/sglang#52590: x reaches the ragged top-k of an eager prefill
-        # only; the served verify and draft steps take the paged top-k
-        "b6b7bc6c35a72e2e",
+        # only; the served verify and draft steps take the paged top-k.
+        # sgl-project/sglang#51672: the fused indexer path also needs 1-D positions
+        # (multimodal RoPE); GLM's verify and draft positions are 1-D
+        "fa681438f1745d24",
         # sgl-project/sglang#56754: the paged top-k slot (stock without a slot
         # table), _get_topk_paged renamed paged_topk
         "bc484cf82e976f22",
     ),
     # SSMax head-gate scaling is an identity when ssmax_scaling_s is None, as for GLM.
-    "srt/layers/attention/dsa/dsa_indexer.py:Indexer._fused_q_prepare_and_store": "5741d0409ad70f90",
-    # before and after sgl-project/sglang#46990, which stores and reads the KV through
-    # the pool's layer router: on the DSA pool, the same set_mla_kv_buffer and
-    # get_key_buffer calls
+    # sgl-project/sglang#58069: wq_b through _project_q, which adds only the indexer
+    # query input norm (refused in attention_step_reasons; GLM has none), and SSMax
+    # folded into the query kernel only without RoPE (refused: skip_rope).
+    "srt/layers/attention/dsa/dsa_indexer.py:Indexer._fused_q_prepare_and_store": "f9ef679b531b3bd1",
+    # The caller-owned output is used only for prefill; this step serves verify/draft.
+    # sgl-project/sglang#58069 (the prebuilt-query branch, which needs no cos_sin_cache,
+    # and the prefill-CP store) and #51672 (attention sinks) change branches this
+    # step does not take: RoPE fused into the FP8 quantization, no CP, no sinks.
     "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend._forward_trtllm": (
-        "d31092c1f10bc4a1",
-        "76c87b0740d2b05d",
-        # sgl-project/sglang#46890: prefill-CP rows narrowed before the store
-        # (no change without prefill CP)
-        "bc7b885acb04e4d7",
-        # sgl-project/sglang#48602 (the Prims-TS backend), #48414 / #48712 / #51289
-        # (Kimi-K3.1 fused Q, DCP / CP live-row planning) and the store through
-        # KVWriteLoc (ported above); the single-rank TRT-LLM path is unchanged
-        "55b7e463512ba3cd",
-        # sgl-project/sglang#53167: ShardQ on the Prims-TS prefill only
-        "172f32a851a7047d",
+        "6a55471774068d4a",
         # sgl-project/sglang#56754: the sparse MLA slot (stock without a slot
         # table); the CP live-row narrowing moved before it; with
         # sgl-project/sglang#56661, a prefill-only in-place output after the slot
@@ -378,6 +358,10 @@ def attention_step_reasons(model, forward_batch, view) -> List[str]:
                 or indexer._aiter_fused_fp8_active(forward_batch)
             ):
                 why.append("unsupported indexer path")
+            if indexer.q_input_norm is not None:
+                # index_q projects with wq_b alone: _project_q's input norm
+                # (sgl-project/sglang#58069) is not copied
+                why.append("the indexer query has an input norm")
         if why:
             reasons.append(f"layer {i}: " + ", ".join(why))
             if len(reasons) > 8:

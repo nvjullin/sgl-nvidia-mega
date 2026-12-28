@@ -42,10 +42,10 @@ from functools import partial
 from typing import TYPE_CHECKING, Optional
 
 import torch
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 from sglang.srt.distributed import tensor_model_parallel_all_gather
 from sglang.srt.distributed.parallel_state import get_tp_group
 
-from sgl_nvidia_mega._sglang_spec import Step
 from sgl_nvidia_mega.glm5_3 import HIDDEN, draft_attention, runtime
 from sgl_nvidia_mega.glm5_3.runtime import parity
 from sgl_nvidia_mega.glm5_3.runtime.compile import compile_cached, cu_stream
@@ -64,11 +64,11 @@ SGLANG_READS = {
         "world_size",
         "device_group",
     ),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/runtime.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/runtime.py": (
         "megakernel_agree",
         "megakernel_agree(what)",
     ),
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "Step",
         "mode",
         "rows",
@@ -333,11 +333,7 @@ class FusedDraft:
 
     def _arm(self, nextn) -> None:
         """Derive, compile, rendezvous (at build, on every rank)."""
-        try:
-            from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
-        except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-            from sglang.srt.megakernels.runtime import megakernel_agree
-
+        from sgl_nvidia_mega.common.host import megakernel_agree
         from sgl_nvidia_mega.glm5_3.sm103.draft.api import compile_specs
         from sgl_nvidia_mega.glm5_3.sm103.hop.transport import ErrorRecord
 
@@ -491,10 +487,7 @@ class FusedDraft:
         reads them). Every rank must agree; with slot hops requested the target
         serves them, so a miss stops every rank. Without slot hops the draft keeps its
         own error record and SGLang's all-gather."""
-        try:
-            from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
-        except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-            from sglang.srt.megakernels.runtime import megakernel_agree
+        from sgl_nvidia_mega.common.host import megakernel_agree
 
         if self._hops_checked:
             return

@@ -11,8 +11,8 @@ import pytest
 import torch
 import triton
 import triton.language as tl
+from sglang.kernels.plugin_kernels.megakernel import spec
 
-from sgl_nvidia_mega._sglang_spec import load_spec
 from sgl_nvidia_mega.qwen3_5.runtime import hooks
 from sgl_nvidia_mega.qwen3_5.sm103.sharded_gumbel import (
     build,
@@ -460,7 +460,6 @@ def test_provider_factory_draws_seeds_and_replays_from_a_cuda_graph(dtype):
     def stock_keys(view):
         raise AssertionError("sampled provider delegated to greedy stock keys")
 
-    spec = load_spec()
     defaults = spec.SpeculativeRuntimeHooks(local_keys=stock_keys)
     selected = factory(defaults)
     local_keys = selected.local_keys

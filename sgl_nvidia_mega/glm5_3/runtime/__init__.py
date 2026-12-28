@@ -198,12 +198,12 @@ SGLANG_READS = {
     # the operator's --max-running-requests (the startup warning)
     "srt/arg_groups/fields/*.py": ("max_running_requests",),
     "srt/distributed/parallel_state.py": ("cpu_group", "world_size"),
-    "kernels/plugin_kernels/nvidia/spec.py|srt/megakernels/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "widths",
         "tokens_per_request",
         "deadline_s",
     ),
-    "srt/kernel_plugins/nvidia/binding.py|srt/megakernels/runtime.py": (
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/runtime.py": (
         "megakernel_agree",
         "megakernel_agree(what)",
     ),
@@ -560,11 +560,7 @@ def build(model, ctx):
 
         return composed.build(model, ctx, profile)
 
-    try:
-        from sglang.srt.kernel_plugins.nvidia.binding import megakernel_agree
-    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.megakernels.runtime import megakernel_agree
-
+    from sgl_nvidia_mega.common.host import megakernel_agree
     from sgl_nvidia_mega.glm5_3 import plan
     from sgl_nvidia_mega.glm5_3.runtime.compile import compile_stats
     from sgl_nvidia_mega.glm5_3.runtime.executor import GlmMegakernelVerify

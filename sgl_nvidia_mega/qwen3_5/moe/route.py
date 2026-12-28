@@ -129,7 +129,9 @@ SGLANG_MIRRORS = {
         # on ROCm passes)
         "066065864dbe2a0b",
     ),
-    "srt/models/qwen2_moe.py:Qwen2MoeMLP.forward": "60b6d1e897d94ed9",
+    # The split gate/up branch requires ModelSlim mixed precision; the served
+    # CUDA models retain the merged gate_up_proj.
+    "srt/models/qwen2_moe.py:Qwen2MoeMLP.forward": "e12cb50e47a673a9",
 }
 
 
