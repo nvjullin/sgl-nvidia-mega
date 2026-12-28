@@ -143,9 +143,11 @@ SGLANG_READS = {
 SGLANG_MIRRORS = {
     # XPU's FP8 upcast branch does not change the CUDA BF16 absorb served here.
     "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.forward_absorb_prepare": (
-        "4c84bff43d4aecb9",
-        # sgl-project/sglang#56754's megakernel slots (stock without a slot table)
-        "bce162122225d14f",
+        # sgl-project/sglang#61216 fuses the q_a / kv_a norms at q_lora_rank 1024 (GLM:
+        # 2048), and RoPE with the KV store under flashmla_sparse on a BF16 pool (GLM:
+        # trtllm, FP8); #57019 changes the replicated-Q absorb (DCP, refused).
+        # sgl-project/sglang#56754: the megakernel slots (stock without a slot table)
+        "816b07af1dd00304",
     ),
     # before and after sgl-project/sglang#45946, which added a SAIL-only fp8 condition
     "srt/models/deepseek_common/attention_forward_methods/forward_mla.py:DeepseekMLAForwardMixin.forward_absorb_core": (
@@ -184,10 +186,10 @@ SGLANG_MIRRORS = {
         # only; the served verify and draft steps take the paged top-k.
         # sgl-project/sglang#51672: the fused indexer path also needs 1-D positions
         # (multimodal RoPE); GLM's verify and draft positions are 1-D
-        "fa681438f1745d24",
+        # sgl-project/sglang#57953: the MLA rows the ROCm NoPE prologue stores.
         # sgl-project/sglang#56754: the paged top-k slot (stock without a slot
         # table), _get_topk_paged renamed paged_topk
-        "bc484cf82e976f22",
+        "5569868e03c51bf8",
     ),
     # SSMax head-gate scaling is an identity when ssmax_scaling_s is None, as for GLM.
     # sgl-project/sglang#58069: wq_b through _project_q, which adds only the indexer
@@ -199,12 +201,10 @@ SGLANG_MIRRORS = {
     # and the prefill-CP store) and #51672 (attention sinks) change branches this
     # step does not take: RoPE fused into the FP8 quantization, no CP, no sinks.
     "srt/layers/attention/dsa_backend.py:DeepseekSparseAttnBackend._forward_trtllm": (
-        "6a55471774068d4a",
-        # sgl-project/sglang#56754: the sparse MLA slot (stock without a slot
-        # table); the CP live-row narrowing moved before it; with
-        # sgl-project/sglang#56661, a prefill-only in-place output after the slot
-        # (decode unchanged)
-        "c47f22fd6b56a6b6",
+        # sgl-project/sglang#59285: Q sharded across the attention ranks, in prefill only.
+        # sgl-project/sglang#56754: the sparse MLA slot (stock without a slot table);
+        # the CP live-row narrowing moved before it
+        "fb3ff2adc8587ccd",
     ),
     # the fused top-k page table is the top-k indices on the top-k backends the spec
     # serves (attention_step_reasons); the two padding helpers are copied below
