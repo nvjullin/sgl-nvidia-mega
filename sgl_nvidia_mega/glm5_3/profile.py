@@ -46,7 +46,7 @@ SGLANG_READS = {
 }
 
 # (attention TP size, tokens per request) -> the widest verify step (rows) the plugin
-# serves; wider steps run SGLang's forward. The TP8 envelope (4 or 6 tokens, up to 16
+# serves; wider steps run SGLang's forward. The TP8 envelope (4 to 8 tokens, up to 16
 # rows: plan.py) builds its families through plan.build_providers; the TP4 profiles
 # run the kernel units (registry, units.py) up to 48 rows (8 requests at 6 tokens: a
 # PD decode role at --max-running-requests 24 runs 92-95% of its steps within that).

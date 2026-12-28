@@ -2,7 +2,7 @@
 
 | GPU | Tensor parallel | Coverage |
 | --- | --- | --- |
-| B300 / GB300 (SM103), Rubin (SM107) | 8 (one node, or two trays of one NVLink domain); 4 (one GB300 tray or one Rubin node) | TP8: MTP target verify steps of 4 to 16 rows (batch 1 to 4 at 4 rows a request, batch 1 to 2 at 6); TP4: verify steps of up to 48 rows at 4 to 6 rows a request (batch 1 to 8 at 6); the NextN draft step in its captured graphs |
+| B300 / GB300 (SM103), Rubin (SM107) | 8 (one node, or two trays of one NVLink domain); 4 (one GB300 tray or one Rubin node) | TP8: MTP target verify steps of 4 to 16 rows at 4 to 8 rows a request (batch 1 to 4 at 4, batch 1 to 2 at 6 to 8); TP4: verify steps of up to 48 rows at 3 to 8 rows a request (batch 1 to 8 at 6); the NextN draft step in its captured graphs |
 | Rubin (SM107), GLM-5.2 | 16 (four trays of one NVLink domain) | One request, EAGLE 7 steps / topk 1 / 8 draft tokens: the 75-layer decoder chain, dense layers 0-2, the fused NextN draft and the fused verify tail. See [TP16 on Rubin](#tp16-on-rubin) |
 | GB300 (SM103), DP attention | 4 with `--attn-dp-size` 2 or 4; 8 with 8; 16 with 16; 32 with 8 (attention TP = TP / attention DP), EP = TP | MTP decode: every target verify graph the decode CUDA graphs capture (up to 1024 rows a DP group) and the NextN draft's captured draft-decode and draft-extend graphs. See [DP attention on GB300](#dp-attention-on-gb300) |
 
@@ -42,9 +42,9 @@ Every GLM-5.3 slot runs with `--enable-megakernel` alone; no slot list and no en
 
 On two trays (GB300 NVL72, Rubin VR NVL72), launch the same command on each tray with `--nnodes 2 --node-rank <0|1> --dist-init-addr <tray-0 host>:<port>`. The covered steps need SGLang's FlashInfer all-reduce + RMSNorm fusion at verify sizes, which needs NVLink multicast; on nodes without it, set `SGLANG_NVIDIA_MEGAKERNEL_GLM_ALLOW_NO_AR_FUSION=1`: the covered steps then run anyway, the stock residual steps on SGLang's unfused all-reduce and slot `hops` on its own symmetric-memory all-reduce.
 
-The GLM-5.3 megakernel serves MTP with 3 draft steps (`--speculative-num-steps 3 --speculative-num-draft-tokens 4`, as above) or 5 (`--speculative-num-steps 5 --speculative-num-draft-tokens 6`) at TP8, and 2 to 5 draft steps at TP4 (`--tp-size 4`); any other draft length stops the server at startup, naming the served values.
+The GLM-5.3 megakernel serves MTP with 3 to 7 draft steps at TP8 (`--speculative-num-steps 3 --speculative-num-draft-tokens 4`, as above, to `--speculative-num-steps 7 --speculative-num-draft-tokens 8`), and 2 to 7 draft steps at TP4 (`--tp-size 4`); any other draft length stops the server at startup, naming the served values.
 
-At TP8 the GLM-5.3 megakernel covers verify steps of up to 16 rows: 1 to 4 requests with 4 draft tokens, 1 or 2 with 6 (at TP4 up to 48 rows); larger steps run SGLang's path while its derived weight copies (about 20 GiB per GPU, logged at startup) still take KV-cache memory, so it helps little on high-concurrency servers, and the server warns when `--max-running-requests` is set above 8.
+At TP8 the GLM-5.3 megakernel covers verify steps of up to 16 rows: 1 to 4 requests with 4 draft tokens, 1 to 3 with 5, 1 or 2 with 6 to 8 (at TP4 up to 48 rows); larger steps run SGLang's path while its derived weight copies (about 20 GiB per GPU, logged at startup) still take KV-cache memory, so it helps little on high-concurrency servers, and the server warns when `--max-running-requests` is set above 8.
 
 ## What a covered step runs
 
