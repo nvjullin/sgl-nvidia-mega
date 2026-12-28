@@ -13,20 +13,14 @@
 * ``HopKernels``: the compiled units with the mailboxes of one tensor-parallel group,
   called with torch tensors; it chooses the fold form for a row count from the
   cooperative occupancy.
-* ``oproj_async_min_rows()`` / ``oproj_async_specs()``: the opt-in o_proj producer
-  forms that stage the activations with ``cp.async`` up to 8 rows, awaited inside the
-  epoch read (same outputs), and the row count from which ``HopKernels`` serves them.
-* ``oproj_remap()`` / ``oproj_remap_specs()``: the opt-in router-producer forms that
-  dispatch their 16 router CTAs at another position among the GEMV CTAs up to 8 rows
-  (same outputs), and the rows at which ``HopKernels`` serves each position.
-
-``SGLANG_NVIDIA_MEGAKERNEL_GLM_HOP16_ROUTER_ROWS=1`` (read by ``unit_specs``, i.e. at
-build): the 9..16-row routing o_proj producer (mailbox instance B) stores its router
-partials row-contiguous (``o_proj_rc.OProjArProduceRc``); the same outputs, bitwise.
-Instance A (up to 8 rows) keeps the served unit.
+* ``oproj_async_specs()``: the o_proj producer forms that stage the activations with
+  ``cp.async`` up to 8 rows, awaited inside the epoch read (same outputs);
+  ``HopKernels`` serves them from ``async_min_rows`` rows.
+* ``oproj_remap_specs()``: the router-producer forms that dispatch their 16 router CTAs
+  at another position among the GEMV CTAs up to 8 rows (same outputs); ``HopKernels``
+  serves them at the rows ``remap`` names.
 """
 
-import os
 import tempfile
 from dataclasses import dataclass, field
 from typing import Any
@@ -47,7 +41,6 @@ from .moe_fold import (
     RmsnormFromBlockSums,
 )
 from .o_proj import OProjArConsume, OProjArProduce, router_partial_bytes
-from .o_proj_rc import OProjArProduceRc
 from .transport import ErrorRecord, HopMailbox
 
 MIN_PTX_ISA = (9, 2)
@@ -55,122 +48,6 @@ MIN_PTX_ISA = (9, 2)
 # occupancy: 2*7+1 = 15 clusters of 8 CTAs = 120 CTAs <= 152 SMs on GB300).
 SPLIT_MAX_ROWS = 7
 MIN_PTX_COMPILER = (13, 2)
-# Opt-in fold forms, a comma list (unset / empty: the served units, unchanged):
-#   split8dn  the deferred-norm fold runs its split form without clusters (unit
-#             moe_fold_split_dn_nc) from SPLIT8DN_MIN_ROWS rows up to the rows whose
-#             16 * rows + 8 CTAs are co-resident (4..8 on GB300); fewer rows keep the
-#             served cluster split (fold microbenchmark, fold -> q_a: -0.2 us at 4 rows,
-#             -1.3 at 7, -0.9 at 8, but +0.5 at 1..2 rows)
-#   late8     the normed fold above the split limit (7..8 rows) triggers its dependent
-#             after part 1
-# Outputs are bitwise those of the served forms.
-FOLD_FORM_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM_FOLD_FORM"
-FOLD_FORMS = ("split8dn", "late8")
-SPLIT8_MAX_ROWS = 8
-SPLIT8DN_MIN_ROWS = 4
-HOP16_ROUTER_ROWS_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM_HOP16_ROUTER_ROWS"
-
-
-def fold_form(raw=None) -> frozenset:
-    """The opt-in fold forms of ``FOLD_FORM_ENV`` (or ``raw``)."""
-    if raw is None:
-        raw = os.environ.get(FOLD_FORM_ENV, "")
-    toks = frozenset(x.strip().lower() for x in raw.split(",") if x.strip())
-    bad = sorted(toks - set(FOLD_FORMS))
-    if bad:
-        raise ValueError(
-            f"{FOLD_FORM_ENV}={raw!r}: unknown forms {bad} (of {FOLD_FORMS})"
-        )
-    return toks
-
-
-def fold_units(form=None, *, world: int = WORLD, quarters: int = 4) -> dict:
-    """The fold units up to 8 rows (served names -> kernel objects) for the opt-in
-    forms ``form`` (default: ``fold_form()``); the served objects when empty."""
-    form = fold_form() if form is None else frozenset(form)
-    kw = {}
-    if world != WORLD:
-        kw["world"] = world
-    if quarters != 4:
-        kw["quarters"] = quarters
-    units = {
-        "moe_fold_split": MoeFoldArNorm(split=True, **kw),
-        "moe_fold_plain": MoeFoldArNorm(
-            split=False, trigger_late="late8" in form, **kw
-        ),
-        "moe_fold_split_dn": MoeFoldArNormDn(split=True, **kw),
-        "moe_fold_plain_dn": MoeFoldArNormDn(split=False, **kw),
-    }
-    if "split8dn" in form:
-        units["moe_fold_split_dn_nc"] = MoeFoldArNormDn(
-            split=True, nocluster=True, **kw
-        )
-    return units
-
-
-# From this row count on (up to 8 rows; unset or 0: off), the o_proj hop's producer is
-# the form that stages its activations with cp.async (every copy of a thread in flight
-# at once, awaited after the epoch read's control loads are issued; the same bytes, the
-# same outputs): units o_proj_produce[_router]_as.
-OPROJ_ASYNC_STAGE_MIN_ROWS_ENV = (
-    "SGLANG_NVIDIA_MEGAKERNEL_GLM_OPROJ_ASYNC_STAGE_MIN_ROWS"
-)
-
-
-def oproj_async_min_rows() -> int:
-    """The row count from which the async-staging producer forms serve (0: off)."""
-    value = int(os.environ.get(OPROJ_ASYNC_STAGE_MIN_ROWS_ENV, "0") or "0")
-    if not 0 <= value <= 8:
-        raise ValueError(f"{OPROJ_ASYNC_STAGE_MIN_ROWS_ENV}={value}: expected 0..8")
-    return value
-
-
-def hop16_router_rows(value=None) -> bool:
-    """Whether the 9..16-row routing o_proj producer stores its router partials
-    row-contiguous, from ``value`` (default: the
-    ``SGLANG_NVIDIA_MEGAKERNEL_GLM_HOP16_ROUTER_ROWS`` environment value; ``1`` on,
-    empty / ``0`` off)."""
-    raw = os.environ.get(HOP16_ROUTER_ROWS_ENV, "") if value is None else value
-    raw = raw.strip()
-    if raw not in ("", "0", "1"):
-        raise ValueError(f"{HOP16_ROUTER_ROWS_ENV}={raw!r}: expected 0 or 1")
-    return raw == "1"
-
-
-# The router o_proj producer's launch order (MoE layers, up to 8 rows; unset or empty:
-# the served order, router CTAs after the 128 GEMV CTAs): a comma list of
-# ``rows[@pos]``, ``rows`` = ``lo-hi`` or ``n`` (= n-8), ``pos`` (default 0) = the GEMV
-# CTAs dispatched before the 16 router CTAs (units o_proj_produce_router[_as]_rp<pos>;
-# the same CTA work in another block order, the same outputs).
-OPROJ_REMAP_ENV = "SGLANG_NVIDIA_MEGAKERNEL_GLM_OPROJ8_REMAP"
-REMAP_MAX_POS = 127
-
-
-def oproj_remap(raw=None) -> dict:
-    """``{rows: router position}`` for rows 1..8 from ``OPROJ_REMAP_ENV`` (or ``raw``);
-    empty when unset."""
-    if raw is None:
-        raw = os.environ.get(OPROJ_REMAP_ENV, "")
-    out = {}
-    for item in (x.strip() for x in raw.split(",")):
-        if not item:
-            continue
-        rng, _, pos = item.partition("@")
-        try:
-            lo, _, hi = rng.partition("-")
-            lo, hi = int(lo), int(hi) if hi else 8
-            pos = int(pos) if pos else 0
-        except ValueError:
-            raise ValueError(f"{OPROJ_REMAP_ENV}={raw!r}: bad item {item!r}") from None
-        if not (1 <= lo <= hi <= 8 and 0 <= pos <= REMAP_MAX_POS):
-            raise ValueError(
-                f"{OPROJ_REMAP_ENV}={raw!r}: {item!r} (rows 1..8, position 0..127)"
-            )
-        for m in range(lo, hi + 1):
-            if m in out:
-                raise ValueError(f"{OPROJ_REMAP_ENV}={raw!r}: rows {m} twice")
-            out[m] = pos
-    return out
 
 
 @dataclass(frozen=True)
@@ -288,29 +165,21 @@ def _args_apply():
 def unit_specs(
     *,
     plain_allreduce: bool = False,
-    allreduce_rmsnorm: bool = False,
-    form=None,
-    router_rows16=None,
     world: int = WORLD,
     o_proj_in: int | None = None,
     quarters: int | None = None,
     include_instance_b: bool | None = None,
 ):
     """The compile units of the forward hops (instance A: up to 8 rows; instance B:
-    9..16). ``plain_allreduce``: also the plain all-reduce (the draft's eh gather);
-    ``allreduce_rmsnorm``: also the residual-free all-reduce + RMSNorm (the draft's
-    row-parallel eh_proj sum with the draft layer's input norm); ``form``: the opt-in
-    fold forms (default: ``fold_form()``); ``router_rows16``: the 9..16-row routing
-    producer with row-contiguous router-partial stores (default: ``hop16_router_rows()``)."""
+    9..16). ``plain_allreduce``: also the plain all-reduce (the draft's eh gather)."""
     if o_proj_in is None:
         o_proj_in = O_PROJ_IN if world == WORLD else O_PROJ_IN * (WORLD // world)
     if quarters is None:
         quarters = 4 if world == WORLD else 4 * (WORLD // world)
     if include_instance_b is None:
         include_instance_b = world == WORLD
-    fu = fold_units(form, world=world, quarters=quarters)
-    rows16 = hop16_router_rows() if router_rows16 is None else bool(router_rows16)
     w_kw = {"world": world} if world != WORLD else {}
+    f_kw = {**w_kw, **({"quarters": quarters} if quarters != 4 else {})}
     p_kw = {**w_kw, **({"o_proj_in": o_proj_in} if o_proj_in != O_PROJ_IN else {})}
     specs = [
         UnitSpec(
@@ -330,24 +199,21 @@ def unit_specs(
             OProjArConsume(router=True, **w_kw),
             _args_consume(),
         ),
-        UnitSpec("moe_fold_split", fu["moe_fold_split"], _args_fold()),
-        UnitSpec("moe_fold_plain", fu["moe_fold_plain"], _args_fold()),
-        UnitSpec("moe_fold_split_dn", fu["moe_fold_split_dn"], _args_fold_dn()),
-        UnitSpec("moe_fold_plain_dn", fu["moe_fold_plain_dn"], _args_fold_dn()),
-        *[
-            UnitSpec(name, fu[name], _args_fold_dn())
-            for name in ("moe_fold_split_dn_nc",)
-            if name in fu
-        ],
+        UnitSpec("moe_fold_split", MoeFoldArNorm(split=True, **f_kw), _args_fold()),
+        UnitSpec("moe_fold_plain", MoeFoldArNorm(split=False, **f_kw), _args_fold()),
+        UnitSpec(
+            "moe_fold_split_dn", MoeFoldArNormDn(split=True, **f_kw), _args_fold_dn()
+        ),
+        UnitSpec(
+            "moe_fold_plain_dn", MoeFoldArNormDn(split=False, **f_kw), _args_fold_dn()
+        ),
     ]
     if include_instance_b:
         specs.extend(
             [
                 UnitSpec(
                     "o_proj_produce_router16",
-                    OProjArProduceRc()
-                    if rows16
-                    else OProjArProduce(router=True, max_rows=16, **p_kw),
+                    OProjArProduce(router=True, max_rows=16, **p_kw),
                     _args_produce(),
                 ),
                 UnitSpec(
@@ -369,19 +235,11 @@ def unit_specs(
                 _args_ar(),
             )
         )
-    if allreduce_rmsnorm:
-        specs.append(
-            UnitSpec(
-                "allreduce_rmsnorm",
-                AllreduceNormHop(residual=False, norm=True, **w_kw),
-                _args_ar(),
-            )
-        )
     return specs
 
 
 def oproj_async_specs(*, world: int = WORLD, o_proj_in: int | None = None):
-    """The opt-in producer forms (up to 8 rows) that stage the activations with
+    """The producer forms (up to 8 rows) that stage the activations with
     ``cp.async``, awaited inside the epoch read: ``o_proj_produce_as`` and
     ``o_proj_produce_router_as``."""
     if o_proj_in is None:
@@ -408,7 +266,7 @@ def oproj_async_specs(*, world: int = WORLD, o_proj_in: int | None = None):
 def oproj_remap_specs(
     positions, async_stage=(), *, world: int = WORLD, o_proj_in: int | None = None
 ):
-    """The opt-in router-producer forms (up to 8 rows) that dispatch the router CTAs
+    """The router-producer forms (up to 8 rows) that dispatch the router CTAs
     after the first ``pos`` GEMV CTAs, for each ``pos`` of ``positions``:
     ``o_proj_produce_router_rp<pos>`` and, for each ``pos`` of ``async_stage``,
     ``o_proj_produce_router_as_rp<pos>`` (the async-staging form of
@@ -521,10 +379,6 @@ class HopKernels:
     eps: float
     rscale: float
     split_max_rows: int = 0
-    # rows up to which the cluster-free deferred-norm split serves ("split8dn"; from
-    # SPLIT8DN_MIN_ROWS rows; 0: not served)
-    split8dn_rows: int = 0
-    form: frozenset = frozenset()
     # the async-staging producer forms serve from this row count on (0: off)
     async_min_rows: int = 0
     # the router producer's launch order: {rows: router position} (empty: served order)
@@ -546,7 +400,7 @@ class HopKernels:
         probe=None,
         barrier_group=None,
         world: int = WORLD,
-        async_min_rows: int | None = None,
+        async_min_rows: int = 0,
         remap: dict | None = None,
     ):
         """Collective (every rank of the group): mailbox instance A (up to 8 rows),
@@ -580,27 +434,12 @@ class HopKernels:
             self.split_max_rows = self._split_rows(
                 device_index, probe or compiled["moe_fold_split"]
             )
-        self.form = fold_form()
-        if "split8dn" in self.form and "moe_fold_split_dn_nc" in compiled:
-            self.split8dn_rows = _split8_rows(device_index)
-        self.async_min_rows = (
-            oproj_async_min_rows() if async_min_rows is None else int(async_min_rows)
-        )
-        self.remap = oproj_remap() if remap is None else dict(remap)
+        self.async_min_rows = int(async_min_rows)
+        self.remap = dict(remap or {})
         return self
-
-    def fold_limits(self):
-        """What every rank must agree on: the split-fold row limit (served forms), or
-        (it, the cluster-free deferred-norm split limit, the forms) with an opt-in
-        form."""
-        if not self.form:
-            return self.split_max_rows
-        return (self.split_max_rows, self.split8dn_rows, tuple(sorted(self.form)))
 
     def dn_fold_unit(self, rows: int) -> str:
         """The deferred-norm fold unit at ``rows`` (<= 8)."""
-        if SPLIT8DN_MIN_ROWS <= rows <= self.split8dn_rows:
-            return "moe_fold_split_dn_nc"
         if rows <= self.split_max_rows:
             return "moe_fold_split_dn"
         return "moe_fold_plain_dn"
@@ -698,26 +537,6 @@ class HopKernels:
             z,
             _p(out),
             z,
-            Float32(self.eps),
-            Int32(partial.shape[0]),
-            *self._rot(mb.peers, mb.rank),
-            *self._tail(mb, site),
-        )
-
-    def allreduce_rmsnorm(self, partial, gamma, out_res, out_norm, site=0):
-        """Residual-free all-reduce + RMSNorm of ``partial`` [rows <= 8, 6144] bf16:
-        ``out_res`` = the rank-order fp32 sum rounded once to bf16, ``out_norm`` =
-        RMSNorm(out_res) * gamma (the hop's norm arithmetic), on mailbox instance A.
-        Needs ``unit_specs(allreduce_rmsnorm=True)``'s unit."""
-        if partial.shape[0] > 8:
-            raise ValueError("the all-reduce + RMSNorm serves at most 8 rows per call")
-        mb = self.mbox_a
-        self.compiled["allreduce_rmsnorm"](
-            _p(partial),
-            Int64(0),
-            _p(gamma),
-            _p(out_res),
-            _p(out_norm),
             Float32(self.eps),
             Int32(partial.shape[0]),
             *self._rot(mb.peers, mb.rank),
@@ -879,14 +698,6 @@ def _fold_smem():
     """Dynamic shared memory of the fold units (consumer block + y[8][768] + sh[768]
     fp32)."""
     return 21664 + 4 * (8 * ELEMS_PER_CTA + ELEMS_PER_CTA)
-
-
-def _split8_rows(device_index) -> int:
-    """Rows up to which the cluster-free split fold (``16 * rows + 8`` CTAs, at least
-    one per SM: the unit launches) is co-resident."""
-    sms = torch.cuda.get_device_properties(device_index).multi_processor_count
-    rows = [r for r in range(1, SPLIT8_MAX_ROWS + 1) if 16 * r + 8 <= sms]
-    return max(rows, default=0)
 
 
 @dataclass

@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import functools
 import logging
-import os
 from dataclasses import dataclass, replace
 from typing import Any, Dict, Optional, Tuple
 
@@ -57,6 +56,11 @@ DEADLINE_S = 20.0
 # 2: final}; sites from EXTERNAL_SITES on are other families' (the draft's).
 HOPS_PER_LAYER = 4
 EXTERNAL_SITES = 1000
+# The SM103 TP4 o_proj hop up to 8 rows: from this row count its producer stages the
+# activations with cp.async, and at these rows its 16 router CTAs are dispatched at this
+# position among the GEMV CTAs, not after them (the same outputs)
+OPROJ_ASYNC_STAGE_MIN_ROWS = 4
+OPROJ_ROUTER_POS = {rows: 0 for rows in range(4, 9)}
 
 # Named tolerance (test_glm5_3_ll_hops.py): the norm output against an fp32
 # rank-order reference with fp32 squares of the bf16 sum, in bf16 ulps of the
@@ -451,8 +455,7 @@ class LlHopFamily:
 
     def _compile_sm103(self, widths) -> None:
         if (
-            os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_SM103_HOP_MOE", "1") != "1"
-            or self.world != 4
+            self.world != 4
             or self.sm != (10, 3)
             or self.model is None
             or not any(1 <= w <= 8 for w in widths)
@@ -497,11 +500,7 @@ class LlHopFamily:
                 reason = "fenced_trigger_supported is False"
 
         dnorm_on = (
-            os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_SM103_ATTN_FRONT", "1")
-            == "1"
-            and os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_GLM_TP4_SM103_DNORM", "1")
-            == "1"
-            and "ll.attention" in SLOTS
+            "ll.attention" in SLOTS
             and "dnorm" in SLOTS
             and "qkv_a_small_m_shared" in SLOTS
         )
@@ -528,24 +527,14 @@ class LlHopFamily:
             "moe_fold_split",
             "moe_fold_plain",
         }
-        n_as = (
-            api.oproj_async_min_rows()
-            if api.OPROJ_ASYNC_STAGE_MIN_ROWS_ENV in os.environ
-            else 4
-        )
-        if n_as and any(n_as <= m <= 8 for m in widths):
+        if any(OPROJ_ASYNC_STAGE_MIN_ROWS <= m <= 8 for m in widths):
             specs += api.oproj_async_specs(world=4, o_proj_in=4096)
             names |= {"o_proj_produce_as", "o_proj_produce_router_as"}
-        raw_remap = (
-            api.oproj_remap()
-            if api.OPROJ_REMAP_ENV in os.environ
-            else api.oproj_remap("4-8@0")
-        )
-        remap = {m: p for m, p in raw_remap.items() if m in widths and m <= 8}
+        remap = {m: p for m, p in OPROJ_ROUTER_POS.items() if m in widths}
         if remap:
             rf = api.oproj_remap_specs(
                 remap.values(),
-                [p for m, p in remap.items() if n_as and m >= n_as],
+                [p for m, p in remap.items() if m >= OPROJ_ASYNC_STAGE_MIN_ROWS],
                 world=4,
                 o_proj_in=4096,
             )
@@ -553,8 +542,6 @@ class LlHopFamily:
             names |= {sp.name for sp in rf}
         if dnorm_layers:
             names |= {"moe_fold_split_dn", "moe_fold_plain_dn"}
-            if "split8dn" in api.fold_form():
-                names |= {"moe_fold_split_dn_nc"}
 
         compiled, probe = {}, None
         if not reason:
@@ -615,12 +602,12 @@ class LlHopFamily:
             probe=probe,
             barrier_group=self.cpu_group,
             world=4,
-            async_min_rows=n_as,
-            remap=raw_remap,
+            async_min_rows=OPROJ_ASYNC_STAGE_MIN_ROWS,
+            remap=OPROJ_ROUTER_POS,
         )
         limits = [None] * self.world
         torch.distributed.all_gather_object(
-            limits, kernels.fold_limits(), group=self.cpu_group
+            limits, kernels.split_max_rows, group=self.cpu_group
         )
         if len(set(limits)) != 1:
             raise RuntimeError(
@@ -639,7 +626,7 @@ class LlHopFamily:
             logger.info(
                 "GLM LL hops: SM103 TP4 OProjAr+Router + MoeFoldArNorm (world=4, quarters=8, dnorm=%d layers, fold_limits=%s) built for rows <= 8",
                 len(dnorm_layers),
-                kernels.fold_limits(),
+                kernels.split_max_rows,
             )
 
     def describe_plans(self, widths) -> str:

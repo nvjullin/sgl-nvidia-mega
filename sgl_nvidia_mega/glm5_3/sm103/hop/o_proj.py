@@ -11,8 +11,8 @@ then the activations are staged, ``mma.sync.m16n8k16`` accumulates per K quarter
 on n8), and the four quarters are summed in a fixed order.
 
 Launch order: the CTAs are dispatched in block order (the synchronization CTA, then
-the GEMV CTAs, then the router CTAs). ``router_pos`` (opt-in, router producer up to 8
-rows) puts the 16 router CTAs at blocks ``router_pos`` .. ``router_pos + 15`` after the
+the GEMV CTAs, then the router CTAs). ``router_pos`` (served at TP 4, router producer up
+to 8 rows) puts the 16 router CTAs at blocks ``router_pos`` .. ``router_pos + 15`` after the
 synchronization CTA instead of after all 128 GEMV CTAs (the served work order rotated;
 0 puts them first). Under a predecessor that leaves too few SMs free for every producer
 CTA, the last-dispatched CTAs start late and load their weights after the wait; the
@@ -130,8 +130,8 @@ class OProjArProduce(Transport):
         if router_pos != GEMV_CTAS:
             if not router or max_rows != 8 or not 0 <= router_pos < GEMV_CTAS:
                 raise ValueError("router_pos: 0..127, the router producer up to 8 rows")
-            # opt-in form: the router CTAs are dispatched after the first router_pos
-            # GEMV CTAs (the served forms keep their attributes)
+            # the router CTAs are dispatched after the first router_pos GEMV CTAs (set
+            # only when it differs, so the other units keep their compile keys)
             self.router_pos = router_pos
         self.router, self.max_rows = router, max_rows
         if world != WORLD:
@@ -141,14 +141,14 @@ class OProjArProduce(Transport):
         # rows 9..16: a second n8 token tile per mma (same A fragments, same k order),
         # and the
         # activations staged by 16-byte cp.async copies (one wait before the epoch
-        # barrier); ``async_stage``: the copies also up to 8 rows (opt-in form: every
+        # barrier); ``async_stage``: the copies also up to 8 rows (served at TP 4: every
         # copy of a thread in flight at once instead of one load -> store at a time;
         # the same bytes land in shared memory)
         self.two_tiles = max_rows == 16
         self.async_stage = max_rows == 16 or async_stage
         if epoch_overlap and self.async_stage:
-            # opt-in form: the copies are awaited inside the epoch read, after its
-            # control loads were issued (the served forms keep their attributes)
+            # the copies are awaited inside the epoch read, after its control loads were
+            # issued (set only when on, so the other units keep their compile keys)
             self.epoch_overlap = True
 
     epoch_overlap = False
