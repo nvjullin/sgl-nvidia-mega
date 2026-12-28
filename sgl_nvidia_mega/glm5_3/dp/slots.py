@@ -31,14 +31,14 @@ from typing import Optional
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": ("MegakernelSlots",),
+    "kernels/plugin_kernels/megakernel/spec.py": ("MegakernelSlots",),
 }
 
 
 def table(**fields) -> Optional[object]:
     """``MegakernelSlots`` of the given fields that are set (not None), or None when
     none is."""
-    from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSlots
+    from sglang.kernels.plugin_kernels.megakernel.spec import MegakernelSlots
 
     fields = {k: v for k, v in fields.items() if v is not None}
     return MegakernelSlots(**fields) if fields else None

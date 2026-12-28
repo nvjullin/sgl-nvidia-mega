@@ -50,7 +50,7 @@ SLOT = "dp.draft_top1_vocab_shards"
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     # the draft entry SGLang calls before capturing each top-1 draft graph
-    "kernels/plugin_kernels/nvidia/spec.py": ('"draft_step_fold"',),
+    "kernels/plugin_kernels/megakernel/spec.py": ('"draft_step_fold"',),
     "srt/model_executor/forward_batch_info.py": ("draft_step_fold", "forward_mode"),
     "srt/model_executor/forward_mode.py": ("is_decode",),
     "srt/runtime_context.py": ("get_parallel", "get_spec", "get_exec", '"tp_group"'),

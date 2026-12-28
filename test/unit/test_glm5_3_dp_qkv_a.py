@@ -182,7 +182,7 @@ def test_the_relayout_merges_the_indexed_layers_weights(monkeypatch):
 
     _module(
         monkeypatch,
-        "sglang.kernels.plugin_kernels.nvidia.spec",
+        "sglang.kernels.plugin_kernels.megakernel.spec",
         WeightRelayout=Relayout,
     )
 

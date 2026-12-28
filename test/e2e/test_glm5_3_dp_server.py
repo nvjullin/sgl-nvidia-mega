@@ -5,7 +5,7 @@ DP 4 (attention TP 1) and as attention DP 2 (attention TP 2), EP4, MTP 5 steps /
 / 6 draft tokens. The covered steps are SGLang's own forward with this package's kernels
 in its slots (no stock step code of this package's own, so no stock-parity test).
 
-``TestDpAgainstNative*``: the baseline (no ``--enable-nvidia-megakernel``), then the
+``TestDpAgainstNative*``: the baseline (no ``--enable-megakernel``), then the
 candidate (the flag, the shipped slots), one launch each on the same GPUs, one after the
 other, with real speculative acceptance.
 

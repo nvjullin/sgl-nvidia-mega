@@ -44,8 +44,10 @@ logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
-    "kernels/plugin_kernels/nvidia/spec.py": ("WeightRelayout", "params"),
-    "srt/kernel_plugins/nvidia/binding.py": ("relayout_weights",),
+    "kernels/plugin_kernels/megakernel/spec.py": ("WeightRelayout", "params"),
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+        "relayout_weights",
+    ),
     "srt/layers/quantization/unquant.py": (
         "bf16_gemm_dispatch",
         "UnquantizedLinearMethod",
@@ -297,7 +299,7 @@ def relayout(model, binding) -> Dict[int, torch.Tensor]:
     storage (SGLang's ``relayout_weights``: the modules keep views of it) and return
     every layer's merged weight by layer id (a skip-top-k layer's is its fused_qkv_a
     weight). Runs in the build, before the KV cache is sized."""
-    from sglang.kernels.plugin_kernels.nvidia.spec import WeightRelayout
+    from sglang.kernels.plugin_kernels.megakernel.spec import WeightRelayout
 
     mm = model.model
     specs, indexed = [], []

@@ -33,8 +33,14 @@ SGLANG_READS = {
     "srt/runtime_context.py": ("get_parallel", '"attn_tp_size"', "get_model"),
     "srt/layers/quantization/unquant.py": ("get_bf16_gemm_backend", "is_cutedsl"),
     "kernels/ops/gemm/cutedsl_bf16_gemm.py": ("register_tgv_m_ranges",),
-    "kernels/plugin_kernels/nvidia/spec.py": ("WeightRelayout", "params", "row_pad"),
-    "srt/kernel_plugins/nvidia/binding.py": ("relayout_weights",),
+    "kernels/plugin_kernels/megakernel/spec.py": (
+        "WeightRelayout",
+        "params",
+        "row_pad",
+    ),
+    "srt/kernel_plugins/megakernel/binding.py+srt/kernel_plugins/megakernel/views.py|srt/kernel_plugins/nvidia/binding.py|srt/megakernels/binding.py": (
+        "relayout_weights",
+    ),
     "srt/models/deepseek_v2.py": (
         "model",
         "config",
@@ -104,7 +110,7 @@ def build(model, binding) -> str:
     """Register the TGV shapes and pad each BF16 target o_proj (``binding``: SGLang's
     MegakernelBinding, during the build). Returns what was done, for the startup log."""
     from sglang.kernels.ops.gemm.cutedsl_bf16_gemm import register_tgv_m_ranges
-    from sglang.kernels.plugin_kernels.nvidia.spec import WeightRelayout
+    from sglang.kernels.plugin_kernels.megakernel.spec import WeightRelayout
 
     shapes = tgv_shapes(model.config)
     register_tgv_m_ranges({shape: ((M_LO, M_HI, None),) for shape in shapes.values()})

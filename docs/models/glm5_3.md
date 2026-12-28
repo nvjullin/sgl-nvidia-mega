@@ -173,7 +173,7 @@ checkpoint:
   eager verify step of 6 to 48 rows reproduces SGLang's logits bit for bit.
 - `test_glm5_3_dp_server.py`: DP attention at TP4 as attention DP 4 and as attention
   DP 2 (EP4): the same GSM8K comparison and acceptance-length verdict, SGLang's own
-  path then `--enable-nvidia-megakernel`, and the candidate's log checked for the DP
+  path then `--enable-megakernel`, and the candidate's log checked for the DP
   slots of the target and the NextN draft on every rank.
 
 TP8 and TP16 have no end-to-end test in CI.

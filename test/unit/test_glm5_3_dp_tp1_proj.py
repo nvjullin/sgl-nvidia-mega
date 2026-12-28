@@ -103,7 +103,7 @@ def test_the_build_registers_tgv_and_pads_each_bf16_o_proj(monkeypatch):
     )
     _module(
         monkeypatch,
-        "sglang.kernels.plugin_kernels.nvidia.spec",
+        "sglang.kernels.plugin_kernels.megakernel.spec",
         WeightRelayout=lambda params, row_pad: (params, row_pad),
     )
     dtypes = [torch.bfloat16, torch.float32, torch.bfloat16]

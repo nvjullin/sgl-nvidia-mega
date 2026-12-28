@@ -60,7 +60,7 @@ SGLANG_READS = {
         "fused_experts_flashinfer_to_flashinfer_cutedsl_fp4",
         "wrapper",
     ),
-    "kernels/plugin_kernels/nvidia/spec.py": ("SharedOutputFold", "done", "joined"),
+    "kernels/plugin_kernels/megakernel/spec.py": ("SharedOutputFold", "done", "joined"),
 }
 
 # The FlashInfer internals this module hooks (hook_reason and route_hook_reason name what a FlashInfer

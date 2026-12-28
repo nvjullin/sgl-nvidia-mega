@@ -22,14 +22,14 @@ import logging
 from typing import Optional
 
 import torch
-from sglang.kernels.plugin_kernels.nvidia.spec import Step
+from sglang.kernels.plugin_kernels.megakernel.spec import Step
 
 logger = logging.getLogger(__name__)
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
     # Step, MegakernelSlots, and the BuiltMegakernel members SGLang reads
-    "kernels/plugin_kernels/nvidia/spec.py": (
+    "kernels/plugin_kernels/megakernel/spec.py": (
         "Step",
         "MegakernelSlots",
         "mode",
@@ -115,7 +115,7 @@ class DpDraft:
         """The draft decode's table with the top-1 reduce of ``fold``'s graph (one table
         per fold, made at its graph's capture)."""
         import msgspec
-        from sglang.kernels.plugin_kernels.nvidia.spec import MegakernelSlots
+        from sglang.kernels.plugin_kernels.megakernel.spec import MegakernelSlots
 
         slots = self._fold_slots.get(id(fold))
         if slots is None:

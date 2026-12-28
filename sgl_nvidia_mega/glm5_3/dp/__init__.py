@@ -31,9 +31,8 @@ SGLANG_READS = {
         "get_exec",
     ),
     "srt/model_executor/cuda_graph_config.py": ("decode", "bs", "max_bs"),
-    "srt/kernel_plugins/nvidia/binding.py": ("device_isa",),
     # BuildContext
-    "kernels/plugin_kernels/nvidia/spec.py": ("widths", "tokens_per_request"),
+    "kernels/plugin_kernels/megakernel/spec.py": ("widths", "tokens_per_request"),
     "srt/models/deepseek_v2.py": ("config",),
     # the parallel state and the server arguments config_reasons checks (SERVER_ARGS)
     "srt/arg_groups/fields/*.py": (
@@ -127,8 +126,7 @@ def attention_tp_size(cfg) -> int:
 
 def config_reasons(cfg, hf_config) -> list[str]:
     """Every reason the DP-attention setup cannot be served, at argument resolution."""
-    from sglang.srt.kernel_plugins.nvidia.binding import device_isa
-
+    from sgl_nvidia_mega.common.host import host_module
     from sgl_nvidia_mega.glm5_3 import runtime
     from sgl_nvidia_mega.glm5_3.spec import (
         binding_reasons,
@@ -138,7 +136,13 @@ def config_reasons(cfg, hf_config) -> list[str]:
     )
 
     reasons = []
-    isa = device_isa()
+    binding = host_module()
+    if hasattr(binding, "ForwardBinding"):
+        from sgl_nvidia_mega.binding import BINDING
+
+        isa = BINDING.get_device_target(None)
+    else:
+        isa = binding.get_device_target()
     if isa != ISA:
         reasons.append(f"DP attention runs on {ISA} (GB300) only, not {isa}")
     tp = int(cfg.tp_size)
@@ -159,7 +163,7 @@ def config_reasons(cfg, hf_config) -> list[str]:
     if mode not in ("null", "decode"):
         reasons.append(
             f"PD disaggregation ({mode} role): served in the decode role only; launch "
-            f"the {mode} role without --enable-nvidia-megakernel"
+            f"the {mode} role without --enable-megakernel"
         )
     # the slot names and their needs (runtime.SLOT_NEEDS), prefixed with SLOTS_ENV
     return [f"glm5_3/dp: {r}" for r in reasons] + runtime.slot_reasons()

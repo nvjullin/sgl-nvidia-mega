@@ -7,8 +7,7 @@
 - the branch admits TP 4 to 32 in DP groups of any attention TP size, with EP = TP,
   the one-sided NVLink all-to-all and the CuTe DSL MoE runner, on GB300, in the
   decode role of a PD deployment or without PD, and names every refusal;
-- the TP branches refuse expert parallelism, which the spec lists as a feature for
-  the DP branch;
+- the TP branches refuse expert parallelism, which the spec admits for the DP branch;
 - the built target (``dp.executor.DpVerify``) covers every captured verify width
   (and the graph runner's warm-up runs before a capture) with its slot table, hands
   back every other forward, covers none without a slot built, and runs SGLang's own
@@ -46,17 +45,19 @@ def _cfg(tp, dp_size, ep=None, **over):
 
 @pytest.fixture
 def isa(monkeypatch):
-    """SGLang's device_isa (GB300 by default) and wait deadline, set per test; the
+    """SGLang's device target (GB300 by default) and wait deadline, set per test; the
     toolchain and binding checks pass (their own tests are spec's), and the shipped
     slot list."""
+    from sgl_nvidia_mega.common import host
     from sgl_nvidia_mega.glm5_3 import runtime
 
-    mod = ModuleType("sglang.srt.kernel_plugins.nvidia.binding")
-    mod.device_isa = lambda: isa.value
-    # SGLang's deadline_s: min(60 s, half the watchdog)
-    mod.deadline_s = lambda watchdog: min(60.0, 0.5 * watchdog)
+    binding = SimpleNamespace(
+        get_device_target=lambda: isa.value,
+        # SGLang's deadline_s: min(60 s, half the watchdog)
+        deadline_s=lambda watchdog: min(60.0, 0.5 * watchdog),
+    )
     isa.value = "sm_103"
-    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    monkeypatch.setattr(host, "host_module", lambda name="binding": binding)
     monkeypatch.setattr(spec, "toolchain_reasons", lambda: [])
     monkeypatch.setattr(spec, "binding_reasons", lambda: [])
     monkeypatch.setattr(runtime, "SLOTS", frozenset(runtime.SHIPPED_SLOTS))
@@ -221,13 +222,9 @@ def test_the_tp_branches_refuse_expert_parallelism():
     assert spec.ep_reasons(SimpleNamespace(ep_size=1)) == []
 
 
-def test_the_spec_lists_the_features_and_sizes():
+def test_the_spec_admits_the_dp_arguments_and_sizes():
     for which in (spec, draft):
-        if which.SPEC.api_version == 5:
-            assert {"attn_dp_size", "ep_size"} <= which.SPEC.requires.server_args.keys()
-        else:
-            names = {feature.name for feature in which.SPEC.features}
-            assert {"DP_ATTENTION", "EXPERT_PARALLEL"} <= names
+        assert {"attn_dp_size", "ep_size"} <= which.SPEC.requires.server_args.keys()
     assert dp.TP_SIZES <= spec.SPEC.requires.tp_sizes
 
 
