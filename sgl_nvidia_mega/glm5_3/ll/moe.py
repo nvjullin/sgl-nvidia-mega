@@ -52,6 +52,14 @@ SGLANG_READS = {
         "FlashInferTrtllmFp4MoeQuantInfo",
         "flashinfer_trtllm_deferred_finalize_context",
     ),
+    "srt/layers/moe/moe_runner/base.py": (
+        "MoeRunnerConfig",
+        "activation",
+        "gemm1_clamp_limit",
+        "swiglu_limit",
+        "gemm1_alpha",
+    ),
+    "srt/layers/moe/fused_moe_triton/layer.py": ("moe_runner_config",),
     "srt/layers/moe/utils.py": ("RoutingMethodType",),
     "srt/models/deepseek_v2.py": (
         "DeepseekV2MLP",
@@ -297,6 +305,83 @@ def dense_reason(mlp) -> Optional[str]:
     return None
 
 
+def _rank0() -> bool:
+    return not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0
+
+
+def sm103_reasons(mlp, rargs: RoutedArgs, inter: int, small: bool, packed: bool):
+    """Why one MoE layer cannot run on the SM103 TP4 engines, as three lists: the
+    reasons against both engines, against the one for rows <= 8 and against the packed
+    one for 9-32 rows. ``small`` / ``packed``: the engines still wanted; only their own
+    checks run."""
+    from sglang.srt.layers.moe.utils import RoutingMethodType
+
+    from sgl_nvidia_mega.glm5_3.moe import EXPERTS, HIDDEN, TOP_K, _bad
+
+    ex = mlp.experts
+    both = []
+    for name, shape in (
+        ("w13_weight", (EXPERTS, 2 * inter, HIDDEN // 2)),
+        ("w2_weight", (EXPERTS, HIDDEN, inter // 2)),
+    ):
+        if _bad(getattr(ex, name, None), torch.uint8, shape):
+            both.append(f"{name} is not contiguous uint8 {shape}")
+    for name, n in (
+        ("w13_weight_scale", EXPERTS * 2 * inter * HIDDEN // 16),
+        ("w2_weight_scale", EXPERTS * HIDDEN * inter // 16),
+    ):
+        if _bad(getattr(ex, name, None), torch.float8_e4m3fn, numel=n):
+            both.append(f"{name} is not {n} contiguous float8_e4m3fn values")
+    alphas = [
+        f"{name} is not float32 ({EXPERTS},)"
+        for name in ("g1_alphas", "g1_alphas_up", "g2_alphas")
+        if _bad(getattr(ex, name, None), torch.float32, (EXPERTS,), contiguous=False)
+    ]
+    both += alphas
+    if not alphas and not torch.equal(ex.g1_alphas, ex.g1_alphas_up):
+        both.append("g1_alphas and g1_alphas_up differ")
+    for name in ("w13_input_scale_quant", "w2_input_scale_quant"):
+        t = getattr(ex, name, None)
+        if t is None or t.numel() != 1:
+            both.append(f"{name} is not one value")
+    cfg = ex.moe_runner_config
+    if (
+        cfg.activation != "silu"
+        or cfg.gemm1_clamp_limit
+        or cfg.swiglu_limit
+        or cfg.gemm1_alpha is not None
+    ):
+        both.append(
+            f"the experts run activation {cfg.activation}, gemm1_clamp_limit "
+            f"{cfg.gemm1_clamp_limit}, swiglu_limit {cfg.swiglu_limit}, gemm1_alpha "
+            f"{cfg.gemm1_alpha}, not a plain silu"
+        )
+    bias = mlp.gate.e_score_correction_bias
+    if _bad(bias, torch.float32, (EXPERTS,), contiguous=False):
+        both.append(f"e_score_correction_bias is not float32 ({EXPERTS},)")
+    why_small, why_packed = [], []
+    if both:
+        return both, why_small, why_packed
+    if small:
+        for name, shape in (
+            ("gate_up_proj", (2 * inter, HIDDEN)),
+            ("down_proj", (HIDDEN, inter)),
+        ):
+            w = getattr(mlp.shared_experts, name).weight
+            if _bad(w, torch.bfloat16, shape, contiguous=False):
+                why_small.append(f"shared {name} is not bfloat16 {shape}")
+    if packed:
+        if rargs.n_group not in (None, 1):
+            why_packed.append(f"{rargs.n_group} expert groups")
+        if rargs.routing_method_type != int(RoutingMethodType.DeepSeekV3):
+            why_packed.append(f"routing method {rargs.routing_method_type}")
+        if rargs.top_k != TOP_K:
+            why_packed.append(f"top_k {rargs.top_k}, not {TOP_K}")
+        if not bias.is_contiguous():
+            why_packed.append("e_score_correction_bias is not contiguous")
+    return both, why_small, why_packed
+
+
 class LlMoeFamily:
     """The per-layer arguments of ``ll.moe`` on one model."""
 
@@ -342,13 +427,11 @@ class LlMoeFamily:
         import cutlass.cute as cute
         from cutlass import Float32, Int32, Int64
         from cutlass.cute.runtime import make_fake_stream
-        from sglang.srt.layers.moe.utils import RoutingMethodType
 
         from sgl_nvidia_mega.glm5_3.moe import (
             EXPERTS,
             HIDDEN,
             TOP_K,
-            _bad,
             _process_like_server,
             _u8,
             moe_split,
@@ -362,69 +445,25 @@ class LlMoeFamily:
         inter = 512
         quarters = 8
         for lid, (mlp, rargs) in self.layers.items():
-            ex = mlp.experts
-            for name, shape in (
-                ("w13_weight", (EXPERTS, 2 * inter, HIDDEN // 2)),
-                ("w2_weight", (EXPERTS, HIDDEN, inter // 2)),
+            both, small, packed = sm103_reasons(
+                mlp, rargs, inter, want_small, want_packed
+            )
+            for engine, why in (
+                ("neither engine", both),
+                ("no engine for rows <= 8", small),
+                ("no engine for 9 <= rows <= 32", packed),
             ):
-                if _bad(getattr(ex, name, None), torch.uint8, shape):
+                if why and _rank0():
                     logger.warning(
-                        "GLM LL MoE SM103 TP4 declined (layer %d: %s not uint8 %s)",
+                        "GLM LL MoE SM103 TP4: %s built (layer %d: %s)",
+                        engine,
                         lid,
-                        name,
-                        shape,
+                        "; ".join(why),
                     )
-                    return
-            for name, n in (
-                ("w13_weight_scale", EXPERTS * 2 * inter * HIDDEN // 16),
-                ("w2_weight_scale", EXPERTS * HIDDEN * inter // 16),
-            ):
-                if _bad(getattr(ex, name, None), torch.float8_e4m3fn, numel=n):
-                    logger.warning(
-                        "GLM LL MoE SM103 TP4 declined (layer %d: %s bad scale)",
-                        lid,
-                        name,
-                    )
-                    return
-            for name in ("g1_alphas", "g1_alphas_up", "g2_alphas"):
-                if _bad(
-                    getattr(ex, name, None),
-                    torch.float32,
-                    (EXPERTS,),
-                    contiguous=False,
-                ):
-                    return
-            if not torch.equal(ex.g1_alphas, ex.g1_alphas_up):
+            if both:
                 return
-            for name in ("w13_input_scale_quant", "w2_input_scale_quant"):
-                t = getattr(ex, name, None)
-                if t is None or t.numel() != 1:
-                    return
-            cfg = ex.moe_runner_config
-            if (
-                getattr(cfg, "activation", "silu") != "silu"
-                or getattr(cfg, "gemm1_clamp_limit", None)
-                or getattr(cfg, "swiglu_limit", None)
-                or getattr(cfg, "gemm1_alpha", None) is not None
-            ):
-                return
-            if want_small:
-                gu = mlp.shared_experts.gate_up_proj.weight
-                dn = mlp.shared_experts.down_proj.weight
-                if _bad(gu, torch.bfloat16, (2 * inter, HIDDEN), contiguous=False):
-                    want_small = False
-                if _bad(dn, torch.bfloat16, (HIDDEN, inter), contiguous=False):
-                    want_small = False
-            bias = mlp.gate.e_score_correction_bias
-            if _bad(bias, torch.float32, (EXPERTS,), contiguous=False):
-                return
-            if want_packed and (
-                rargs.n_group not in (None, 1)
-                or rargs.routing_method_type != int(RoutingMethodType.DeepSeekV3)
-                or rargs.top_k != TOP_K
-                or not bias.is_contiguous()
-            ):
-                want_packed = False
+            want_small = want_small and not small
+            want_packed = want_packed and not packed
 
         if not want_small and not want_packed:
             return
@@ -502,10 +541,7 @@ class LlMoeFamily:
             self.sm103_engine = api.SmallMMoe(
                 fn, nclusters, dev, shared=True, quarters=quarters
             )
-            if (
-                not torch.distributed.is_initialized()
-                or torch.distributed.get_rank() == 0
-            ):
+            if _rank0():
                 logger.info(
                     "GLM LL MoE: SM103 TP4 persistent Nvfp4MoeSmallM (quarters=%d, inter=%d, modes=%s, nclusters=%d) compiled for %d layers (rows <= 8)",
                     quarters,
@@ -563,10 +599,7 @@ class LlMoeFamily:
             self.sm103_packed_wts = torch.empty(
                 (32, TOP_K), dtype=torch.float32, device=dev
             )
-            if (
-                not torch.distributed.is_initialized()
-                or torch.distributed.get_rank() == 0
-            ):
+            if _rank0():
                 logger.info(
                     "GLM LL MoE: SM103 TP4 Nvfp4MoePacked (quarters=%d, inter=%d, q_acc=1/2, nclusters=%d) compiled for %d layers (9 <= rows <= 32)",
                     quarters,
@@ -619,10 +652,7 @@ class LlMoeFamily:
             and any(w <= PRIORITY_MAX_ROWS for w in self.widths)
         ):
             self.shared_stream = priority_stream()
-            if (
-                not torch.distributed.is_initialized()
-                or torch.distributed.get_rank() == 0
-            ):
+            if _rank0():
                 logger.info(
                     "GLM LL MoE: shared expert on a stream of priority %d at <= %d rows (%s)",
                     self.shared_stream.priority,
