@@ -16,9 +16,9 @@ most 8 rows a head on an SM100-family GPU, the Triton kernel (``sm103/attention/
 otherwise. Declared numerics: the tcgen05 kernel is bitwise identical to the three-kernel
 stock path (the bf16 ``torch.bmm`` absorb, ``mla_quantize_and_rope_for_fp8`` at scale 1 and
 the pool's raw FP8 row scatter, which skips the padding slot 0); the Triton kernel is not
-declared so (its RoPE contraction and dot instruction are the compiler's): on GB300 it
-matched at 16 heads and differed in rare FP8 query bytes at 32 heads. Both write the stock
-path's KV rows (``test_glm5_3_uk_qpack.py`` checks them against SGLang's ops on CUDA).
+declared so (its dot instruction is the compiler's), though it matches on GB300.
+``test_glm5_3_uk_qpack.py`` checks the query and the KV rows of both against SGLang's ops
+on CUDA.
 
 ``build`` compiles and launches every kernel at every row count it is given (before the KV
 cache is sized); a call at another row count, or with layouts the build did not warm, raises

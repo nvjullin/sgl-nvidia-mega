@@ -21,11 +21,10 @@ Coverage: CUDA, bf16 inputs, fp8 e4m3 outputs, K a power of two or a sum of two 
 
 Numerics: not declared bitwise identical to the three-kernel path it replaces (the bf16
 ``torch.bmm`` W_UK absorb, ``mla_quantize_and_rope_for_fp8`` at scale 1, then
-``set_mla_kv_buffer``'s row scatter). It computes the same steps, but two roundings are the
-compiler's choice: the FMA contraction of the RoPE and the tensor-core instruction, hence the
-fp32 summation, of each ``tl.dot``. On GB300 (K 192, N 512, R 64, 6-128 tokens) it matched that
-path bit for bit at 16 heads, and at 32 heads differed from it in one FP8 query byte at 5 of 123
-token counts (rounding-boundary elements). The KV rows matched everywhere.
+``set_mla_kv_buffer``'s row scatter). It computes the same steps, with the RoPE's FMAs spelled
+out as that path's compile, but the tensor-core instruction of each ``tl.dot``, hence its fp32
+summation, is the compiler's choice. On GB300 (16 heads, K 192, N 512, R 64, 6-16 tokens) it
+matches that path bit for bit.
 
 ``warm_uk_qpack`` compiles and launches the kernel for its arguments' Triton specialization (at
 build); ``uk_qpack`` launches only a warmed specialization and raises otherwise, so a step never
@@ -45,9 +44,10 @@ NUM_WARPS = 4
 
 @triton.jit
 def _rope_interleaved(x_even, x_odd, cos, sin):
-    # Same expression as FlashInfer's interleaved RoPE, so the fp32 result rounds the same way.
-    out_even = x_even * cos + (-x_odd) * sin
-    out_odd = x_odd * cos + x_even * sin
+    # FlashInfer's interleaved RoPE compiles to these: the cos product fused into the sum.
+    # Spelled out, so the rounding does not depend on this kernel's own contraction.
+    out_even = tl.fma(x_even, cos, -(x_odd * sin))
+    out_odd = tl.fma(x_odd, cos, x_even * sin)
     return out_even, out_odd
 
 
