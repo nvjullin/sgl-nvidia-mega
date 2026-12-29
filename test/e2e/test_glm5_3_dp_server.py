@@ -73,8 +73,10 @@ DRAFT_ACTIVE = re.compile(
 # passes' range over their mean. Per point:
 # - no regression: the candidate's mean >= the baseline's mean x (1 - the larger of
 #   PERF_FLOOR and the two arms' spreads summed);
-# - at "low", a speed-up beyond the noise: the candidate's slowest pass beats the
-#   baseline's fastest.
+# - at "low" with attention TP 2, a speed-up beyond the noise: the candidate's slowest
+#   pass beats the baseline's fastest. With attention TP 1 the change there is smaller
+#   than PERF_FLOOR (SGLang itself exchanges only the greedy draft's top-1), so it is
+#   printed with its spread and not asserted as a speed-up.
 # PERF_FLOOR is about the launch-to-launch difference of one arm at these points.
 PERF_PASSES = int(os.environ.get("SGLANG_NVIDIA_MEGAKERNEL_E2E_PERF_PASSES", "3"))
 PERF_MIN_PASSES = 3
@@ -153,12 +155,15 @@ def _spread(passes: list) -> float:
     return (max(passes) - min(passes)) / 2 / statistics.mean(passes)
 
 
-def _perf_verdict(point: str, concurrency: int, base: list, cand: list) -> dict:
-    """The performance rules at one point, with their verdict line."""
+def _perf_verdict(
+    point: str, concurrency: int, base: list, cand: list, faster_at_low: bool
+) -> dict:
+    """The performance rules at one point, with their verdict line. ``faster_at_low``:
+    whether the speed-up at "low" is one of them."""
     b, c = statistics.mean(base), statistics.mean(cand)
     tolerance = max(PERF_FLOOR, _spread(base) + _spread(cand))
     verdict = {"no_regression": c >= b * (1 - tolerance)}
-    if point == "low":
+    if point == "low" and faster_at_low:
         verdict["faster"] = min(cand) > max(base)
     words = ", ".join(f"{k} {'PASS' if v else 'FAIL'}" for k, v in verdict.items())
     verdict["line"] = (
@@ -176,6 +181,8 @@ class _Comparison:
     then the same decode passes."""
 
     ATTN_DP_SIZE: int
+    # whether the candidate must beat the baseline at one request a DP rank
+    FASTER_AT_LOW: bool
 
     @classmethod
     def setUpClass(cls):
@@ -205,7 +212,11 @@ class _Comparison:
                 _close(files)
         cls.perf = {
             p: _perf_verdict(
-                p, c, cls.passes["baseline"][p], cls.passes["candidate"][p]
+                p,
+                c,
+                cls.passes["baseline"][p],
+                cls.passes["candidate"][p],
+                cls.FASTER_AT_LOW,
             )
             for p, c in cls.points.items()
         }
@@ -233,18 +244,20 @@ class _Comparison:
         failed = [v["line"] for v in self.perf.values() if not v["no_regression"]]
         self.assertEqual(failed, [])
 
-    def test_one_request_a_rank_is_faster_than_native(self):
-        self.assertTrue(self.perf["low"]["faster"], self.perf["low"]["line"])
-
 
 @unittest.skipIf(URL, "launches its own servers")
 class TestDpAgainstNativeAttnTp1(_Comparison, CustomTestCase):
     ATTN_DP_SIZE = DP_SIZES[0]
+    FASTER_AT_LOW = False
 
 
 @unittest.skipIf(URL, "launches its own servers")
 class TestDpAgainstNativeAttnTp2(_Comparison, CustomTestCase):
     ATTN_DP_SIZE = DP_SIZES[1]
+    FASTER_AT_LOW = True
+
+    def test_one_request_a_rank_is_faster_than_native(self):
+        self.assertTrue(self.perf["low"]["faster"], self.perf["low"]["line"])
 
 
 if __name__ == "__main__":
