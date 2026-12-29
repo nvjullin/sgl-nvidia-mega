@@ -13,10 +13,8 @@ import pytest
 import torch
 
 # imported here, against SGLang's own runtime context (the fixture below fakes it), for
-# the top-k discard build's backend check
-from sglang.srt.layers.attention.dsa.dsa_topk_backend import (  # noqa: F401
-    DSATopKBackend,
-)
+# the top-k discard's backend check
+from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
 
 from sgl_nvidia_mega.glm5_3.dp import attention
 from sgl_nvidia_mega.glm5_3.sm103.attn_tp import oproj_push
@@ -275,6 +273,33 @@ def test_kmla_builds_where_its_setup_takes_it(monkeypatch, caplog):
     assert "dp.attn_tp_kmla not applied to the draft: layers [3] scale their KV" in (
         caplog.text
     )
+
+
+@pytest.mark.parametrize(
+    "backend, env, served",
+    [
+        ("SGL_KERNEL", None, True),
+        ("FLASHINFER", None, False),
+        ("TORCH", None, False),
+        ("SGL_KERNEL", "SGLANG_OPT_USE_TOPK_V2", False),
+        ("SGL_KERNEL", "SGLANG_DSA_FUSE_TOPK", False),
+    ],
+)
+def test_the_discard_reasons_name_a_server_whose_top_k_never_runs_v2(
+    backend, env, served
+):
+    from contextlib import nullcontext
+
+    from sglang.srt.environ import envs
+
+    with getattr(envs, env).override(False) if env else nullcontext():
+        why = attention.topk_discard_reasons(getattr(DSATopKBackend, backend))
+    assert (why == []) is served
+    if not served:
+        assert why == [
+            "the DSA top-k is not SGLang's fused top-k v2 (the sgl-kernel backend "
+            "with SGLANG_OPT_USE_TOPK_V2 and SGLANG_DSA_FUSE_TOPK)"
+        ]
 
 
 @pytest.mark.parametrize("backend, applied", [("sgl-kernel", True), ("torch", False)])

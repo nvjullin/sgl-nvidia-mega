@@ -65,7 +65,11 @@ SGLANG_READS = {
         "get_exec",
     ),
     "srt/arg_groups/fields/*.py": ("dsa_topk_backend",),
-    "srt/layers/attention/dsa/dsa_topk_backend.py": ("DSATopKBackend",),
+    "srt/layers/attention/dsa/dsa_topk_backend.py": (
+        "DSATopKBackend",
+        "should_use_topk_v2",
+    ),
+    "srt/environ.py": ("envs", "SGLANG_DSA_FUSE_TOPK"),
 }
 
 
@@ -317,6 +321,20 @@ def build_kmla(
 TOPK_DISCARD_SLOT = "dp.attn_tp_topk_discard"
 
 
+def topk_discard_reasons(topk_backend) -> list[str]:
+    """Why a server's indexer top-k never takes SGLang's top-k v2 paged route, so the
+    discard build would never launch (empty if it can take it). ``topk_backend``: the
+    model runner's DSATopKBackend."""
+    from sglang.srt.environ import envs
+
+    if envs.SGLANG_DSA_FUSE_TOPK.get() and topk_backend.should_use_topk_v2():
+        return []
+    return [
+        "the DSA top-k is not SGLang's fused top-k v2 (the sgl-kernel backend with "
+        "SGLANG_OPT_USE_TOPK_V2 and SGLANG_DSA_FUSE_TOPK)"
+    ]
+
+
 def build_topk_discard(slots):
     """The indexer's paged top-k v2 kernel that drops its scores from L2 with slot
     ``dp.attn_tp_topk_discard`` where the server's top-k takes SGLang's top-k v2 paged
@@ -328,9 +346,7 @@ def build_topk_discard(slots):
 
     from sgl_nvidia_mega.glm5_3.sm103.attention import topk_v2_discard
 
-    why = topk_v2_discard.setup_reasons(
-        DSATopKBackend(get_exec().kernel.dsa_topk_backend)
-    )
+    why = topk_discard_reasons(DSATopKBackend(get_exec().kernel.dsa_topk_backend))
     if why:
         _log_once(f"{TOPK_DISCARD_SLOT} not applied: {'; '.join(why)}")
         return None

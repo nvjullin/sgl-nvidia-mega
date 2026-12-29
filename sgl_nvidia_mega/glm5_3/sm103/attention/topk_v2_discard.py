@@ -5,8 +5,8 @@
 ``topk_transform_paged_v2_discard`` fills SGLang's ``topk_v2_paged_kernel`` slot: SGLang
 calls it with ``topk_transform_paged_v2``'s arguments in place of that kernel, on the DSA
 indexer's paged decode / verify top-k (``Indexer.paged_topk``) where SGLang's top-k takes
-the v2 PAGED route and nothing reads the scores after the call. ``setup_reasons`` names
-why a server's top-k never takes that route.
+the v2 PAGED route and nothing reads the scores after the call
+(``dp.attention.topk_discard_reasons`` names why a server's top-k never takes it).
 
 Build: ``build`` compiles SGLang's own top-k v2 source (``deepseek_v4/topk_v2.cuh``,
 through SGLang's JIT loader and cache) under this package's module name, with the flags
@@ -43,8 +43,6 @@ SGLANG_READS = {
         "topk_v2_jit_flags",
         "topk_v2_jit_flags(discard_scores)",
     ),
-    "srt/environ.py": ("envs", "SGLANG_DSA_FUSE_TOPK"),
-    "srt/layers/attention/dsa/dsa_topk_backend.py": ("should_use_topk_v2",),
 }
 # SGLang's top-k v2 source, relative to its JIT csrc directory (load_jit resolves it)
 SOURCE = "deepseek_v4/topk_v2.cuh"
@@ -104,17 +102,3 @@ def topk_transform_paged_v2_discard(
     _module.topk_transform_paged(
         scores, seq_lens, page_tables, out_page_indices, page_size, metadata, None
     )
-
-
-def setup_reasons(topk_backend) -> list[str]:
-    """Why a server's indexer top-k never takes SGLang's top-k v2 paged route, so the
-    discard build would never launch (empty if it can take it). ``topk_backend``: the
-    model runner's DSATopKBackend."""
-    from sglang.srt.environ import envs
-
-    if envs.SGLANG_DSA_FUSE_TOPK.get() and topk_backend.should_use_topk_v2():
-        return []
-    return [
-        "the DSA top-k is not SGLang's fused top-k v2 (the sgl-kernel backend with "
-        "SGLANG_OPT_USE_TOPK_V2 and SGLANG_DSA_FUSE_TOPK)"
-    ]

@@ -9,9 +9,7 @@ touches a GPU.
 - ``build`` compiles SGLang's own ``deepseek_v4/topk_v2.cuh`` under this package's
   module name with the flags ``topk_v2_jit_flags(discard_scores=True)`` gives (the stock
   paged kernel's, not deterministic, fp32 scores, plus the discard), exporting only the
-  paged transform; it compiles once, refuses capture, and a launch before it raises;
-- ``setup_reasons`` names a server whose top-k never takes SGLang's v2 paged route
-  (where SGLang calls the ``topk_v2_paged_kernel`` slot).
+  paged transform; it compiles once, refuses capture, and a launch before it raises.
 
 On a CUDA GPU (skipped elsewhere), the built kernel selects the slots SGLang's top-k v2
 selects on each dispatch path, and changes no byte of the scores outside each row's
@@ -107,36 +105,6 @@ def test_build_refuses_capture_and_launch_needs_build(discard, monkeypatch):
     with pytest.raises(RuntimeError, match="capture"):
         mod.build()
     assert discard.loads == []
-
-
-@pytest.mark.parametrize(
-    "backend, env, served",
-    [
-        ("SGL_KERNEL", None, True),
-        ("FLASHINFER", None, False),
-        ("TORCH", None, False),
-        ("SGL_KERNEL", "SGLANG_OPT_USE_TOPK_V2", False),
-        ("SGL_KERNEL", "SGLANG_DSA_FUSE_TOPK", False),
-    ],
-)
-def test_setup_reasons_name_a_server_whose_top_k_never_runs_v2(
-    discard, backend, env, served
-):
-    from contextlib import ExitStack
-
-    from sglang.srt.environ import envs
-    from sglang.srt.layers.attention.dsa.dsa_topk_backend import DSATopKBackend
-
-    with ExitStack() as stack:
-        if env is not None:
-            stack.enter_context(getattr(envs, env).override(False))
-        why = discard.mod.setup_reasons(getattr(DSATopKBackend, backend))
-    assert (why == []) is served
-    if not served:
-        assert why == [
-            "the DSA top-k is not SGLang's fused top-k v2 (the sgl-kernel backend "
-            "with SGLANG_OPT_USE_TOPK_V2 and SGLANG_DSA_FUSE_TOPK)"
-        ]
 
 
 # (rows, longest row) per dispatch path of the paged transform, which the score stride
