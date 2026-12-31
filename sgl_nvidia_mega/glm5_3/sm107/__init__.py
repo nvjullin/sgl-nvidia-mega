@@ -95,17 +95,11 @@ def artifact_reasons() -> list[str]:
 
 def config_reasons(cfg, hf_config) -> list[str]:
     """Every reason the TP16 setup cannot be served, at argument resolution."""
-    from sgl_nvidia_mega.common.host import host_module
+    from sgl_nvidia_mega.common.host import device_target
     from sgl_nvidia_mega.glm5_3.spec import pinned_reasons
 
     reasons = []
-    binding = host_module()
-    if hasattr(binding, "ForwardBinding"):
-        from sgl_nvidia_mega.binding import BINDING
-
-        target = BINDING.get_device_target(None)
-    else:
-        target = binding.get_device_target()
+    target = device_target()
     if target != ISA:
         reasons.append(f"TP{TP_SIZE} runs on {ISA} (Rubin) only, not {target}")
     reasons += pinned_reasons(cfg, SERVER_ARGS, ENV)

@@ -126,7 +126,7 @@ def attention_tp_size(cfg) -> int:
 
 def config_reasons(cfg, hf_config) -> list[str]:
     """Every reason the DP-attention setup cannot be served, at argument resolution."""
-    from sgl_nvidia_mega.common.host import host_module
+    from sgl_nvidia_mega.common.host import device_target
     from sgl_nvidia_mega.glm5_3 import runtime
     from sgl_nvidia_mega.glm5_3.spec import (
         binding_reasons,
@@ -136,13 +136,7 @@ def config_reasons(cfg, hf_config) -> list[str]:
     )
 
     reasons = []
-    binding = host_module()
-    if hasattr(binding, "ForwardBinding"):
-        from sgl_nvidia_mega.binding import BINDING
-
-        isa = BINDING.get_device_target(None)
-    else:
-        isa = binding.get_device_target()
+    isa = device_target()
     if isa != ISA:
         reasons.append(f"DP attention runs on {ISA} (GB300) only, not {isa}")
     tp = int(cfg.tp_size)
