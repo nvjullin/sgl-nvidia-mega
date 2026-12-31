@@ -113,8 +113,8 @@ SGLANG_MIRRORS = {
         # #51672 (attention sinks on trtllm and a Triton sink decode on
         # flashmla_sparse); the draft serves trtllm without sinks
         # sgl-project/sglang#61216 and #61432 change flashmla_sparse only (Q padding, the
-        # sink decode)
-        "90b1d09eecfc9500",
+        # sink decode), #60271 and #54971 the intel_xpu branch only
+        "c67d195f4072b103",
     ),
 }
 

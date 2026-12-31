@@ -195,7 +195,11 @@ SGLANG_MIRRORS = {
     # sgl-project/sglang#58069: wq_b through _project_q, which adds only the indexer
     # query input norm (refused in attention_step_reasons; GLM has none), and SSMax
     # folded into the query kernel only without RoPE (refused: skip_rope).
-    "srt/layers/attention/dsa/dsa_indexer.py:Indexer._fused_q_prepare_and_store": "f9ef679b531b3bd1",
+    # sgl-project/sglang#62262 records q on the main stream in a capture, for a later
+    # side-stream fork that does not wait. Every fork after this step's query kernel
+    # (here, in ll/attention.py and in ll/moe.py) waits on the main stream first, so the
+    # copy does not need it.
+    "srt/layers/attention/dsa/dsa_indexer.py:Indexer._fused_q_prepare_and_store": "217151d92dbce23e",
     # The caller-owned output is used only for prefill; this step serves verify/draft.
     # sgl-project/sglang#58069 (the prebuilt-query branch, which needs no cos_sin_cache,
     # and the prefill-CP store) and #51672 (attention sinks) change branches this
