@@ -4,7 +4,7 @@
 | --- | --- | --- |
 | B300 / GB300 (SM103), Rubin (SM107) | 8 (one node, or two trays of one NVLink domain); 4 (one GB300 tray or one Rubin node) | TP8: MTP target verify steps of 4 to 16 rows at 4 to 8 rows a request (batch 1 to 4 at 4, batch 1 to 2 at 6 to 8); TP4: verify steps of up to 48 rows at 3 to 8 rows a request (batch 1 to 8 at 6); the NextN draft step in its captured graphs |
 | Rubin (SM107), GLM-5.2 | 16 (four trays of one NVLink domain) | One request, EAGLE 7 steps / topk 1 / 8 draft tokens: the 75-layer decoder chain, dense layers 0-2, the fused NextN draft and the fused verify tail. See [TP16 on Rubin](#tp16-on-rubin) |
-| GB300 (SM103), DP attention | 4 with `--attn-dp-size` 2 or 4; 8 with 8; 16 with 16; 32 with 8 (attention TP = TP / attention DP), EP = TP | MTP decode: every target verify graph the decode CUDA graphs capture (up to 1024 rows a DP group) and the NextN draft's captured draft-decode and draft-extend graphs. See [DP attention on GB300](#dp-attention-on-gb300) |
+| GB300 (SM103), DP attention | 2, 4, 8, 16 or 32 with any `--attn-dp-size` above 1 that divides it (attention TP = TP / attention DP), EP = TP | MTP decode: every target verify graph the decode CUDA graphs capture (up to 1024 rows a DP group) and the NextN draft's captured draft-decode and draft-extend graphs. See [DP attention on GB300](#dp-attention-on-gb300) |
 
 Larger verify steps, prefill and extend run SGLang's standard path, and the NextN draft step runs on its draft spec.
 
