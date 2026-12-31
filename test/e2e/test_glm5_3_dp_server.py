@@ -16,13 +16,15 @@ other, with real speculative acceptance.
 - Performance: after its GSM8K pass, which warms both arms alike, each arm runs one
   untimed and PERF_PASSES timed passes of the same decode workload at one request a DP
   rank and at DP_RANK_REQUESTS a DP rank; the rules below are fixed before measuring.
-- Engagement: the candidate's log shows the DP branch active for the target and the
-  NextN draft on every rank; the baseline's no megakernel line.
+- Engagement: the candidate's log shows the DP branch active for the target, on exactly
+  the slots its layout runs, and for the NextN draft on every rank, and names exactly the
+  slots that do not apply there; the baseline's no megakernel line.
 
 SGLANG_NVIDIA_MEGAKERNEL_E2E_PERF_PASSES sets the timed passes (default 3, the least
 the rules take).
 """
 
+import ast
 import concurrent.futures
 import os
 import re
@@ -54,11 +56,13 @@ from sgl_nvidia_mega.plugin import FLAG_CLI
 LAUNCH_TIMEOUT = 3600
 TP = 4
 # the active lines of the target's and the draft's specs (one per rank); the target's
-# names the verify widths its slots serve
+# names the verify widths and SGLang's slot fields it fills
 TARGET_ACTIVE = re.compile(
     r"NVIDIA megakernel: active \(GLM-5\.3 / GLM-5\.2: DP attention: verify widths "
-    r"\[[\d, ]+\] on slots "
+    r"\[[\d, ]+\] on slots (\[[^\]]*\])"
 )
+# a slot of this package that the server does not run (rank 0, with the reason)
+NOT_APPLIED = re.compile(r"NVIDIA megakernel: GLM-5\.3 (dp\.\w+) not applied")
 DRAFT_ACTIVE = re.compile(
     r"NVIDIA megakernel: active \(GLM-5\.3 / GLM-5\.2 NextN draft: NextN draft under "
     r"DP attention"
@@ -183,6 +187,10 @@ class _Comparison:
     ATTN_DP_SIZE: int
     # whether the candidate must beat the baseline at one request a DP rank
     FASTER_AT_LOW: bool
+    # the MegakernelSlots fields the target's step fills, and the slots of this package
+    # whose rule leaves the layout out
+    SLOTS: tuple
+    NOT_APPLIED: frozenset
 
     @classmethod
     def setUpClass(cls):
@@ -223,7 +231,9 @@ class _Comparison:
 
     def test_candidate_runs_the_dp_branch_and_the_baseline_does_not(self):
         cand, base = self.logs["candidate"], self.logs["baseline"]
-        self.assertEqual(len(TARGET_ACTIVE.findall(cand)), TP)
+        slots = [ast.literal_eval(s) for s in TARGET_ACTIVE.findall(cand)]
+        self.assertEqual(slots, [sorted(self.SLOTS)] * TP)
+        self.assertEqual(set(NOT_APPLIED.findall(cand)), self.NOT_APPLIED)
         self.assertEqual(len(DRAFT_ACTIVE.findall(cand)), TP)
         self.assertIsNone(ANY_MEGAKERNEL.search(base), "the baseline ran the plugin")
 
@@ -245,16 +255,55 @@ class _Comparison:
         self.assertEqual(failed, [])
 
 
+# the slot fields every layout fills: the MoE, the router and the indexer's top-k
+COMMON_SLOTS = (
+    "mlp_gate_up_act",
+    "moe_a2a_transport",
+    "moe_router_masks_padded_rows",
+    "moe_shared_output_fold",
+    "router_tiny_gemm_max_rows",
+    "topk_v2_paged_kernel",
+)
+
+
 @unittest.skipIf(URL, "launches its own servers")
 class TestDpAgainstNativeAttnTp1(_Comparison, CustomTestCase):
     ATTN_DP_SIZE = DP_SIZES[0]
     FASTER_AT_LOW = False
+    SLOTS = COMMON_SLOTS
+    NOT_APPLIED = frozenset(
+        {
+            "dp.attn_tp_indexer_split",
+            "dp.attn_tp_kmla",
+            "dp.attn_tp_push",
+            "dp.attn_tp_qkv_a_gather",
+            "dp.attn_tp_uk_qpack",
+        }
+    )
 
 
 @unittest.skipIf(URL, "launches its own servers")
 class TestDpAgainstNativeAttnTp2(_Comparison, CustomTestCase):
     ATTN_DP_SIZE = DP_SIZES[1]
     FASTER_AT_LOW = True
+    SLOTS = COMMON_SLOTS + (
+        "attn_input_on_slices",
+        "attn_tp_collectives",
+        "indexer_key_gate",
+        "indexer_paged_topk",
+        "mla_qk_norms",
+        "mla_qkv_latent",
+        "rmsnorm_pdl_trigger_at_start",
+    )
+    # uk_qpack, kmla and the o_proj push need attention TP 4 (16 heads a rank)
+    NOT_APPLIED = frozenset(
+        {
+            "dp.attn_tp_kmla",
+            "dp.attn_tp_oproj_push",
+            "dp.attn_tp_uk_qpack",
+            "dp.tp1_proj_tgv",
+        }
+    )
 
     def test_one_request_a_rank_is_faster_than_native(self):
         self.assertTrue(self.perf["low"]["faster"], self.perf["low"]["line"])

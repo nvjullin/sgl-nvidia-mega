@@ -108,11 +108,19 @@ def test_build_refuses_capture_and_launch_needs_build(discard, monkeypatch):
 
 
 # (rows, longest row) per dispatch path of the paged transform, which the score stride
-# picks: register (levels 0 and 1), streaming (level 2: up to the cluster floor, 24576 on
-# Blackwell at <= 15 rows), and where the device has clusters the fused small-batch
-# cluster kernel and the persistent cluster pool + main kernel. Rows' lengths vary below
-# the longest, odd ones included, so some rows are trivial and lines are shared.
-GPU_SHAPES = [(8, 4096), (8, 16000), (8, 24000), (4, 131072), (64, 196608)]
+# and the row count pick: register (levels 0 and 1), streaming (level 2: with clusters,
+# above 16384 columns only at more rows than the device's cluster pool and up to 32768
+# columns), and where the device has clusters the fused small-batch cluster kernel and
+# the persistent cluster pool + main kernel. Rows' lengths vary below the longest, odd
+# ones included, so some rows are trivial and lines are shared.
+GPU_SHAPES = [
+    (8, 4096),
+    (8, 16000),
+    (64, 24000),
+    (8, 24000),
+    (4, 131072),
+    (64, 196608),
+]
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
